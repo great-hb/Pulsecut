@@ -68,7 +68,29 @@ To open a specific library or validate its charts without a headset, use these c
 .\Pulsecut.exe --check --levels "C:\Maps\CustomLevels"
 ```
 
-### Performance
+### Chart compatibility
+
+**Environments are not implemented.** All charts use the same play space.
+
+Pulsecut targets the same scoring as Beat Saber on supported charts. Two limitations can affect comparisons.
+
+- **Noodle Extensions.** Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
+- **Motion verification.** In tests with variable jump speed, five chain links across *Badly* and *KILLSHOT* registered one frame early when Pulsecut reconstructed cuts from recorded poses. This discrepancy has only been observed during replay reconstruction. Normal replay viewing uses the saved judgments when available.
+
+### 1.47.0 rules
+
+**Player → 1.47.0 rules** controls when early rotation events take effect. For example, if a chart places a note and an early 30° right turn on beat 16, the switch determines where that note appears.
+
+| Setting | Note on beat 16 |
+| --- | --- |
+| Off (default, Beat Saber 1.44.1) | The note stays in the original direction. The turn applies after beat 16. |
+| On (Beat Saber 1.47.0) | The note appears 30° to the right. The turn includes beat 16. |
+
+Late rotations apply after their beat in both modes. A clockwise opening turn at beat zero also applies to objects on beat zero in both modes. Charts without rotation events play the same either way. Both modes support variable note jump speed and higher walls in version 4 charts.
+
+Built-in songs added after 1.44.1 and the updated 90° and 360° Expert+ charts for *POP/STARS* always use 1.47.0 rules, even with the switch off.
+
+## Performance
 
 Pulsecut and Beat Saber 1.44.1 played the same replay on the same PC, at the same headset resolution and with Beat Saber's lowest graphics settings. Both held 120 Hz. The numbers are averages per headset frame over 60 seconds of *Cinderella* on Expert+. Each row is the mean of three runs.
 
@@ -99,28 +121,6 @@ CPU time is added up over all threads, so it can exceed the 8.33 ms between fram
 One map on one PC is a small sample, and results will differ on other hardware. A run interrupted by a 9.7 second pause of unknown cause was repeated and left out.
 
 </details>
-
-## Chart compatibility
-
-**Environments are not implemented.** All charts use the same play space.
-
-Pulsecut targets the same scoring as Beat Saber on supported charts. Two limitations can affect comparisons.
-
-- **Noodle Extensions.** Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
-- **Motion verification.** In tests with variable jump speed, five chain links across *Badly* and *KILLSHOT* registered one frame early when Pulsecut reconstructed cuts from recorded poses. This discrepancy has only been observed during replay reconstruction. Normal replay viewing uses the saved judgments when available.
-
-### 1.47.0 rules
-
-**Player → 1.47.0 rules** controls when early rotation events take effect. For example, if a chart places a note and an early 30° right turn on beat 16, the switch determines where that note appears.
-
-| Setting | Note on beat 16 |
-| --- | --- |
-| Off (default, Beat Saber 1.44.1) | The note stays in the original direction. The turn applies after beat 16. |
-| On (Beat Saber 1.47.0) | The note appears 30° to the right. The turn includes beat 16. |
-
-Late rotations apply after their beat in both modes. A clockwise opening turn at beat zero also applies to objects on beat zero in both modes. Charts without rotation events play the same either way. Both modes support variable note jump speed and higher walls in version 4 charts.
-
-Built-in songs added after 1.44.1 and the updated 90° and 360° Expert+ charts for *POP/STARS* always use 1.47.0 rules, even with the switch off.
 
 ## Sabers
 
