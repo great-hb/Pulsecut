@@ -90,9 +90,41 @@ Late rotations apply after their beat in both modes. A clockwise opening turn at
 
 Built-in songs added after 1.44.1 and the updated 90° and 360° Expert+ charts for *POP/STARS* always use 1.47.0 rules, even with the switch off.
 
+## Performance
+
+Pulsecut and Beat Saber 1.44.1 played the same replay on the same PC, at the same headset resolution and with Beat Saber's lowest graphics settings. Both held 120 Hz. The numbers are averages per headset frame over 60 seconds of *Cinderella* on Expert+. Each row is the mean of three runs.
+
+| | CPU time | GPU time | Memory |
+| --- | --- | --- | --- |
+| Beat Saber, lowest settings | 9.35 ms | 0.65 ms | 2,311 MB |
+| Pulsecut, no antialiasing, desktop mirror on | 3.62 ms | 0.30 ms | 182 MB |
+| Pulsecut, no antialiasing, desktop mirror off | 2.93 ms | 0.22 ms | 163 MB |
+| Pulsecut, 2× MSAA, desktop mirror on | 3.53 ms | 0.42 ms | 181 MB |
+| Pulsecut, 2× MSAA, desktop mirror off (default) | 3.06 ms | 0.30 ms | 164 MB |
+
+Beat Saber always draws a desktop window, so the second row is the closest match. There Pulsecut used about 61% less CPU time and 54% less GPU time.
+
+**Beat Saber draws more.** Its lowest settings still include the environment, lights and particles, which Pulsecut does not have. Part of the difference comes from that.
+
+CPU time is added up over all threads, so it can exceed the 8.33 ms between frames. Memory is the peak working set.
+
+<details>
+<summary>Test setup</summary>
+
+- RTX 4070 SUPER, Core i5-13500 and a Quest headset over Link at 120 Hz, 2720 × 2736 pixels per eye
+- Desktop windows at 1920 × 1080 where shown
+- Beat Saber with antialiasing, mirrors, bloom, smoke and screen distortion off, walls on low and environment effects set to No Effects. The HUD, arcs and short saber trails stayed on.
+- A Beat Saber install with BeatLeader for replay playback, the libraries it needs and a small measurement plugin. No performance mods were installed.
+- Both games used a fixed camera facing the notes, so head movement did not affect the result
+- CPU and GPU time read from Windows for each game's process, with the GPU at 2850 MHz throughout
+
+One map on one PC is a small sample, and results will differ on other hardware. A run interrupted by a 9.7 second pause of unknown cause was repeated and left out.
+
+</details>
+
 ## Sabers
 
-The built-in saber uses a tapered blade and a metal grip. Put custom models in `CustomSabers` beside the executable. The screenshots use **BigThinSabre by BigKitten**. If you have a copy, place it at `CustomSabers\BigThinSabre.saber` before first launch to select it automatically. You can find other community models on [ModelSaber](https://modelsaber.com/Sabers/).
+The built-in saber uses a tapered blade and a metal grip. Put custom models in `CustomSabers` beside the executable. The screenshots use **BigThinSabre by BigKitten**. Choose one under **Sabers → Saber**. You can find other community models on [ModelSaber](https://modelsaber.com/Sabers/).
 
 For supported custom sabers, Pulsecut reads the trail length and width from the adjacent installation’s Saber Factory cache or the model itself. Use **Sabers → Trail** to adjust them. Reset restores the model defaults. Custom shaders and particle systems are omitted.
 

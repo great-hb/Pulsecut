@@ -339,11 +339,13 @@ impl App {
             }
         });
         let prefs = Preferences::load(vr);
-        let mut saber = Picker::new(
-            saber.parent().unwrap_or(Path::new(".")),
-            "saber",
-            saber.clone(),
-        );
+        // A folder starts on the built-in saber. A file selects that model.
+        let sabers = if saber.is_dir() {
+            saber.as_path()
+        } else {
+            saber.parent().unwrap_or(Path::new("."))
+        };
+        let mut saber = Picker::new(sabers, "saber", saber.clone());
         let mut hsv = Picker::new(hsv.parent().unwrap_or(Path::new(".")), "json", hsv.clone());
         for (picker, choice, flag) in [
             (&mut saber, &prefs.saber_file, "--saber"),
@@ -4983,8 +4985,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
                 a.desktop(w);
                 capture("desktop-library")?;
                 a.vr = true;
-                let model = Path::new(library::DEFAULT_SABER);
-                if model.is_file() {
+                if let Some(model) = a.saber.files.get(1) {
                     a.draw.saber(Some(model), &a.prefs.model.saber)?;
                 }
                 // Same rendered scene for both eyes and the mirror. Look
