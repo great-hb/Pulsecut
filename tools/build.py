@@ -69,6 +69,7 @@ def build(out, counters):
     (out/"assets").mkdir()
     shutil.copyfile("assets/Teko-OFL.txt", out/"assets/Teko-OFL.txt")
     (out/"docs/screenshots").mkdir(parents=True)
+    shutil.copyfile("docs/replay.gif", out/"docs/replay.gif")
     for name in ("browse", "play", "keyboard", "practice", "modifiers", "player",
                  "elements", "layout", "colors", "display", "offsets", "reset-view"):
         image = Path("docs/screenshots") / (name + ".png")

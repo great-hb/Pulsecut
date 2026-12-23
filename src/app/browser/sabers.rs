@@ -19,6 +19,11 @@ impl App {
             }
             Adjust::Reset => {
                 *model = Default::default();
+                self.prefs.trail_override = false;
+                if let Some((length, width)) = self.draw.model_trail {
+                    model.trail.length = length;
+                    model.trail.width = width;
+                }
                 self.prefs.trails = true;
             }
             Adjust::Value(k, step) => {
@@ -35,9 +40,12 @@ impl App {
                         _ => s.tint = [[(s.tint[0][0] + v * 0.1).clamp(0.1, 2.); 3]; 2],
                     }
                 } else {
+                    if k <= 1 {
+                        self.prefs.trail_override = true;
+                    }
                     match k {
                         0 => t.length = (t.length + v).clamp(1., 100.),
-                        1 => t.width = (t.width + 0.005 * v).clamp(0.005, 1.),
+                        1 => t.width = (t.width + 0.005 * v).clamp(0.005, 2.),
                         2 => t.opacity = (t.opacity + 0.05 * v).clamp(0., 2.),
                         3 => {
                             t.granularity = t
@@ -159,7 +167,7 @@ impl App {
             608.,
             if model { w } else { w - 448. },
             62.,
-            "Reset to BigThinSabre",
+            "Reset to model defaults",
             false,
             Action::Adjust(Adjust::Reset),
         );

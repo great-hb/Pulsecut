@@ -386,6 +386,7 @@ pub struct Game {
     // the combo and multiplier react only to the first.
     touching: Vec<usize>,
     wall_transform: Option<(f32, V, f32)>,
+    recording: Option<std::collections::VecDeque<(f32, Option<(usize, crate::bsor::Note)>)>>,
     pending: Vec<(usize, u8, usize)>,
 }
 
@@ -458,6 +459,7 @@ impl Game {
             slides: Default::default(),
             touching: Vec::new(),
             wall_transform: None,
+            recording: None,
             pending: Vec::with_capacity(32),
         }
     }
@@ -545,6 +547,81 @@ impl Game {
         index
     }
 
+    pub(crate) fn play_recording(
+        &mut self,
+        indices: Vec<usize>,
+        cuts: &[crate::bsor::Note],
+        walls: &[f32],
+    ) {
+        let mut queue: Vec<_> = walls.iter().map(|&t| (t, None)).collect();
+        queue.extend(
+            indices
+                .into_iter()
+                .zip(cuts.iter().cloned())
+                .map(|(i, n)| (n.time, Some((i, n)))),
+        );
+        queue.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.recording = Some(queue.into());
+    }
+    pub(crate) fn recording_finished(&self) -> bool {
+        self.recording.as_ref().is_some_and(|q| q.is_empty())
+    }
+    fn recorded_hits(&mut self, c: &Chart, now: f32) {
+        while let Some((time, hit)) = self.recording.as_mut().and_then(|q| {
+            if q.front().is_some_and(|e| e.0 <= now) {
+                q.pop_front()
+            } else {
+                None
+            }
+        }) {
+            let Some((idx, cut)) = hit else {
+                self.score.wall();
+                self.combo_break.get_or_insert(time);
+                continue;
+            };
+            self.done[idx] = true;
+            let n = &c.notes[idx];
+            let fault = match cut.event {
+                0 => 0,
+                2 => 4,
+                3 => 3,
+                _ => 1,
+            };
+            let parts = rated_components(n.kind, cut.before, cut.after, cut.distance);
+            let value = if n.kind == Kind::Link {
+                n.kind.max()
+            } else {
+                parts.0 + parts.1 + parts.2
+            };
+            self.score.contact(n.kind, fault);
+            if n.kind != Kind::Bomb {
+                self.judged += 1;
+                let possible = u64::from(n.kind.max())
+                    * match self.judged {
+                        1 => 1,
+                        2..=5 => 2,
+                        6..=13 => 4,
+                        _ => 8,
+                    };
+                self.hud_possible += possible;
+                if fault == 0 {
+                    self.fc_cut[0] += u64::from(value) * possible / u64::from(n.kind.max().max(1));
+                    self.fc_cut[1] += possible;
+                }
+            }
+            if fault == 0 {
+                self.score.hit(value);
+            } else {
+                self.combo_break.get_or_insert(time);
+                self.score.fault(n.kind, fault != 4);
+            }
+            let p = self.sample(c, idx, time).p;
+            let i = self.feedback(idx, time, p, n.kind, fault, time - n.t, parts);
+            self.feedback[i].hand = n.hand.min(1);
+            self.feedback[i].turn = n.turn;
+            self.feedback[i].ratings = [cut.before, cut.after];
+        }
+    }
     fn expire_feedback(&mut self, now: f32) {
         let mut expired = self
             .feedback
@@ -746,6 +823,12 @@ impl Game {
                 self.done[idx] = true;
                 continue;
             }
+            if self.recording.is_some() {
+                if now > n.t + 1. {
+                    self.done[idx] = true;
+                }
+                continue;
+            }
             let (fault, hand) = if m.auto {
                 if n.t > now {
                     // Autoplay never sweeps a controller, but its rendered
@@ -919,7 +1002,9 @@ impl Game {
             }
         }
         // The multiplier changes on entry into the union of obstacle volumes.
-        if inside && !self.inside_wall {
+        if self.recording.is_some() {
+            self.recorded_hits(c, now);
+        } else if inside && !self.inside_wall {
             self.combo_break.get_or_insert(now);
             self.score.wall();
             if let Some(journal) = &mut self.journal {

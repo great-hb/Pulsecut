@@ -17,6 +17,7 @@
 !/SECURITY.md
 !/Play Desktop.cmd
 !/build.cmd
+!/build.rs
 !/requirements.txt
 !/python/
 !/tests/

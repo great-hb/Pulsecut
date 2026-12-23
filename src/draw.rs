@@ -121,6 +121,7 @@ impl Window {
             wc.style = CS_OWNDC;
             wc.lpfnWndProc = Some(proc);
             wc.hInstance = GetModuleHandleW(null());
+            wc.hIcon = LoadIconW(wc.hInstance, 1usize as *const u16);
             wc.lpszClassName = name.as_ptr();
             wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
             ensure!(RegisterClassW(&wc) != 0, "RegisterClass failed");
@@ -766,6 +767,7 @@ pub struct Draw {
     // None without OpenGL 1.5 buffer objects. Passes then draw from client memory.
     vertex_buffer: std::cell::RefCell<Option<VertexBuffer>>,
     font: Font,
+    pub model_trail: Option<(f32, f32)>,
     sabers: u32,
     mesh: Option<[Vec<Surface>; 2]>,
     pub scheme: Option<[C; 2]>,
@@ -822,6 +824,7 @@ impl Draw {
                 letters: Stream::new(6, 12000),
                 vertex_buffer: VertexBuffer::new().into(),
                 font,
+                model_trail: None,
                 sabers: 0,
                 mesh: None,
                 scheme: None,
@@ -930,9 +933,27 @@ impl Draw {
         style: &crate::saber_settings::SaberSettings,
     ) -> Result<()> {
         self.mesh = None;
+        self.model_trail = None;
         self.update_saber(style)?;
         let Some(path) = path else { return Ok(()) };
-        self.mesh = Some(load_mesh(path)?);
+        let (mesh, embedded) = read_model(path)?;
+        self.mesh = Some(mesh);
+        self.model_trail = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|base| {
+                let cache = base
+                    .join("UserData/Saber Factory/Cache")
+                    .join(path.file_name()?)
+                    .with_extension("trail");
+                let v: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(cache).ok()?).ok()?;
+                let length = v["Length"].as_f64()? as f32;
+                let width = v["Width"].as_f64()? as f32;
+                ((1.0..=100.).contains(&length) && (0.001..=2.).contains(&width))
+                    .then_some((length, width))
+            })
+            .or(embedded);
         self.update_saber(style)
     }
     pub fn update_saber(&mut self, style: &crate::saber_settings::SaberSettings) -> Result<()> {
@@ -1262,17 +1283,47 @@ impl Draw {
             }
             for (i, pose) in poses.iter().enumerate() {
                 if let Some(p) = pose {
-                    let [base, tip, hilt] = [0., 1., -0.18].map(|z| {
-                        let v = self.style.transform(V(0., 0., z));
-                        p.point(V(v.0, v.1, -v.2))
-                    });
-                    self.bar(
-                        base,
-                        tip,
-                        0.028 * self.style.scale[0],
-                        self.style.tint(i, self.scheme.unwrap_or(HANDS)[i]),
-                    );
-                    self.bar(base, hilt, 0.037 * self.style.scale[0], MUTED);
+                    // Low-poly anodized grip and a tapered, faceted light blade.
+                    let color = self.style.tint(i, self.scheme.unwrap_or(HANDS)[i]);
+                    let style = self.style.clone();
+                    let ring = |z: f32, r: f32| {
+                        std::array::from_fn::<_, 10, _>(|j| {
+                            let (sin, cos) = (j as f32 * std::f32::consts::TAU / 10.).sin_cos();
+                            let v = style.transform(V(r * cos, r * sin, z));
+                            p.point(V(v.0, v.1, -v.2))
+                        })
+                    };
+                    let steel = [0.39, 0.47, 0.57, 1.];
+                    let graphite = [0.082, 0.11, 0.15, 1.];
+                    let mut prev = ring(-0.18, 0.);
+                    for (z, r, tint) in [
+                        (-0.18, 0.017, steel),
+                        (-0.173, 0.021, steel),
+                        (-0.167, 0.021, color),
+                        (-0.16, 0.018, graphite),
+                        (-0.054, 0.018, graphite),
+                        (-0.046, 0.023, steel),
+                        (-0.038, 0.023, color),
+                        (-0.025, 0.021, graphite),
+                        (-0.016, 0.034, steel),
+                        (-0.011, 0.034, color),
+                        (-0.005, 0.022, graphite),
+                        (0., 0.012, steel),
+                        (0.975, 0.009, color),
+                        (1., 0., color),
+                    ] {
+                        let next = ring(z, r);
+                        for j in 0..10 {
+                            let k = (j + 1) % 10;
+                            let shade = [1., 0.92, 0.78, 0.65, 0.72, 0.9, 1., 0.85, 0.65, 0.8][j];
+                            let mut face = tint;
+                            for channel in &mut face[..3] {
+                                *channel *= shade;
+                            }
+                            self.quad([prev[j], prev[k], next[k], next[j]], face);
+                        }
+                        prev = next;
+                    }
                 }
             }
             if self.menu.is_some() {
@@ -1507,6 +1558,9 @@ impl Drop for Draw {
     }
 }
 pub fn load_mesh(path: &Path) -> Result<[Vec<Surface>; 2]> {
+    Ok(read_model(path)?.0)
+}
+fn read_model(path: &Path) -> Result<([Vec<Surface>; 2], Option<(f32, f32)>)> {
     let result = crate::process::binary(
         Command::new("python")
             .creation_flags(0x08000000)
@@ -1525,6 +1579,13 @@ pub fn load_mesh(path: &Path) -> Result<[Vec<Surface>; 2]> {
             m.push(Surface::read(&mut data)?);
         }
     }
-    ensure!(data.is_empty(), "unexpected trailing saber data");
-    Ok(meshes)
+    let trail = match data.len() {
+        0 => None,
+        8 => Some((
+            f32::from_le_bytes(data[..4].try_into()?),
+            f32::from_le_bytes(data[4..].try_into()?),
+        )),
+        _ => anyhow::bail!("unexpected trailing saber data"),
+    };
+    Ok((meshes, trail))
 }

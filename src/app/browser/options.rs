@@ -73,6 +73,7 @@ pub(crate) struct Preferences {
     pub order: Option<(usize, bool)>,
     pub last_chart: (String, usize),
     pub model: crate::saber_settings::Settings,
+    pub trail_override: bool,
     pub saber_file: Option<PathBuf>,
     pub hsv_file: Option<PathBuf>,
 }
@@ -240,8 +241,8 @@ impl Preferences {
             previews: v["previews"] != false,
             mirror: v["mirror"].as_bool().unwrap_or(false),
             samples: match v["msaa"].as_u64() {
-                Some(n @ (2 | 4 | 8)) => n as u8,
-                _ => 0,
+                Some(n @ (0 | 2 | 4 | 8)) => n as u8,
+                _ => 2,
             },
             jump_meters,
             jump_value: v[if jump_meters {
@@ -286,6 +287,7 @@ impl Preferences {
             skip: [v["intro"] != false, v["outro"] != false],
             njs_step: v["njsStep"].as_u64().unwrap_or(0).min(2) as usize,
             model: crate::saber_settings::Settings::from_value(&v["saberSettings"]),
+            trail_override: v["trailOverride"] == true,
             saber_file: v["saberFile"].as_str().map(PathBuf::from),
             hsv_file: v["hsvFile"].as_str().map(PathBuf::from),
         }
@@ -302,7 +304,7 @@ impl Preferences {
             "noteSize":self.note_size,"jumpUnit":if self.jump_meters { "m" } else { "ms" },
             "reactionTimeMs":self.jump_value.filter(|_| !self.jump_meters),
             "jumpDistanceM":self.jump_value.filter(|_| self.jump_meters),"msaa":self.samples,"songSort":self.order.map(|v|SORTS[v.0]),"descending":self.order.map(|v|v.1),
-            "saberFile":self.saber_file,"hsvFile":self.hsv_file,"saberSettings":self.model.to_value()})
+            "trailOverride":self.trail_override,"saberFile":self.saber_file,"hsvFile":self.hsv_file,"saberSettings":self.model.to_value()})
     }
     fn save(&mut self) -> Result<()> {
         if cfg!(test) {
@@ -370,6 +372,11 @@ fn gameplay_modifiers_survive_a_relaunch_and_reset_without_autoplay() {
 fn mirror_survives_relaunch_and_desktop_changes() {
     let mut vr = Preferences::from_value(true, serde_json::json!({"music": 0.2}));
     assert!(!vr.mirror);
+    assert_eq!(vr.samples, 2);
+    assert_eq!(
+        Preferences::from_value(false, serde_json::json!({"msaa":0})).samples,
+        0
+    );
     vr.mirror = true;
     vr.samples = 4;
     let mut desktop = Preferences::from_value(false, vr.to_value());

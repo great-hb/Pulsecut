@@ -426,6 +426,8 @@ pub struct Movie {
     tracking: Option<crate::map::HeightTracker>,
     nonplaying: Vec<HeightInput>,
     next_input: usize,
+    cuts: Vec<bsor::Note>,
+    walls: Vec<f32>,
     beats: Vec<verify::Beat>,
     scores: Vec<(f32, u64)>,
 }
@@ -494,6 +496,8 @@ impl Movie {
             tracking: None,
             nonplaying: vec![],
             next_input: 0,
+            cuts: vec![],
+            walls: vec![],
             beats: vec![],
             scores: vec![],
         })
@@ -659,6 +663,8 @@ impl Movie {
         let mut movie = Self::make("BeatLeader", meta, frames)?;
         movie.heights = m.heights;
         movie.beats = verify::schedule(&events);
+        movie.cuts = events.notes;
+        movie.walls = events.walls.iter().map(|w| w.time).collect();
         Ok(movie)
     }
     pub fn ss(bytes: &[u8]) -> Result<Self> {
@@ -696,6 +702,8 @@ impl Movie {
         let heights = meta["heights"].take();
         let scores = meta["scores"].take();
         let schedule = meta["schedule"].take();
+        let cuts = meta["cuts"].take();
+        let walls = meta["walls"].take();
         let mut movie = Self::make("ScoreSaber", meta, frames)?;
         if !schedule.is_null() {
             let items: Vec<(f32, i32, i32, i32, i32)> = serde_json::from_value(schedule)?;
@@ -713,6 +721,24 @@ impl Movie {
         movie.heights = serde_json::from_value(heights).unwrap_or_default();
         movie.heights.sort_by(|a, b| a.0.total_cmp(&b.0));
         movie.scores = serde_json::from_value(scores).unwrap_or_default();
+        movie.walls = serde_json::from_value(walls).unwrap_or_default();
+        if !cuts.is_null() {
+            type Cut = (f32, i32, i32, f32, f32, f32, f32, i32);
+            for (time, _, event, distance, before, after, beat_time, _) in
+                serde_json::from_value::<Vec<Cut>>(cuts)?
+            {
+                ensure!((1..=4).contains(&event), "Invalid replay judgment");
+                movie.cuts.push(bsor::Note {
+                    time,
+                    event: event - 1,
+                    distance,
+                    before,
+                    after,
+                    beat_time,
+                    ..Default::default()
+                });
+            }
+        }
         movie.scores.sort_by(|a, b| a.0.total_cmp(&b.0));
         Ok(movie)
     }
@@ -752,6 +778,35 @@ impl Movie {
             }
         }
         Ok(c)
+    }
+    // Interactive playback follows the recorder. Keep prepare/step independent
+    // for offline motion verification, which must never read saved points.
+    pub fn viewer(&mut self, c: &mut Chart) -> Result<Game> {
+        let mut game = self.prepare(c)?.with_visuals();
+        if !self.cuts.is_empty() {
+            ensure!(
+                self.cuts.len() == self.beats.len(),
+                "Incomplete replay judgments"
+            );
+            let indices = verify::align(c, &self.beats).context("Mismatched replay notes")?;
+            game.play_recording(indices, &self.cuts, &self.walls);
+        }
+        Ok(game)
+    }
+    pub fn view_step(&mut self, c: &mut Chart, g: &mut Game, t: f32) -> Frame {
+        let frame = self.step(c, g, t);
+        if self.source != "Pulsecut" {
+            if !self.scores.is_empty() {
+                g.score.raw = self.saved(t);
+            }
+            if self.cursor == self.frames.len() || (!self.cuts.is_empty() && g.recording_finished())
+            {
+                if let Some(total) = self.meta["score"].as_u64() {
+                    g.score.raw = total;
+                }
+            }
+        }
+        frame
     }
     pub fn prepare(&mut self, c: &mut Chart) -> Result<Game> {
         let h = self.meta["height"]
@@ -1365,6 +1420,50 @@ mod tests {
         movie.meta["spawnValue"] = json!(0.75);
         movie.source = "BeatLeader";
         assert_eq!(movie.jump_seconds(14., 28.), Some(1.5));
+    }
+    #[test]
+    fn playback_uses_recorded_cut_even_without_controllers() {
+        for source in ["ScoreSaber", "BeatLeader"] {
+            let mut c = crate::game::tests::chart_from_json(
+                r#"{"_notes":[{"_time":1,"_lineIndex":1,"_lineLayer":1,"_type":0,"_cutDirection":0}],"_obstacles":[]}"#,
+            );
+            let t = c.notes[0].t;
+            let mut m = Movie::make(
+                source,
+                json!({"score":112}),
+                vec![
+                    Frame {
+                        t,
+                        ..Default::default()
+                    },
+                    Frame {
+                        t: t + 1.,
+                        ..Default::default()
+                    },
+                ],
+            )
+            .unwrap();
+            m.cuts.push(bsor::Note {
+                time: t,
+                beat_time: t,
+                kind: 1,
+                grid: [1, 1],
+                before: 1.,
+                after: 1.,
+                ..Default::default()
+            });
+            m.beats = verify::schedule(&bsor::Replay {
+                notes: m.cuts.clone(),
+                ..Default::default()
+            });
+            for _ in 0..2 {
+                let mut g = m.viewer(&mut c).unwrap();
+                m.view_step(&mut c, &mut g, t);
+                assert_eq!(g.score.combo, 1);
+                assert_eq!(g.feedback[0].total, 115);
+                assert_eq!(g.score.raw, 112);
+            }
+        }
     }
     #[test]
     fn score_saber_pose_is_converted_and_bad_frames_fail() {
