@@ -1,38 +1,42 @@
 # Pulsecut
 
-[![Windows build](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml/badge.svg)](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml)   [Windows builds](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml)   [Controls](#controls)   [Replay export](#local-replays)   [Gallery](#gallery)   [Credits](NOTICE.md)
+[![Windows build](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml/badge.svg)](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml)   [Download](https://github.com/great-hb/Pulsecut/releases/latest)   [Build from source](#build-from-source)   [Controls](#controls)   [Replay export](#local-replays)   [Gallery](#gallery)   [Credits](NOTICE.md)
 
 Pulsecut is a standalone Windows rhythm game built in Rust with OpenXR and OpenGL. Play custom charts with tracked controllers, practice a difficult pattern at reduced speed or watch a replay on the desktop. The package includes **First Light**, a 40-second track with Easy and Hard charts.
 
-![Four seconds of a BeatLeader replay rendered in Pulsecut](docs/replay.gif)
+![Peak difficulty countdown, blue arcs and walls in Rift on Expert+](docs/replay.gif)
 
-**sink to the deep sea world** mapped by Oddloop (Expert+). The first burst reaches 13 notes in one second.
+**Rift** mapped by VoltageO (Expert+).
 
 ![First Light in the Pulsecut song library, with setup controls on the left and the leaderboard on the right](docs/screenshots/browse.png)
 
-**Scores stay local.** You can browse public scores and replays from the song screen. This edition has no BeatLeader, ScoreSaber or AccSaber sign-in, account linking or score submission.
+**Scores and recordings stay local.** Pulsecut can display public leaderboards and play replays without signing in. It does not submit scores.
 
-**Scoring parity.** Pulsecut aims for 1:1 scoring with Beat Saber on supported charts. Two limits matter when comparing results.
+## Installation
 
-- **Noodle Extensions.** Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
-- **Motion verification.** In tests with variable jump speed, five chain links across *Badly* and *KILLSHOT* registered one frame early when Pulsecut reconstructed cuts from recorded poses. The cause is unresolved. This comparison alone cannot establish a live scoring difference. Normal replay viewing uses the saved judgments when available.
+### Requirements
 
-Score submission would be possible in principle with provider approval and a separate integration. It is outside this project's scope.
+- Windows x64 with current graphics drivers
+- [Python 3.13 x64](https://www.python.org/downloads/windows/) and [FFmpeg](https://ffmpeg.org/download.html) with libvorbis support, both on `PATH`
+- For VR, an active OpenXR runtime for your headset
+- For rating counters, the [.NET 10 runtime](https://dotnet.microsoft.com/download/dotnet/10.0)
 
-## Get playing
+### Quick start
 
-1. Use **64-bit Windows** with current graphics drivers. Install [Python 3.13 x64](https://www.python.org/downloads/windows/) and [FFmpeg](https://ffmpeg.org/download.html) with the libvorbis encoder. Make sure `python` and `ffmpeg` work in a new terminal. For VR, enable your headset's PC OpenXR runtime. For the optional rating counters, install the [.NET 10 runtime](https://dotnet.microsoft.com/download/dotnet/10.0).
-2. Download **Pulsecut-windows-x64.zip** from [Releases](https://github.com/great-hb/Pulsecut/releases/latest) and extract it to a writable folder. For development builds, open [Windows builds](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml), choose a successful **main** run and download **Pulsecut-windows-x64** under Artifacts. GitHub requires repository access. Extract the artifact and then the enclosed ZIP to a writable location. Keep the files together.
-3. In the extracted Pulsecut folder, run `python -m pip install -r requirements.txt` for artwork and catalog support. Install into the Python used to run the game. Isolated workers ignore user-site packages. A virtual environment works when launching from its activated terminal.
-4. Start **Pulsecut.exe** for VR or **Play Desktop.cmd** for mouse and keyboard. Select **First Light**, pick a difficulty and press **Play**. If another library appears, use the first command below.
+1. Download [**Pulsecut-windows-x64.zip**](https://github.com/great-hb/Pulsecut/releases/latest) and extract it to a writable folder.
+2. Open PowerShell in the folder containing `Pulsecut.exe` and run `python -m pip install -r requirements.txt`.
+3. Launch **Pulsecut.exe** for VR or **Play Desktop.cmd** for keyboard and mouse.
+4. Select **First Light**, choose a difficulty and press **Play**.
 
-```powershell
-.\Pulsecut.exe --desktop --levels .\CustomLevels
-.\Pulsecut.exe --levels "C:\Maps\CustomLevels"
-.\Pulsecut.exe --check --levels .\CustomLevels
-```
+If Pulsecut opens an existing song library, run `.\Pulsecut.exe --desktop --levels .\CustomLevels` to try the bundled charts.
 
-The last command parses and simulates charts without opening a headset session. To verify the ZIP, compare `Get-FileHash .\Pulsecut-windows-x64.zip` with the supplied SHA-256 file.
+Pulsecut's Python workers ignore user-site packages. If you use a virtual environment, launch the game from the same activated terminal.
+
+### Development builds
+
+Download the **Pulsecut-windows-x64** artifact from a successful [Windows build on main](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml?query=branch%3Amain). Extract the artifact, then follow the installation steps with the ZIP inside.
+
+To verify a release, compare the output of `Get-FileHash .\Pulsecut-windows-x64.zip` with the published SHA-256 checksum.
 
 ## Build from source
 
@@ -45,11 +49,9 @@ python -m pip install -r requirements.txt
 .\build.cmd
 ```
 
-Extract **`target\Pulsecut-windows-x64.zip`** to play. The build uses Cargo.lock, publishes the rating helper, verifies a pinned Khronos OpenXR loader download, generates First Light and runs both demo charts through the game. It stages only distribution files. Use `.\build.cmd --skip-counters` to build without .NET. The first build needs internet access.
+The first build requires internet access. The build script verifies the Khronos OpenXR loader, builds the rating helper and tests both **First Light** charts. Extract `target\Pulsecut-windows-x64.zip` to play. Use `.\build.cmd --skip-counters` to omit the .NET dependency.
 
-Rust sources live in `src/`, Python workers in `python/`, Python tests in `tests/` and packaging scripts in `tools/`. Keep the packaged `python/` folder beside the executable.
-
-For development, run `cargo fmt --check`, `cargo test --locked` and `python -B -m unittest discover`. Hardware-dependent checks are opt-in. [Contributing](CONTRIBUTING.md) covers testing and version tags.
+See [Contributing](CONTRIBUTING.md) for tests and release instructions.
 
 ## Songs and practice
 
@@ -57,7 +59,21 @@ For development, run `cargo fmt --check`, `cargo test --locked` and `python -B -
 - **Discover** searches BeatSaver, recommends ranked charts by star target and play style, checks for updates and browses Hitbloq pools. Downloads go into the selected library. Install only content you trust and have permission to use.
 - **Play** supports Standard, One Saber, 90° and 360° charts, arcs, chains, variable jump speed and selected Mapping Extensions and Noodle Extensions features. Some custom effects and unusual chart mechanics differ from the original game.
 - **Practice** lets you choose a starting beat, adjust speed and try a section again from the pause menu. Use the lane preview to line up the start with the pattern.
-- **Optional local integration** reads supported profiles and replay folders from an existing installation. Set `$env:PULSECUT_GAME` to the folder containing Beat Saber.exe to override Steam detection. Set `$env:PULSECUT_OST` to an installed 1.47.0 game folder to read supported built-in packs. Cached indexes and previews live under `%LOCALAPPDATA%\Pulsecut`. The repository contains no commercial song packs.
+- **Optional local integration** reads supported profiles and replay folders from an existing installation. Set `$env:PULSECUT_GAME` to the folder containing Beat Saber.exe to override Steam detection. Set `$env:PULSECUT_OST` to an installed 1.47.0 game folder to read supported built-in packs. Cached indexes and previews live under `%LOCALAPPDATA%\Pulsecut`.
+
+To open a specific library or validate its charts without a headset, use these commands.
+
+```powershell
+.\Pulsecut.exe --levels "C:\Maps\CustomLevels"
+.\Pulsecut.exe --check --levels "C:\Maps\CustomLevels"
+```
+
+### Chart compatibility
+
+Pulsecut targets the same scoring as Beat Saber on supported charts. Two limitations can affect comparisons.
+
+- **Noodle Extensions.** Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
+- **Motion verification.** In tests with variable jump speed, five chain links across *Badly* and *KILLSHOT* registered one frame early when Pulsecut reconstructed cuts from recorded poses. This discrepancy has only been observed during replay reconstruction. Normal replay viewing uses the saved judgments when available.
 
 ## Sabers
 
@@ -83,14 +99,14 @@ BeatLeader and ScoreSaber playback use recorded judgments where available and th
 Enable **Player → Record replays** and finish a manual VR run. A clear or failure with recorded judgments and a chart identifier saves a **.bsor** beside the native **.pcut** in `PulsecutReplays`. Practice and autoplay do not produce these exports. Desktop runs can record PCUT only.
 
 - Open **Replays** to review the native recording, or run `.\Pulsecut.exe --desktop --replay ".\PulsecutReplays\example.bsor"` with the matching chart installed.
-- To view the export externally, open [BeatLeader's replay viewer](https://replayer.beatleader.com/) and choose the local BSOR file. The viewer needs the matching map. A generated or private chart may be unavailable by hash. A sample export passed the previous viewer’s decoder. Playback in the new viewer is unverified.
-- The export identifies the recorder as Pulsecut and the player as **Local Player** with ID **0**. Treat both formats as private. Motion, timestamps, equipment, settings and chart information can still identify you. Opening a file with another service is your choice.
+- To view the export externally, open [BeatLeader's replay viewer](https://replayer.beatleader.com/) and choose the local BSOR file. The viewer needs the matching map. A generated or private chart may be unavailable by hash. Compatibility with the current web viewer is unverified.
+- The export identifies the recorder as Pulsecut and the player as **Local Player** with ID **0**. Treat both formats as private. Motion, timestamps, equipment, settings and chart information can still identify you.
 
 **Network use.** Selecting a chart can request public standings, artwork and ratings automatically. Discover sends search terms and map identifiers to external services. Network providers can see your IP address. Local scores and recordings stay on this PC. See [security notes](SECURITY.md).
 
 ## Gallery
 
-The gallery uses simulated headset and controller poses with 4× MSAA. The replay GIF uses recorded movements. New installs default to 2× MSAA. The sabers shown are **BigThinSabre by BigKitten**, loaded locally with `--saber`. The model is not bundled. Select any image to see it at full resolution.
+The gallery uses simulated headset and controller poses with 4× MSAA. The replay GIF uses recorded movements. New installs default to 2× MSAA. Screenshots feature **BigThinSabre by BigKitten**, loaded locally with `--saber`. The model is not bundled.
 
 ### First Light on Hard
 
