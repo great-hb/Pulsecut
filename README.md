@@ -142,7 +142,7 @@ Calibrate the controller end before setting floor level. Use Recenter to set you
 
 ## How I used AI
 
-I used OpenAI Codex throughout development to write code, track down bugs and build tests. A lot of the work went into small details, like figuring out why a chain link registered a frame early in a replay. Being able to test ideas against hundreds of recordings made that kind of investigation practical. Without AI, I wouldn't have had enough time to build Pulsecut at this scale on my own.
+I used AI throughout development to write code, track down bugs and build tests. A lot of the work went into small details, like figuring out why a chain link registered a frame early in a replay. Being able to test ideas against hundreds of recordings made that kind of investigation practical. Without AI, I wouldn't have had enough time to build Pulsecut at this scale on my own.
 
 ## Credits and license
 
