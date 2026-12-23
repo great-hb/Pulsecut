@@ -816,9 +816,8 @@ impl Movie {
         let half = self
             .jump_seconds(c.speed, c.speed_at(self.end()))
             .filter(|v| (0.1..=5.).contains(v));
-        c.place(half, |t| {
-            let end = self.heights.partition_point(|e| e.0 <= t);
-            self.heights.get(end.saturating_sub(1)).map_or(h, |x| x.1)
+        c.place_recorded(half, |t| {
+            crate::map::spawn_height(&self.heights, t).unwrap_or(h)
         });
         self.tracking =
             (self.meta["autoHeight"] == true).then(|| crate::map::HeightTracker::new(c, h));

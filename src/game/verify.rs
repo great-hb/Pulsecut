@@ -448,11 +448,12 @@ fn evaluate(
 ) -> Audit {
     let last = r.notes.last().unwrap().time;
     let half = m.jump * 0.5 / c.speed;
-    c.place((0.1..=5.).contains(&half).then_some(half), |t| {
-        let end = m.heights.partition_point(|e| e.0 <= t);
-        m.heights
-            .get(end.saturating_sub(1))
-            .map_or(if m.height > 0. { m.height } else { 1.8 }, |x| x.1)
+    c.place_recorded((0.1..=5.).contains(&half).then_some(half), |t| {
+        crate::map::spawn_height(&m.heights, t).unwrap_or(if m.height > 0. {
+            m.height
+        } else {
+            1.8
+        })
     });
     let mut game = Game::new(c, mods, m.start);
     let mut hits = vec![None; c.notes.len()];

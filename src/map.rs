@@ -834,6 +834,8 @@ pub struct Chart {
     pub density: Vec<u32>,
     pub graph: DensityGraph,
     wall_half: f64,
+    /// Jump times for the offsets a player can choose, from closest to furthest.
+    offset_halves: [f64; 5],
     fixed_half: Option<f32>,
     pub notes: Vec<Note>,
     pub walls: Vec<Wall>,
@@ -1017,6 +1019,29 @@ impl Chart {
             end(arc.tail, last, arc.rise[1]),
         ]
     }
+    /// Places the notes for a replay that saved one jump time. A time that fits
+    /// one of the game's beat offsets came from that setting, where slower
+    /// sections of the chart make the jump longer. Any other time stays fixed.
+    /// Fixed times come in steps of 50 ms. A saved time that fits both settings
+    /// is ambiguous and counts as fixed.
+    pub fn place_recorded(&mut self, saved: Option<f32>, height: impl Fn(f32) -> f32) {
+        let steps = |half: f32| half / 0.05;
+        let fixed = |half: f32| (steps(half) - steps(half).round()).abs() < 0.0005;
+        let offset = saved.filter(|&half| self.changes_speed() && !fixed(half));
+        let offset = offset.and_then(|saved| {
+            self.offset_halves
+                .into_iter()
+                .find(|&half| (half as f32 - saved).abs() < 0.00001)
+        });
+        let Some(half) = offset else {
+            return self.place(saved, height);
+        };
+        self.wall_half = half;
+        for note in self.notes.iter_mut().filter(|n| !n.custom_jump) {
+            note.chart_half = half;
+        }
+        self.place(None, height);
+    }
     /// Configure a freshly loaded chart. Explicit per-note Noodle jumps take precedence.
     pub fn place(&mut self, fixed: Option<f32>, height: impl Fn(f32) -> f32) {
         self.fixed_half = fixed;
@@ -1103,6 +1128,18 @@ impl Chart {
         }
         peak as f32 / window_seconds
     }
+}
+/// The height a replay had saved when an object spawned at `time`. Objects due
+/// before the song starts spawn in the last frame at time zero, before that
+/// frame updates the height.
+pub(crate) fn spawn_height(heights: &[(f32, f32)], time: f32) -> Option<f32> {
+    let end = heights.partition_point(|h| h.0 <= time.max(0.));
+    let end = if time < 0. {
+        end.saturating_sub(1)
+    } else {
+        end
+    };
+    heights.get(end.saturating_sub(1)).map(|h| h.1)
 }
 // Only newly spawned notes pick up the measured height. Ducking under
 // overhead obstacles must not pull the next notes toward the floor.
@@ -1978,6 +2015,10 @@ pub(crate) fn load_timed(
         density,
         graph,
         wall_half: base_jump(diff.speed, diff.offset, (song.bpm as f64 / scale) as f32),
+        offset_halves: [-0.5, -0.25, 0., 0.25, 0.5].map(|extra| {
+            let bpm = (song.bpm as f64 / scale) as f32;
+            base_jump(diff.speed, diff.offset + extra, bpm)
+        }),
         fixed_half: None,
         tempo,
         fake_tail: notes
@@ -2606,7 +2647,25 @@ mod tests {
         chart.place(None, |_| 1.7);
         assert_eq!(chart.lead, 4.5);
         assert_eq!(chart.half_at(&chart.notes[0], 1.), 4.);
+        // A quarter beat offset stretches in the slow section as well.
+        chart.place_recorded(Some(2.125), |_| 1.7);
+        assert_eq!(chart.half_at(&chart.notes[0], 1.), 4.25);
+        // Half a beat gives 2.25 seconds, which is also a fixed setting.
+        for fixed in [2.25, 0.6] {
+            chart.place_recorded(Some(fixed), |_| 1.7);
+            assert_eq!(chart.half_at(&chart.notes[0], 1.), fixed);
+        }
         remove_fixture(&dir);
+    }
+
+    #[test]
+    fn notes_due_before_the_song_use_the_height_of_its_first_frames() {
+        let heights = [(0., 1.7), (0., 1.66), (0., 1.65), (0.1, 1.64)];
+        assert_eq!(spawn_height(&heights, -0.4), Some(1.66));
+        assert_eq!(spawn_height(&heights, 0.), Some(1.65));
+        assert_eq!(spawn_height(&heights, 0.2), Some(1.64));
+        assert_eq!(spawn_height(&heights[..1], -0.4), Some(1.7));
+        assert_eq!(spawn_height(&[], -0.4), None);
     }
 
     #[test]
