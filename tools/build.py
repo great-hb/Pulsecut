@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from http.client import IncompleteRead
 import urllib.request
 from zipfile import ZipFile
 
@@ -30,8 +32,16 @@ def loader(out):
     archive = TARGET / "xr.zip"
     if not archive.is_file() or sha(archive) != XR_SHA:
         print("Downloading the Khronos OpenXR loader", flush=True)
-        with urllib.request.urlopen(XR, timeout=90) as response:
-            data = response.read()
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(XR, timeout=45) as response:
+                    data = response.read()
+                break
+            except (OSError, IncompleteRead) as exc:
+                if attempt == 3:
+                    raise
+                print(f"Download failed ({exc}). Retrying...", flush=True)
+                time.sleep(2 ** attempt)
         if hashlib.sha256(data).hexdigest() != XR_SHA:
             sys.exit("The OpenXR archive did not match its pinned SHA-256.")
         archive.write_bytes(data)
@@ -50,23 +60,40 @@ def build(out, counters):
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
     run("cargo", "build", "--release", "--locked", "--target-dir", TARGET, env=env)
     shutil.copyfile(TARGET/"release/pulsecut.exe", out/"Pulsecut.exe")
-    for name in ("Play Desktop.cmd", "discover.py", "online.py", "song_catalog.py",
-                 "bl_board.py", "ss_board.py", "LICENSE", "NOTICE.md", "SECURITY.md", "CONTRIBUTING.md",
+    (out/"python").mkdir()
+    for name in ("discover.py", "online.py", "song_catalog.py", "bl_board.py", "ss_board.py"):
+        shutil.copyfile(ROOT/"python"/name, out/"python"/name)
+    for name in ("Play Desktop.cmd", "LICENSE", "NOTICE.md", "SECURITY.md", "CONTRIBUTING.md",
                  "README.md", "requirements.txt"):
         shutil.copyfile(name, out/Path(name).name)
     (out/"assets").mkdir()
     shutil.copyfile("assets/Teko-OFL.txt", out/"assets/Teko-OFL.txt")
-    shutil.copytree("docs/screenshots", out/"docs/screenshots", ignore=lambda _, names:
-                    [n for n in names if not n.endswith(".png")])
+    (out/"docs/screenshots").mkdir(parents=True)
+    shutil.copyfile("docs/replay.gif", out/"docs/replay.gif")
+    for name in ("browse", "play", "keyboard", "practice", "modifiers", "player",
+                 "elements", "layout", "colors", "display", "offsets", "reset-view"):
+        image = Path("docs/screenshots") / (name + ".png")
+        shutil.copyfile(image, out/image)
     if counters:
         runtime = out/"Counters/runtime"
-        run("dotnet", "publish", "Counters/Counters.csproj", "-c", "Release", "-o", runtime,
+        publish = out.parent / "publish"
+        run("dotnet", "publish", "Counters/Counters.csproj", "-c", "Release", "-o", publish,
             "-p:UseAppHost=false", "-p:DebugType=None", "-p:DebugSymbols=false")
+        runtime.mkdir(parents=True)
+        for name in ("Counters.dll", "Counters.runtimeconfig.json", "Counters.deps.json",
+                     "Newtonsoft.Json.dll"):
+            shutil.copyfile(publish/name, runtime/name)
         (out/"Counters/NotCounters").mkdir()
         shutil.copyfile("Counters/NotCounters/LICENSE", out/"Counters/NotCounters/LICENSE")
         shutil.copyfile("Counters/Newtonsoft-LICENSE.txt", out/"Counters/Newtonsoft-LICENSE.txt")
     loader(out)
     demo(out/"CustomLevels/First Light")
+    # Start Discover just as the game does, with an empty offline request.
+    result = subprocess.check_output(
+        ["python", "-I", "-B", "-X", "utf8", out/"python/discover.py"],
+        input=b'{"op":"covers","hashes":[],"root":"CustomLevels"}', cwd=out)
+    if result.strip() != b"{}":
+        sys.exit("Packaged Discover worker failed its offline check.")
     run(out/"Pulsecut.exe", "--check", "--levels", out/"CustomLevels", cwd=out)
 
 

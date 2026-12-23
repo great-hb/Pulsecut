@@ -29,7 +29,7 @@ pub fn install() -> &'static Path {
             })
     })
 }
-pub const DEFAULT_SABER: &str = r"CustomSabers\Default.saber";
+pub const SABERS: &str = "CustomSabers";
 pub fn default_levels() -> PathBuf {
     let songs = install().join(r"Beat Saber_Data\CustomLevels");
     if songs.is_dir() && fs::read_dir(&songs).is_ok_and(|mut files| files.next().is_some()) {

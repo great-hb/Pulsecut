@@ -66,7 +66,7 @@ fn worker(data: Value) -> Receiver<Value> {
         let run = || -> Option<Value> {
             let mut child = Command::new("python")
                 .args(["-I", "-X", "utf8"])
-                .arg(base().join("discover.py"))
+                .arg(base().join("python/discover.py"))
                 .creation_flags(0x08000000)
                 .stdout(Stdio::piped())
                 .stdin(Stdio::piped())

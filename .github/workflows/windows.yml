@@ -1,6 +1,8 @@
 name: Windows
 on:
   push:
+    branches-ignore: ["dependabot/**"]
+    tags: ["**"]
   pull_request:
   workflow_dispatch:
 
@@ -64,10 +66,10 @@ jobs:
       actions: read
       contents: write
     steps:
-      - name: Create draft release with checksums
+      - name: Publish tagged release with checksums
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" -n Pulsecut-windows-x64
           sha256sum --check Pulsecut-windows-x64.zip.sha256
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes Pulsecut-windows-x64.zip Pulsecut-windows-x64.zip.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes Pulsecut-windows-x64.zip Pulsecut-windows-x64.zip.sha256

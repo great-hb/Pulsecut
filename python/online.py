@@ -543,7 +543,11 @@ def _hb_accuracy(x, maximum):
 def _hb_names():
     """Hitbloq playlist names by ID, from the copy Discover also uses."""
     url = "https://hitbloq.com/api/map_pools_detailed"
-    file = Path(__file__).resolve().parent / "target" / "discover" / hashlib.sha256(url.encode()).hexdigest()
+    if globals().get("__file__") in (None, "<stdin>"):
+        root = Path(os.environ.get("PULSECUT_WORKER_ROOT", "."))
+    else:
+        root = Path(__file__).resolve().parents[1]
+    file = root / "target" / "discover" / hashlib.sha256(url.encode()).hexdigest()
     try:
         try:
             body = file.read_bytes() if time.time() - file.stat().st_mtime < 86400 else None

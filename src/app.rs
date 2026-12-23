@@ -339,11 +339,13 @@ impl App {
             }
         });
         let prefs = Preferences::load(vr);
-        let mut saber = Picker::new(
-            saber.parent().unwrap_or(Path::new(".")),
-            "saber",
-            saber.clone(),
-        );
+        // A folder starts on the built-in saber. A file selects that model.
+        let sabers = if saber.is_dir() {
+            saber.as_path()
+        } else {
+            saber.parent().unwrap_or(Path::new("."))
+        };
+        let mut saber = Picker::new(sabers, "saber", saber.clone());
         let mut hsv = Picker::new(hsv.parent().unwrap_or(Path::new(".")), "json", hsv.clone());
         for (picker, choice, flag) in [
             (&mut saber, &prefs.saber_file, "--saber"),
@@ -459,6 +461,15 @@ impl App {
         a.prefs.colors.apply(&mut a.draw);
         a.draw.samples = a.prefs.samples;
         a.import_saber();
+        if !a.prefs.trail_override
+            || a.prefs
+                .saber_file
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty())
+                != a.saber.current()
+        {
+            a.apply_model_trail();
+        }
         a.import_hsv();
         Ok(a)
     }
@@ -471,6 +482,12 @@ impl App {
             eprintln!("{}", self.error);
             self.saber.index = 0;
         }
+    }
+    fn apply_model_trail(&mut self) {
+        let t = &mut self.prefs.model.trail;
+        let d = crate::saber_settings::TrailSettings::default();
+        (t.length, t.width) = self.draw.model_trail.unwrap_or((d.length, d.width));
+        self.trails.clear();
     }
     fn import_hsv(&mut self) {
         self.profile = Profile::default();
@@ -1092,14 +1109,14 @@ impl App {
             m.start,
             (m.end() - 0.1).min(self.duration - 0.1).max(m.start),
         );
-        let mut game = m.prepare(c)?.with_visuals();
+        let mut game = m.viewer(c)?;
         let offset = if target == m.start {
             m.start
         } else {
             (t - m.offset).max(0.)
         };
         let t = offset + m.offset;
-        m.step(c, &mut game, t);
+        m.view_step(c, &mut game, t);
         self.audio = None;
         self.preview_audio = None;
         self.preview_pending = false;
@@ -1135,7 +1152,7 @@ impl App {
     pub fn movie_snapshot(&mut self, t: f32) -> Result<()> {
         let m = self.movie.as_mut().context("No replay")?;
         let t = t.clamp(m.start, m.end().max(m.start));
-        self.game = Some(m.prepare(self.chart.as_mut().unwrap())?.with_visuals());
+        self.game = Some(m.viewer(self.chart.as_mut().unwrap())?);
         self.trails.clear();
         self.feedback.skip(self.game.as_ref().unwrap());
         self.cam.reset();
@@ -1148,7 +1165,7 @@ impl App {
         let m = self.movie.as_mut().unwrap();
         let c = self.chart.as_mut().unwrap();
         let g = self.game.as_mut().unwrap();
-        let frame = m.step(c, g, t);
+        let frame = m.view_step(c, g, t);
         if let Some(audio) = &self.audio {
             audio.set_in_wall(g.inside_wall);
         }
@@ -1806,7 +1823,9 @@ impl App {
                         match kind {
                             self::Equipment::Saber => {
                                 self.saber.index = i;
+                                self.prefs.trail_override = false;
                                 self.import_saber();
+                                self.apply_model_trail();
                             }
                             self::Equipment::Hsv => {
                                 self.hsv.index = i;
@@ -2079,8 +2098,9 @@ impl App {
                     let movie = self.movie.as_ref().unwrap();
                     let t = self.audio.as_mut().unwrap().time() + movie.offset;
                     let end = movie.end();
-                    self.draw_movie(t, dt);
-                    if t >= end || t >= self.duration + 0.45 {
+                    let finished = t >= end || t >= self.duration + 0.45;
+                    self.draw_movie(if finished { end } else { t }, dt);
+                    if finished {
                         self.finish()
                     }
                     return;
@@ -4965,8 +4985,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
                 a.desktop(w);
                 capture("desktop-library")?;
                 a.vr = true;
-                let model = Path::new(library::DEFAULT_SABER);
-                if model.is_file() {
+                if let Some(model) = a.saber.files.get(1) {
                     a.draw.saber(Some(model), &a.prefs.model.saber)?;
                 }
                 // Same rendered scene for both eyes and the mirror. Look
