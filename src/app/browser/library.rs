@@ -1115,14 +1115,15 @@ impl App {
                     p.left_handed,
                     Action::Set(Setting::LeftHanded),
                 );
-                toggle(
-                    d,
-                    b,
-                    [left + 321., 590., 308., 76.],
-                    &format!("{} rules", crate::map::lanes::NEWER),
-                    p.newer,
-                    Action::Set(Setting::NewerRules),
-                );
+                let rules = format!("{} rules", crate::map::lanes::NEWER);
+                let area = [left + 321., 590., 308., 76.];
+                let song = self.filter.get(self.sel).map(|&i| &self.songs[i]);
+                if song.is_some_and(|s| s.needs_newer(self.diff)) {
+                    locked_toggle(d, b, area, &rules);
+                } else {
+                    let press = Action::Set(Setting::NewerRules);
+                    toggle(d, b, area, &rules, p.newer, press);
+                }
                 toggle(
                     d,
                     b,
