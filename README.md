@@ -115,7 +115,7 @@ On custom charts, 22 of the 28 swing rating differences equal one saber sample a
 
 Late rotations apply after their beat in both modes. A clockwise opening turn at beat zero also applies to objects on beat zero in both modes. Charts without rotation events play the same either way. Both modes support variable note jump speed and higher walls in version 4 charts.
 
-Built-in songs added after 1.44.1 and the updated 90° and 360° Expert+ charts for *POP/STARS* always use 1.47.0 rules, even with the switch off.
+Built-in songs added after 1.44.1 and the updated 90° and 360° Expert+ charts for *POP/STARS* always use 1.47.0 rules. While one of them is selected, the switch is gray and stays on.
 
 ## Performance
 

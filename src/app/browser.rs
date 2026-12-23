@@ -226,6 +226,15 @@ pub(super) fn toggle(
     switch(d, x + w - 76., y + (h - 31.) * 0.5, on);
 }
 
+/// A switch the selected chart keeps on. It is gray and cannot be pressed.
+pub(super) fn locked_toggle(d: &mut Draw, b: &mut Button<'_>, [x, y, w, h]: [f32; 4], title: &str) {
+    toggle(d, b, [x, y, w, h], "", true, Action::None);
+    line(d, x + 19., y + h * 0.5 - 11., 21., w - 112., MUTED, title);
+    let (x, y) = (x + w - 76., y + (h - 31.) * 0.5);
+    round(d, x, y, 58., 31., 15.5, 0.012, HAIRLINE);
+    round(d, x + 31., y + 4., 23., 23., 11.5, 0.014, MUTED);
+}
+
 pub(super) fn track(
     d: &mut Draw,
     [x, y, w, h]: [f32; 4],

@@ -100,13 +100,17 @@ pub struct Song {
 impl Song {
     /// The game version whose rules a new run on this chart follows.
     pub(crate) fn version(&self, index: usize, newer: bool) -> &'static str {
-        let label = &self.diffs[index].label;
-        let recent = |id| crate::ost::needs_newer(id, label);
-        if newer || self.built_in_id().is_some_and(recent) {
+        if newer || self.needs_newer(index) {
             lanes::NEWER
         } else {
             lanes::BASE
         }
+    }
+    /// Whether this chart always follows the newer rules.
+    pub(crate) fn needs_newer(&self, index: usize) -> bool {
+        self.built_in_id()
+            .zip(self.diffs.get(index))
+            .is_some_and(|(id, diff)| crate::ost::needs_newer(id, &diff.label))
     }
     /// The level ID of a built-in song, which is also its folder name.
     pub(crate) fn built_in_id(&self) -> Option<&str> {
