@@ -82,15 +82,23 @@ fn pose(a: &[f32], unity: bool) -> Pose {
     }
 }
 fn mods_string(m: Mods) -> String {
+    // The order in which BeatLeader's recorder lists them.
+    let fade = m.vision == 1;
     [
+        if fade { "DA" } else { "" },
         ["", "FS", "SF", "SS"][m.speed],
-        ["", "NF", "IF", "BE"][m.life],
-        ["", "DA", "GN", "NA"][m.vision],
+        if fade {
+            ""
+        } else {
+            ["", "", "GN", "NA"][m.vision]
+        },
         if m.no_bombs { "NB" } else { "" },
+        if m.life == 1 { "NF" } else { "" },
         if m.no_walls { "NO" } else { "" },
-        if m.small { "SC" } else { "" },
         if m.strict { "SA" } else { "" },
+        if m.small { "SC" } else { "" },
         if m.pro { "PM" } else { "" },
+        ["", "", "IF", "BE"][m.life],
     ]
     .into_iter()
     .filter(|s| !s.is_empty())
@@ -293,6 +301,11 @@ impl Capture {
                 .as_f64()
                 .map_or_else(|| chart.half_at(n, time), |x| x as f32);
             meta["jumpDistance"] = (half * 2. * chart.speed_at(time)).into();
+            // BeatLeader reads the distance before the first speed change.
+            let first = meta["half"]
+                .as_f64()
+                .map_or_else(|| n.half_at_speed(chart.speed), |x| x as f32);
+            meta["startJumpDistance"] = (first * 2. * chart.speed).into();
         }
         Some(LocalRun {
             meta,
@@ -1251,14 +1264,14 @@ mod tests {
             game.score.depleted = depleted;
             game.score.energy = if depleted { 0. } else { 0.3 };
             let run = cap.local_run(&game, &chart, Outcome::Clear, 100.).unwrap();
-            assert_eq!(run.meta["selectedMods"], "FS,NF,DA");
+            assert_eq!(run.meta["selectedMods"], "DA,FS,NF");
             assert_eq!(
                 run.meta["mods"],
-                if depleted { "FS,NF,DA" } else { "FS,DA" }
+                if depleted { "DA,FS,NF" } else { "DA,FS" }
             );
             assert_eq!(run.meta["modifiedScore"], game.score.adjusted(mods));
         }
-        assert_eq!(cap.meta["mods"], "FS,NF,DA");
+        assert_eq!(cap.meta["mods"], "DA,FS,NF");
     }
     #[test]
     fn offline_replay_export_check() -> Result<()> {

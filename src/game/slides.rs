@@ -102,13 +102,21 @@ impl Slides {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::tests::chart_from_json;
+    use crate::game::tests::chart_needing;
 
     // The arc lasts from 2 to 5 seconds.
     fn chart(head: &str, custom: &str) -> Chart {
-        chart_from_json(&format!(
+        let text = format!(
             r#"{{"version":"3.2.0","colorNotes":[{head}],"sliders":[{{"b":4,"x":1,"y":1,"c":0,"tb":10,"tx":1,"ty":1,"customData":{{{custom}}}}}]}}"#
-        ))
+        );
+        chart_needing(
+            &text,
+            if custom.is_empty() {
+                ""
+            } else {
+                "Noodle Extensions"
+            },
+        )
     }
     const NOTE: &str = r#"{"b":4,"x":1,"y":1,"c":0,"d":0}"#;
 

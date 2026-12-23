@@ -1322,8 +1322,29 @@ impl Wall {
 #[cfg(test)]
 mod checks {
     use super::*;
-    use crate::game::tests::{chart_from_json, chart_needing};
+    use crate::game::tests::chart_needing;
     use crate::map::{Chart, HIT_DEPTH};
+    fn chart_from_json(beatmap: &str) -> Chart {
+        chart_needing(beatmap, "Noodle Extensions")
+    }
+    #[test]
+    fn charts_without_the_requirement_keep_only_colors() {
+        let text = r#"{"colorNotes":[{"b":4,"x":1,"customData":{"color":[0.8,0.6,0.4],"track":"a","coordinates":[2,2],"noteJumpMovementSpeed":30,"noteJumpStartBeatOffset":1,"uninteractable":true,"animation":{"offsetPosition":[1,0,0]}}}],
+            "customData":{"fakeColorNotes":[{"b":5,"x":1}],"customEvents":[{"b":0,"t":"AnimateTrack","d":{"track":"a","offsetPosition":[1,0,0]}}]}}"#;
+        let bare = r#"{"colorNotes":[{"b":4,"x":1}]}"#;
+        let plain = chart_needing(bare, "Chroma");
+        for need in ["Chroma", ""] {
+            let c = chart_needing(text, need);
+            assert_eq!(c.notes.len(), 1);
+            let (a, b) = (&c.notes[0], &plain.notes[0]);
+            assert_eq!((a.speed, a.half, a.fake), (b.speed, b.half, false));
+            for t in [1.5, 1.9, 2.] {
+                assert_eq!(a.sample(t).p, b.sample(t).p);
+            }
+            assert_eq!(a.sample(2.).tint, Some([0.8, 0.6, 0.4, 1.]));
+        }
+        assert_ne!(chart_from_json(text).notes[0].speed, plain.notes[0].speed);
+    }
     #[test]
     fn parent_and_player_cancel_across_seeks() {
         let c = chart_from_json(

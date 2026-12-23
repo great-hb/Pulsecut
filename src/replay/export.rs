@@ -99,7 +99,16 @@ pub fn encode(
     let end = required_string(meta, "end")?;
     let height = number(meta, "height", 0.4, 3.5)?;
     let start = number(meta, "start", 0.0, MAX_TIME)?;
-    let jump_distance = number(meta, "jumpDistance", 0.0, 1000.0)?;
+    let jump_distance = number(
+        meta,
+        if meta["startJumpDistance"].is_null() {
+            "jumpDistance"
+        } else {
+            "startJumpDistance"
+        },
+        0.0,
+        1000.0,
+    )?;
     let fail_time = number(meta, "failTime", 0.0, MAX_TIME)?;
     let practice_speed = number(meta, "practiceSpeed", 0.0, 10.0)?;
     let offset = number(meta, "offset", -0.31, 0.31)?;

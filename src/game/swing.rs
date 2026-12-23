@@ -499,11 +499,23 @@ impl Rating {
             side(self.rate_after, self.after, self.uncapped[1]),
         ]
     }
+    /// The note's plane and the old tip's distance to it, if the tip crossed.
+    fn crossing(&self, s: Sweep) -> Option<(V, f32)> {
+        let plane = normalized(cross(self.normal, self.forward));
+        let offset = -dot(plane, self.center);
+        let a = dot(plane, s.previous_tip) + offset;
+        let b = dot(plane, s.tip) + offset;
+        ((a > 0.) != (b > 0.)).then_some((plane, a))
+    }
     pub(super) fn step(&mut self, hand: &Hand, now: f32, rate: f32, s: Option<Sweep>) -> bool {
         if (self.crossed && (!self.rate_after || self.after >= 1.)) || now - self.time > 0.4 * rate
         {
             // The BeatLeader recorder still counts the sample that ends it.
-            if let Some(seg) = hand.segments.back() {
+            // If that sample is also the first to cross the note, the recorder
+            // starts its sum again, and the capped rating is what gets saved.
+            if !self.crossed && s.is_some_and(|s| self.crossing(s).is_some()) {
+                self.uncapped[1] = 0.;
+            } else if let Some(seg) = hand.segments.back() {
                 let diff = angle(seg.normal, self.normal);
                 self.uncapped[1] += step_points(seg.angle, diff, 60.);
             }
@@ -511,11 +523,7 @@ impl Rating {
         }
         if !self.crossed {
             if let Some(s) = s {
-                let plane = normalized(cross(self.normal, self.forward));
-                let offset = -dot(plane, self.center);
-                let a = dot(plane, s.previous_tip) + offset;
-                let b = dot(plane, s.tip) + offset;
-                if (a > 0.) != (b > 0.) {
+                if let Some((plane, a)) = self.crossing(s) {
                     let ray = normalized(s.tip - s.previous_tip);
                     let dot = dot(ray, plane);
                     let distance = if dot.abs() < f32::MIN_POSITIVE * 8. {
@@ -673,6 +681,27 @@ mod tests {
         assert!(!arc.step(&hand, 0.03, 1., None));
         assert!((r.before - 0.35).abs() < 0.0001);
         assert!((r.after - 0.25).abs() < 0.0001);
+    }
+    #[test]
+    fn a_swing_that_runs_out_while_crossing_keeps_the_capped_rating() {
+        let ending = |last: f32| {
+            let mut hand = Hand::default();
+            hand.sample(Some(Blade::from_pose(pose(-35.), 0.)));
+            let first = hand
+                .sample(Some(Blade::from_pose(pose(-15.), 0.01)))
+                .unwrap();
+            let note = V(0., 0., -0.65);
+            let mut r = Rating::start(&hand, first, note, V::FRONT, Kind::Tap, 0.01, 1.);
+            for _ in 0..4 {
+                assert!(r.step(&hand, 0.02, 1., None));
+            }
+            assert!(!r.crossed && r.after == 1.);
+            let sweep = hand.sample(Some(Blade::from_pose(pose(last), 0.5)));
+            assert!(!r.step(&hand, 0.5, 1., sweep));
+            r.beatleader()[1]
+        };
+        assert!(ending(-5.) > 1.5);
+        assert_eq!(ending(5.), 1.);
     }
     #[test]
     fn plane_weight_and_strict_angle_boundaries() {

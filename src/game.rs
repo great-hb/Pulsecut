@@ -386,6 +386,9 @@ pub struct Game {
     // the combo and multiplier react only to the first.
     touching: Vec<usize>,
     wall_transform: Option<(f32, V, f32)>,
+    /// Jump speed when each wall appeared, in chart order. A wall keeps the
+    /// hit box length it had then, even if the speed changes later.
+    wall_speeds: Vec<f32>,
     recording: Option<std::collections::VecDeque<(f32, Option<(usize, crate::bsor::Note)>)>>,
     pending: Vec<(usize, u8, usize)>,
 }
@@ -459,6 +462,7 @@ impl Game {
             slides: Default::default(),
             touching: Vec::new(),
             wall_transform: None,
+            wall_speeds: Vec::new(),
             recording: None,
             pending: Vec::with_capacity(32),
         }
@@ -796,6 +800,7 @@ impl Game {
                 now,
                 head,
                 pace,
+                (previous_time, previous_head, last_pace),
                 self.speed_changed,
                 &self.done,
                 &mut self.link_depth,
@@ -972,7 +977,9 @@ impl Game {
                 .unwrap_or((now, head, pace));
             let at_head = time - (WALL_DEPTH + head.2 - c.depth(before, 0)) / speed;
             let span = time - at_head;
-            for index in c.nearby_walls(time, span.max(0.), (-span).max(0.)) {
+            // A wall that appeared at a higher speed can outlast its end time.
+            let late = if c.changes_speed() { 0.15 } else { 0. };
+            for index in c.nearby_walls(time, span.max(late), (-span).max(0.)) {
                 let wall = &c.walls[index];
                 // The prefix maximum in wall_range also spans shorter walls
                 // that ended while a longer one is still active.
@@ -985,10 +992,14 @@ impl Game {
                             .sample(time, c.depth(before, wall.turn), speed, c.wall_jump(speed))
                             .is_some_and(|s| s.contains(head))
                 } else {
+                    let end = match self.wall_speeds.get(index) {
+                        Some(&own) if own != speed => wall.t + (wall.end - wall.t) * own / speed,
+                        _ => wall.end,
+                    };
                     // Obstacles stop counting 0.15 s after their end time.
                     time <= wall.end + 0.15
                         && wall.t <= at_head
-                        && at_head <= wall.end
+                        && at_head <= end
                         && (head.0 - wall.center.0).abs() <= wall.ext.0
                         && (head.1 - wall.center.1).abs() <= wall.ext.1
                 };
@@ -1043,26 +1054,24 @@ impl Game {
                     let contact = |idx: usize, fault| {
                         let n = &c.notes[idx];
                         let p = point(n.sample_at(now, head, pace).p);
-                        // Approximate the prefab's cached bounds at the origin.
-                        // Unity's actual pooled collider bounds are not recorded.
+                        // The game reads a box's radius once, when it creates
+                        // the note one meter above the floor and before it
+                        // scales small notes.
                         let resized = self.links.as_ref().filter(|_| fault == 0);
                         let r: f32 = if n.kind == Kind::Bomb {
                             0.18
                         } else if let (Kind::Link, Some(links)) = (n.kind, resized) {
                             links.radius(idx)
-                        } else if m.pro && !n.burst_head && n.kind != Kind::Link {
-                            0.25
-                        } else {
-                            // At the origin the extended bounds.max is
-                            // (0.4, 0.25, 0.25) in Unity coordinates.
-                            let size = if fault == 0 { 0.4 } else { 0.175 };
-                            size * if m.small && n.kind == Kind::Link && fault != 0 {
-                                0.5
-                            } else if m.small {
-                                0.75
+                        } else if n.kind == Kind::Link {
+                            if fault == 0 {
+                                links::RADIUS
                             } else {
-                                1.
+                                1.05
                             }
+                        } else if fault == 0 || (m.pro && !n.burst_head) {
+                            1.25
+                        } else {
+                            1.175
                         };
                         (
                             (sweep.distance_sq(p) as f64 - r as f64 * r as f64) as f32,
@@ -1121,6 +1130,14 @@ impl Game {
                 self.speed_changed,
                 &mut self.link_depth,
             );
+        }
+        if c.changes_speed() {
+            while let Some(wall) = c.walls.get(self.wall_speeds.len()) {
+                if wall.t - now > wall.spawn_ahead() {
+                    break;
+                }
+                self.wall_speeds.push(self.speed);
+            }
         }
         // The recording also needs the order in which the sabers met the notes.
         let contacts: Vec<_> = if self.journal.is_some() {
@@ -1714,6 +1731,31 @@ pub(crate) mod tests {
             g.tick(&c, end + offset + 0.01, [None; 2], head);
             assert_eq!(g.score.walls, hits, "{offset}");
         }
+    }
+
+    #[test]
+    fn a_wall_keeps_the_length_it_appeared_with() {
+        let exit = |change: &str| {
+            let mut c = chart_from_json(&format!(
+                r#"{{"version":"3.3.0","obstacles":[{{"b":4,"d":2,"x":1,"y":0,"w":2,"h":5}}],
+                "njsEvents":[{{"b":3.5,"i":0}}],"njsEventData":[{{"d":{change},"e":-1}}]}}"#
+            ));
+            c.place(None, |_| 1.6);
+            let mut g = Game::new(&c, Mods::default(), 0.);
+            g.record_replay();
+            for i in 1..=400 {
+                g.tick(&c, i as f32 * 0.01, [None; 2], V(0., 1.6, 0.));
+            }
+            let walls = &g.journal.as_ref().unwrap().walls;
+            assert_eq!(walls.len(), 1);
+            walls[0].exit_time.unwrap() - c.walls[0].end
+        };
+        // Slower walls take longer to pass, up to the 0.15 s limit.
+        let (same, slower, faster) = (exit("0"), exit("-5"), exit("10"));
+        // The head leaves 0.65 m behind the wall, seen one frame later.
+        assert!((same - 0.075).abs() < 0.015, "{same}");
+        assert!((slower - 0.15).abs() < 0.03, "{slower}");
+        assert!((faster + 0.5).abs() < 0.05, "{faster}");
     }
 
     #[test]
