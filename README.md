@@ -6,13 +6,18 @@ Pulsecut is a standalone Windows rhythm game built in Rust with OpenXR and OpenG
 
 ![Four seconds of a BeatLeader replay rendered in Pulsecut](docs/replay.gif)
 
-*Replay excerpt from **sink to the deep sea world**, mapped by Oddloop. The viewer uses recorded cuts and the saved score. Playback agreement alone does not verify live scoring.*
+**sink to the deep sea world** mapped by Oddloop (Expert+). The first burst reaches 13 notes in one second.
 
 ![First Light in the Pulsecut song library, with setup controls on the left and the leaderboard on the right](docs/screenshots/browse.png)
 
 **Scores stay local.** You can browse public scores and replays from the song screen. This edition has no BeatLeader, ScoreSaber or AccSaber sign-in, account linking or score submission.
 
-**Scoring parity.** Pulsecut aims for 1:1 scoring with Beat Saber on supported charts. Some edge cases still differ. Score submission would be possible in principle with provider approval and a separate integration. It is outside this project's scope.
+**Scoring parity.** Pulsecut aims for 1:1 scoring with Beat Saber on supported charts. Two limits matter when comparing results.
+
+- **Noodle Extensions.** Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
+- **Motion verification.** In tests with variable jump speed, five chain links across *Badly* and *KILLSHOT* registered one frame early when Pulsecut reconstructed cuts from recorded poses. The cause is unresolved. This comparison alone cannot establish a live scoring difference. Normal replay viewing uses the saved judgments when available.
+
+Score submission would be possible in principle with provider approval and a separate integration. It is outside this project's scope.
 
 ## Get playing
 
@@ -78,7 +83,7 @@ BeatLeader and ScoreSaber playback use recorded judgments where available and th
 Enable **Player → Record replays** and finish a manual VR run. A clear or failure with recorded judgments and a chart identifier saves a **.bsor** beside the native **.pcut** in `PulsecutReplays`. Practice and autoplay do not produce these exports. Desktop runs can record PCUT only.
 
 - Open **Replays** to review the native recording, or run `.\Pulsecut.exe --desktop --replay ".\PulsecutReplays\example.bsor"` with the matching chart installed.
-- To view the export externally, open [BeatLeader's replay viewer](https://replay.beatleader.xyz/) and choose the local BSOR file. The viewer needs the matching map. A generated or private chart may be unavailable by hash. The open-source decoder has been tested with a sample export. Full playback depends on the viewer and chart.
+- To view the export externally, open [BeatLeader's replay viewer](https://replayer.beatleader.com/) and choose the local BSOR file. The viewer needs the matching map. A generated or private chart may be unavailable by hash. A sample export passed the previous viewer’s decoder. Playback in the new viewer is unverified.
 - The export identifies the recorder as Pulsecut and the player as **Local Player** with ID **0**. Treat both formats as private. Motion, timestamps, equipment, settings and chart information can still identify you. Opening a file with another service is your choice.
 
 **Network use.** Selecting a chart can request public standings, artwork and ratings automatically. Discover sends search terms and map identifiers to external services. Network providers can see your IP address. Local scores and recordings stay on this PC. See [security notes](SECURITY.md).
