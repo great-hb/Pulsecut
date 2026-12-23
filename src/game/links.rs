@@ -2,7 +2,7 @@
 //! game resizes the hit box of every link in play. It never resets that size,
 //! so a new link starts with the depth its object had before.
 use crate::{
-    map::{Chart, Kind, Note},
+    map::{Chart, Kind, Sample},
     math::V,
 };
 
@@ -17,20 +17,22 @@ pub(super) struct Links {
     radii: Vec<f32>,
 }
 
-/// Radius of a link that was never resized.
-const RADIUS: f32 = 0.4;
+/// Radius of a link that was never resized. The game reads it when it creates
+/// the link one meter above the floor.
+pub(super) const RADIUS: f32 = 1.1;
 
 impl Links {
     pub fn radius(&self, i: usize) -> f32 {
         self.radii[i]
     }
 
-    fn corner(n: &Note, p: V, grown: f32) -> f32 {
-        let (s, c) = n.angle.sin_cos();
-        let (s, c) = (s.abs(), c.abs());
-        let x = p.0 + 0.4 * c + 0.1 * s;
-        let y = p.1 + 0.4 * s + 0.1 * c;
-        x.max(y).max(0.25 - p.2 + grown * 0.5)
+    /// The far corner of the box as the link stands now. A link rolls into its
+    /// direction during the first eighth of its jump.
+    fn corner(s: &Sample, grown: f32) -> f32 {
+        let [right, up, _] = s.axes;
+        let x = s.p.0 + 0.4 * right.0.abs() + 0.1 * up.0.abs();
+        let y = s.p.1 + 0.4 * right.1.abs() + 0.1 * up.1.abs();
+        x.max(y).max(0.25 - s.p.2 + grown * 0.5)
     }
 
     /// A box that is switched off has no size, so only its position counts.
@@ -64,12 +66,16 @@ impl Links {
     }
 
     /// Resizes the links in play and returns those that finished their jump.
+    /// The game reads a box's place before physics learns about this frame's
+    /// movement, so the radius comes from `last`, the time, head and speed of
+    /// the frame before.
     pub fn moved(
         &mut self,
         chart: &Chart,
         now: f32,
         head: V,
         speed: f32,
+        last: (f32, V, f32),
         changed: bool,
         done: &[bool],
         depths: &mut [f32],
@@ -80,12 +86,11 @@ impl Links {
             let n = &chart.notes[i];
             if changed {
                 let before = std::mem::replace(&mut depths[i], Self::depth(chart, i, speed));
-                let p = n.sample_at(now, head, speed).p;
                 // The box is switched off outside its jump.
                 radii[i] = if done[i] || n.t - now > n.half_at_speed(speed) {
-                    Self::empty(p)
+                    Self::empty(n.sample_at(now, head, speed).p)
                 } else {
-                    Self::corner(n, p, depths[i] - before)
+                    Self::corner(&n.sample_at(last.0, last.1, last.2), depths[i] - before)
                 };
             }
             let flying = now - n.t < n.half_at_speed(speed);
@@ -122,9 +127,12 @@ impl Links {
             self.ahead.pop();
             let kept = self.free.pop().unwrap_or((0., RADIUS));
             (depths[i], self.radii[i]) = if changed {
+                // A new link stands at the far end of its lane until it moves
+                // for the first time.
+                let start = n.t - n.half_at_speed(speed) - 0.5;
                 (
                     Self::depth(chart, i, speed),
-                    Self::empty(n.sample_at(now, head, speed).p),
+                    Self::empty(n.sample_at(start, head, speed).p),
                 )
             } else {
                 kept
@@ -161,15 +169,19 @@ mod tests {
         let own = [depths[ids[0]], depths[ids[1]]];
         assert!(own[0] > 0.);
         // The box is still switched off, so its radius is the distance ahead.
-        let waiting = c.notes[ids[0]].sample_at(start, head, c.speed).p;
+        // It waits at the far end of its lane, half a second before its jump.
+        let n = &c.notes[ids[0]];
+        let far = n.t - n.half_at_speed(c.speed) - 0.5;
+        let waiting = n.sample_at(far, head, c.speed).p;
         assert_eq!(links.radius(ids[0]), -waiting.2);
         assert!(links.radius(ids[0]) > 1.);
-        // Resizing during the jump measures the box where it is.
+        // Resizing during the jump measures the box where it was a frame ago.
         links.moved(
             &c,
-            c.notes[ids[0]].t,
+            c.notes[ids[0]].t + 0.01,
             head,
             c.speed,
+            (c.notes[ids[0]].t, head, c.speed),
             true,
             &done,
             &mut depths,

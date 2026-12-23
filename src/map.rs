@@ -126,7 +126,8 @@ impl Song {
 fn level_authors(info: &J) -> (String, String) {
     let legacy = s(info, "_levelAuthorName").trim();
     if !legacy.is_empty() {
-        return (legacy.to_owned(), legacy.to_owned());
+        let names: Vec<_> = legacy.split([',', '&']).map(str::trim).collect();
+        return (credit(&names), names.join(","));
     }
     let mut names = Vec::new();
     let mut mappers = String::new();
@@ -146,12 +147,14 @@ fn level_authors(info: &J) -> (String, String) {
             mappers = names.join(",");
         }
     }
-    let authors = match names.split_last() {
+    (credit(&names), mappers)
+}
+fn credit(names: &[&str]) -> String {
+    match names.split_last() {
         None => String::new(),
         Some((last, [])) => last.to_string(),
         Some((last, rest)) => format!("{} & {last}", rest.join(", ")),
-    };
-    (authors, mappers)
+    }
 }
 
 pub fn song(dir: &Path) -> Result<Song> {
@@ -301,7 +304,10 @@ impl Tempo {
                 }
             }
         }
-        if points.len() == 1 {
+        if points.len() > 1 {
+            // The measured regions replace the song's own tempo.
+            points.remove(0);
+        } else {
             let mut changes = Vec::new();
             // Legacy _customData._BPMChanges stores the editor's grid.
             // V2 note beats already reflect those adjustments.
@@ -333,7 +339,9 @@ impl Tempo {
         self.0[self.0.partition_point(|x| x.0 <= b).saturating_sub(1)].2
     }
     fn at(&self, b: f32) -> f32 {
-        let (beat, t, bpm) = self.0[self.0.partition_point(|x| x.0 <= b).saturating_sub(1)];
+        // Like the game, a beat on a boundary still belongs to the tempo
+        // before it. The next region can start a rounding step away.
+        let (beat, t, bpm) = self.0[self.0.partition_point(|x| x.0 < b).saturating_sub(1)];
         beat_seconds(t, b, beat, bpm)
     }
 }
@@ -617,6 +625,9 @@ pub struct Wall {
 }
 
 impl Wall {
+    pub(crate) fn spawn_ahead(&self) -> f32 {
+        self.spawn_ahead
+    }
     // Obstacles keep the jump offset of their spawn frame. The bottom cannot
     // drop below 0.1 m and the top is cut off at 3.1 m. Noodle walls skip
     // the lower limit, and a custom height also skips the upper one.
@@ -658,6 +669,63 @@ pub(crate) fn jump_gravity(height: f32, half: f32) -> f32 {
 }
 fn minimum_speed(changes: &[SpeedChange], base: f32) -> f32 {
     (base + changes.iter().map(|e| e.relative).fold(0., f32::min)).max(0.01)
+}
+/// The game's curves between two speed changes, by their number in the map
+/// file. It ignores the sine, cubic, quart, quint and expo curves and holds
+/// the old speed until the next change.
+fn speed_curve(easing: i32, t: f32) -> f32 {
+    let pow = |x: f32, y: f32| (x as f64).powf(y as f64) as f32;
+    let sin = |x: f32| (x as f64).sin() as f32;
+    let bounce = |t: f32| {
+        if t < 372. / 1023. {
+            7.5625 * t * t
+        } else if t < 744. / 1023. {
+            let t = t - 558. / 1023.;
+            7.5625 * t * t + 0.75
+        } else if t < 930. / 1023. {
+            let t = t - 837. / 1023.;
+            7.5625 * t * t + 0.9375
+        } else {
+            let t = t - 21. / 22.;
+            7.5625 * t * t + 63. / 64.
+        }
+    };
+    let third = std::f32::consts::PI * 2. / 3.;
+    let ninth = std::f32::consts::PI * 4. / 9.;
+    match easing {
+        0 => t,
+        1 => t * t,
+        2 => 1. - (1. - t) * (1. - t),
+        3 if t < 0.5 => 2. * t * t,
+        3 => -1. + (4. - 2. * t) * t,
+        19 => 1. - (1. - pow(t, 2.)).sqrt(),
+        20 => (1. - pow(t - 1., 2.)).sqrt(),
+        21 if t < 0.5 => (1. - (1. - pow(2. * t, 2.)).sqrt()) / 2.,
+        21 => ((1. - pow(-2. * t + 2., 2.)).sqrt() + 1.) / 2.,
+        22 => 2.70158 * t * t * t - 1.70158 * t * t,
+        23 => 1. + 2.70158 * pow(t - 1., 3.) + 1.70158 * pow(t - 1., 2.),
+        24 if t < 0.5 => pow(2. * t, 2.) * (7.189819 * t - 2.5949094) / 2.,
+        24 => (pow(2. * t - 2., 2.) * (3.5949094 * (t * 2. - 2.) + 2.5949094) + 2.) / 2.,
+        25..=27 if t == 0. || t == 1. => t,
+        25 => -pow(2., 10. * t - 10.) * sin((t * 10. - 10.75) * third),
+        26 => pow(2., -10. * t) * sin((t * 10. - 0.75) * third) + 1.,
+        27 if t < 0.5 => -(pow(2., 20. * t - 10.) * sin((20. * t - 11.125) * ninth)) / 2.,
+        27 => pow(2., -20. * t + 10.) * sin((20. * t - 11.125) * ninth) / 2. + 1.,
+        28 => 1. - bounce(1. - t),
+        29 => bounce(t),
+        30 if t < 0.5 => (1. - bounce(1. - 2. * t)) / 2.,
+        30 => (1. + bounce(2. * t - 1.)) / 2.,
+        100 if t < 0.517 => 5.014 * t * t * t,
+        100 => {
+            let t = 1.665 * (t - 0.4) - 1.;
+            1. + 2.70158 * pow(t, 3.) + 1.70158 * pow(t, 2.)
+        }
+        101 if t < 0.3 => 37.037 * t * t * t,
+        101 => pow(2., -10. * (t - 0.2)) * sin(t * 10. * third) + 1.,
+        102 if t < 372. / 1023. => 20.796 * t * t * t,
+        102 => bounce(t),
+        _ => 0.,
+    }
 }
 fn speed_events(m: &J, tempo: &Tempo) -> Vec<SpeedChange> {
     let mut events: Vec<_> = list(&m["njsEvents"])
@@ -909,16 +977,10 @@ impl Chart {
         let prev = &self.changes[end - 1];
         let mut delta = prev.relative;
         if let Some(next) = self.changes.get(end) {
-            let u = ((time - prev.time) / (next.time - prev.time)).min(1.);
-            let f = match next.easing {
-                -1 => 0.,
-                1 => u * u,
-                2 => u * (2. - u),
-                3 if u < 0.5 => 2. * u * u,
-                3 => 1. - 2. * (1. - u).powi(2),
-                _ => u,
-            };
-            delta += (next.relative - delta) * f;
+            let u = ((time - prev.time) / (next.time - prev.time))
+                .min(1.)
+                .max(0.);
+            delta += (next.relative - delta) * speed_curve(next.easing, u);
         }
         (self.speed + delta).max(0.01)
     }
@@ -1256,6 +1318,78 @@ impl HeightTracker {
         self.weight *= Self::DECAY;
     }
 }
+/// Noodle Extensions only acts on charts that require it. In any other chart,
+/// even one that suggests it, the game ignores this data. Chroma's colors stay.
+fn drop_noodle_data(map: &mut J) {
+    const COLOR: [&str; 2] = ["color", "_color"];
+    fn keep(o: &mut J, keys: &[&str]) {
+        if let Some(o) = o.as_object_mut() {
+            o.retain(|k, _| keys.contains(&k.as_str()) || COLOR.contains(&k.as_str()));
+        }
+    }
+    for key in [
+        "_notes",
+        "colorNotes",
+        "bombNotes",
+        "_obstacles",
+        "obstacles",
+        "_sliders",
+        "sliders",
+        "burstSliders",
+        "colorNotesData",
+        "bombNotesData",
+        "obstaclesData",
+    ] {
+        for o in map
+            .get_mut(key)
+            .and_then(J::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            for custom in ["customData", "_customData"] {
+                let Some(custom) = o.get_mut(custom) else {
+                    continue;
+                };
+                keep(custom, &["track", "_track", "animation", "_animation"]);
+                for animation in ["animation", "_animation"] {
+                    if let Some(animation) = custom.get_mut(animation) {
+                        keep(animation, &[]);
+                    }
+                }
+            }
+        }
+    }
+    for custom in ["customData", "_customData"] {
+        let Some(custom) = map.get_mut(custom).and_then(J::as_object_mut) else {
+            continue;
+        };
+        custom.retain(|k, _| !k.starts_with("fake"));
+        for events in ["customEvents", "_customEvents"] {
+            let Some(events) = custom.get_mut(events).and_then(J::as_array_mut) else {
+                continue;
+            };
+            events.retain(|e| matches!(s(e, "t|_type"), "AnimateTrack" | "AssignPathAnimation"));
+            for event in events {
+                for data in ["d", "_data"] {
+                    if let Some(data) = event.get_mut(data) {
+                        keep(
+                            data,
+                            &[
+                                "track",
+                                "_track",
+                                "duration",
+                                "_duration",
+                                "easing",
+                                "_easing",
+                                "repeat",
+                            ],
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
 fn grid(x: f32, y: f32, noodle: bool) -> V {
     // Noodle Extensions uses one linear relationship for the jump
     // apex of all rows, including fractional and out-of-grid positions.
@@ -1370,7 +1504,10 @@ pub(crate) fn load_timed(
 ) -> Result<Chart> {
     let diff = &song.diffs[index];
     let rotates = matches!(diff.label.split(' ').next(), Some("90Degree" | "360Degree"));
-    let m = read(&diff.file)?;
+    let mut m = read(&diff.file)?;
+    if !diff.noodle {
+        drop_noodle_data(&mut m);
+    }
     let mut tempo = Tempo::new(song, &m)?;
     if scale != 1. {
         ensure!(
@@ -1562,6 +1699,14 @@ pub(crate) fn load_timed(
     let mut slider_times: Vec<_> = sliders.iter().flat_map(|s| [s.start, s.end]).collect();
     slider_times.sort_by(f32::total_cmp);
     notes.sort_by(|a, b| a.t.total_cmp(&b.t));
+    // Left-handed play works some pairs out again after mirroring. Beat Saber
+    // never gets to the last notes of each color there.
+    let last = [0, 1].map(|hand| {
+        notes
+            .iter()
+            .rfind(|n| n.hand == hand && n.kind != Kind::Bomb)
+            .map_or(0., |n| n.t)
+    });
     let mut i = 0;
     while i < notes.len() {
         let j = notes.partition_point(|x| x.t <= notes[i].t + 0.001);
@@ -1602,10 +1747,14 @@ pub(crate) fn load_timed(
             }
             if guide.any || tilt.abs() <= 40. {
                 guide.angle = (direction(guide.direction) + tilt).to_radians();
-                let extra = if other.any && (4..=7).contains(&guide.direction) {
-                    45.
-                } else {
+                // Beat Saber pairs notes again after mirroring, so the dot leans
+                // the same way for left-handed play. The mirror negates this.
+                let extra = if !other.any || !(4..=7).contains(&guide.direction) {
                     0.
+                } else if rules.left && guide.t < last[hand] - 0.001 {
+                    -45.
+                } else {
+                    45.
                 };
                 other.angle = (direction(other.direction) + tilt + extra).to_radians();
             }
@@ -1634,7 +1783,9 @@ pub(crate) fn load_timed(
                 let dy = a.p.1 - b.p.1;
                 // In the same row the right note goes over the left one. That is
                 // decided after mirroring, so left-handed play swaps the two.
-                let side = if dx * dy < 0. || dy == 0. && rules.left {
+                let side = if dx * dy < 0.
+                    || dy == 0. && rules.left && a.t < last[0].max(last[1]) - 0.001
+                {
                     -dx.signum()
                 } else {
                     dx.signum()
@@ -1820,7 +1971,8 @@ pub(crate) fn load_timed(
                 let p = from + inter * (2. * q * t) + tail_rel * (t * t);
                 let tangent = inter * (2. * q) + (tail_rel - inter) * (2. * t);
                 links.push(Note {
-                    t: start + (end - start) * u,
+                    // The game keeps full precision until the final time.
+                    t: (start as f64 + (end as f64 - start as f64) * u as f64) as f32,
                     p,
                     base_y: p.1,
                     start: V(p.0, floor, p.2),
@@ -2090,6 +2242,37 @@ mod tests {
     }
 
     #[test]
+    fn speed_changes_follow_the_games_curves() {
+        // Worked out by hand from the game's formulas.
+        for (easing, t, want) in [
+            (0, 0.25, 0.25),
+            (1, 0.5, 0.25),
+            (2, 0.5, 0.75),
+            (3, 0.75, 0.875),
+            (19, 0.6, 0.2),
+            (20, 0.4, 0.8),
+            (22, 0.5, -0.0876975),
+            (29, 0.5, 0.765625),
+            (28, 0.5, 0.234375),
+            (100, 0.5, 0.62675),
+            (101, 0.2, 0.296296),
+            (101, 0.45, 1.0),
+            (102, 0.2, 0.166368),
+            (102, 0.5, 0.765625),
+            // Ignored by the game, which waits for the next change.
+            (-1, 0.9, 0.),
+            (4, 0.9, 0.),
+            (18, 0.9, 0.),
+        ] {
+            let got = speed_curve(easing, t);
+            assert!((got - want).abs() < 1e-4, "{easing} at {t}: {got}");
+        }
+        for easing in [0, 1, 2, 3, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] {
+            assert!(speed_curve(easing, 0.).abs() < 1e-5, "{easing}");
+            assert!((speed_curve(easing, 1.) - 1.).abs() < 1e-5, "{easing}");
+        }
+    }
+    #[test]
     fn left_handed_charts_are_mirrored() {
         let dir = fixture(&[
             (
@@ -2168,6 +2351,34 @@ mod tests {
         assert_eq!((turned.turn, turned.direction), (-30, 2));
     }
 
+    #[test]
+    fn paired_dots_lean_the_same_way_left_handed() {
+        // Beat Saber sets this tilt again after mirroring the chart.
+        let dir = fixture(&[
+            ("Info.dat", &v2_info("Expert.dat")),
+            (
+                "Expert.dat",
+                r#"{"version":"3.3.0","colorNotes":[{"b":2,"x":0,"y":1,"c":0,"d":6},{"b":2,"x":1,"y":2,"c":0,"d":8},{"b":4,"x":0,"y":1,"c":0,"d":6},{"b":4,"x":1,"y":2,"c":0,"d":8}]}"#,
+            ),
+        ]);
+        let song = song(&dir).unwrap();
+        for left in [false, true] {
+            let chart = load_for(&song, 0, lanes::Rules::default().handed(left)).unwrap();
+            // The last pair keeps the mirrored tilt, as it does in the game.
+            for (at, want) in [(0, 45.), (1, if left { -45. } else { 45. })] {
+                let dot = chart.notes.iter().filter(|n| n.any).nth(at).unwrap();
+                let tilt: f32 = (dot.angle - direction(8).to_radians()).to_degrees();
+                assert!(
+                    (tilt - want)
+                        .rem_euclid(180.)
+                        .min((want - tilt).rem_euclid(180.))
+                        < 0.01,
+                    "left {left}, pair {at}: {tilt}"
+                );
+            }
+        }
+        remove_fixture(&dir);
+    }
     #[test]
     fn left_handed_mod_charts_match_the_mods() {
         let info = v2_info("Expert.dat").replace(
@@ -2250,6 +2461,19 @@ mod tests {
         let dir = fixture(&[("Info.dat", &info)]);
         let legacy = song(&dir).unwrap();
         assert_eq!(legacy.subtitle, "Mix");
+        for (credit, shown, mappers) in [
+            ("A & B", "A & B", "A,B"),
+            ("A, B & C", "A, B & C", "A,B,C"),
+            ("A,B", "A & B", "A,B"),
+        ] {
+            assert_eq!(
+                level_authors(&serde_json::json!({"_levelAuthorName": credit})),
+                (shown.to_owned(), mappers.to_owned())
+            );
+        }
+        let tempo = Tempo(vec![(0., 0., 60.), (4., 4.5, 120.)]);
+        assert_eq!(tempo.at(4.), 4.);
+        assert_eq!(tempo.at(5.), 5.);
         assert_eq!(legacy.level_authors, "M");
         assert_eq!(legacy.diffs[0].environment, "DefaultEnvironment");
         fs::write(
@@ -2303,7 +2527,13 @@ mod tests {
     #[test]
     fn v2_arcs_and_named_noodle_curves_load_from_fixture() {
         let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
+            (
+                "Info.dat",
+                &v2_info("Expert.dat").replace(
+                    r#""_noteJumpStartBeatOffset":0"#,
+                    r#""_noteJumpStartBeatOffset":0,"_customData":{"_requirements":["Noodle Extensions"]}"#,
+                ),
+            ),
             (
                 "Expert.dat",
                 r#"{
