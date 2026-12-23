@@ -97,14 +97,13 @@ Pulsecut and Beat Saber 1.44.1 played the same replay on the same PC, at the sam
 | | CPU time | GPU time | Memory |
 | --- | --- | --- | --- |
 | Beat Saber, lowest settings | 9.35 ms | 0.65 ms | 2,311 MB |
-| Pulsecut, no antialiasing, desktop mirror on | 3.62 ms | 0.30 ms | 182 MB |
 | Pulsecut, no antialiasing, desktop mirror off | 2.93 ms | 0.22 ms | 163 MB |
 | Pulsecut, 2× MSAA, desktop mirror on | 3.53 ms | 0.42 ms | 181 MB |
 | Pulsecut, 2× MSAA, desktop mirror off (default) | 3.06 ms | 0.30 ms | 164 MB |
 
-Beat Saber always draws a desktop window, so the second row is the closest match. There Pulsecut used about 61% less CPU time and 54% less GPU time.
+At its default settings, Pulsecut used about 67% less CPU time, 54% less GPU time and 93% less memory than Beat Saber.
 
-**Beat Saber draws more.** Its lowest settings still include the environment, lights and particles, which Pulsecut does not have. Part of the difference comes from that.
+**Beat Saber draws more.** Its lowest settings still include the environment, lights and particles, which Pulsecut does not have. It also always draws a desktop window, while Pulsecut's desktop mirror is off by default. Part of the difference comes from that.
 
 CPU time is added up over all threads, so it can exceed the 8.33 ms between frames. Memory is the peak working set.
 
@@ -189,7 +188,7 @@ Calibrate the controller end before setting floor level. Use Recenter to set you
 
 ## How I used AI
 
-I used AI throughout development to write code, track down bugs and build tests. A lot of the work went into small details, like figuring out why a chain link registered a frame early in a replay. Being able to test ideas against hundreds of recordings made that kind of investigation practical. Without AI, I wouldn't have had enough time to build Pulsecut at this scale on my own.
+I used AI heavily throughout the project. It wouldn't be possible to make this and rapidly prototype without it.
 
 ## Credits and license
 
