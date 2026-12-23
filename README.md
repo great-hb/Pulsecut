@@ -140,6 +140,10 @@ Calibrate the controller end before setting floor level. Use Recenter to set you
 | --- | --- |
 | ![Independent left and right grip settings](docs/screenshots/offsets.png) | ![Standing position, direction and floor controls](docs/screenshots/reset-view.png) |
 
+## How I used AI
+
+I used OpenAI Codex throughout development to write code, track down bugs and build tests. A lot of the work went into small details, like figuring out why a chain link registered a frame early in a replay. Being able to test ideas against hundreds of recordings made that kind of investigation practical. Without AI, I wouldn't have had enough time to build Pulsecut at this scale on my own.
+
 ## Credits and license
 
 Thanks to **Umbranox and the ChroViewer community**, **Caeden117 and ChroMapper contributors**, **NotNic and NotCounters contributors**, the Beat Saber modding community and everyone who builds the maps and tools behind this project. See [credits and attribution](NOTICE.md) for the full list of references, adapted components and license notices.
