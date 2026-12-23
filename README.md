@@ -75,6 +75,8 @@ Pulsecut targets the same scoring as Beat Saber on supported charts. Two limitat
 - **Noodle Extensions.** Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
 - **Motion verification.** In tests with variable jump speed, five chain links across *Badly* and *KILLSHOT* registered one frame early when Pulsecut reconstructed cuts from recorded poses. This discrepancy has only been observed during replay reconstruction. Normal replay viewing uses the saved judgments when available.
 
+I'd consider adding score submission in the future if BeatLeader or ScoreSaber agrees to accept Pulsecut scores. Each leaderboard would need to approve its own integration. For now, scores stay local.
+
 ## Sabers
 
 The built-in saber uses a tapered blade and a metal grip. Put custom models in `CustomSabers` beside the executable. Pulsecut selects `BigThinSabre.saber` on first launch if present. See [ModelSaber](https://modelsaber.com/Sabers/?filter=name:BigThinSabre) for community models.
