@@ -546,6 +546,42 @@ fn symbol_alpha(depth: f32, distance: f32, ghost: bool) -> f32 {
     ((distance - near) / (far - near)).clamp(0., 1.)
 }
 
+// Fit our meshes to the 1.44.1 chain bounds once. The head extends
+// from -4 cm to +24.7384 cm on local Y. Links span +/-4 cm.
+fn fit_chain(sample: &mut Sample, link: bool) {
+    static FIT: OnceLock<[(V, V); 2]> = OnceLock::new();
+    let fits = FIT.get_or_init(|| {
+        [BODY, LINK].map(|mesh| {
+            let range = |axis: fn(V) -> f32, half: f32, center: f32| {
+                let mut lo = f32::INFINITY;
+                let mut hi = f32::NEG_INFINITY;
+                for v in &data().meshes[mesh] {
+                    let x = axis(v.p) * 0.01;
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+                let factor = 2. * half / (hi - lo);
+                (factor, center - (hi + lo) * 0.5 * factor)
+            };
+            let x = range(|v| v.0, 0.247384, 0.);
+            let y = if mesh == BODY {
+                range(|v| v.1, 0.143692, 0.103692)
+            } else {
+                range(|v| v.1, 0.04, 0.)
+            };
+            let z = range(|v| v.2, 0.247384, 0.);
+            (V(x.0, y.0, z.0), V(x.1, y.1, z.1))
+        })
+    });
+    let (factor, shift) = fits[usize::from(link)];
+    let V(x, y, z) = sample.size;
+    sample.p = sample.p
+        + sample.axes[0] * (x * shift.0)
+        + sample.axes[1] * (y * shift.1)
+        + sample.axes[2] * (z * shift.2);
+    sample.size = V(x * factor.0, y * factor.1, z * factor.2);
+}
+
 pub(super) fn render(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
     let mesh_data = data();
     let camera = g.head;
@@ -630,6 +666,14 @@ pub(super) fn render(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
         let hand = note.hand.min(1);
         let base = rgb.unwrap_or(colors[hand]);
         let lit = rgb.map(|c| c.map(srgb_to_linear)).unwrap_or(linear[hand]);
+        let mut head;
+        let body = if note.burst_head || note.kind == Kind::Link {
+            head = Sample { ..sample };
+            fit_chain(&mut head, note.kind == Kind::Link);
+            &head
+        } else {
+            &sample
+        };
         if ghost && note.kind == Kind::Link {
             if d.notes.enabled() {
                 d.notes.dot(&sample, lit, arrow_alpha, d.arrow_glow);
@@ -650,11 +694,11 @@ pub(super) fn render(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
                     },
                     opacity,
                 ),
-                Kind::Link => d.notes.push(LINK, &sample, lit, opacity),
+                Kind::Link => d.notes.push(LINK, body, lit, opacity),
                 _ => {
                     let color = lit;
                     if opacity > 0. {
-                        d.notes.push(BODY, &sample, color, opacity);
+                        d.notes.push(BODY, body, color, opacity);
                     }
                     if dot {
                         if arrow_alpha <= 0. {
@@ -702,7 +746,7 @@ pub(super) fn render(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
             Kind::Link => draw_reflective(
                 d,
                 mesh_data,
-                &sample,
+                body,
                 LINK,
                 0.01,
                 V::ZERO,
@@ -717,7 +761,7 @@ pub(super) fn render(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
                     draw_reflective(
                         d,
                         mesh_data,
-                        &sample,
+                        body,
                         BODY,
                         0.01,
                         V::ZERO,
@@ -826,5 +870,37 @@ fn symbol_fade_distance_limits() {
         assert_eq!(symbol_alpha(depth, near, ghost), 0.);
         assert_eq!(symbol_alpha(depth, 0.9, ghost), 0.);
         assert!((symbol_alpha(depth, (far + near) * 0.5, ghost) - 0.5).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn chain_bounds_follow_note_scale_and_cut_direction() {
+    for scale in [0.5, 1., 1.5] {
+        for mesh in [BODY, LINK] {
+            let mut sample = Sample {
+                p: V::ZERO,
+                size: V(scale, scale, scale),
+                axes: crate::map::axes(std::f32::consts::FRAC_PI_2, V(0., 0., 1.)),
+                opacity: 1.,
+                arrow: 1.,
+                tint: None,
+                interactive: true,
+                lane: None,
+            };
+            fit_chain(&mut sample, mesh == LINK);
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            let mut width = 0f32;
+            for v in &data().meshes[mesh] {
+                let p = transform_point(&sample, v.p, 0.01, V::ZERO);
+                lo = lo.min(-p.0);
+                hi = hi.max(-p.0);
+                width = width.max(p.1.abs());
+            }
+            let top = if mesh == LINK { 0.04 } else { 0.247384 };
+            assert!((lo + 0.04 * scale).abs() < 1e-6);
+            assert!((hi - top * scale).abs() < 1e-6);
+            assert!((width - 0.247384 * scale).abs() < 1e-6);
+        }
     }
 }
