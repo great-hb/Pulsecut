@@ -3293,6 +3293,31 @@ fn desktop_session() -> Result<()> {
     if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
         w.snapshot(&PathBuf::from(dir).join("desktop-local.png"))?;
     }
+    // A chart that needs the newer rules shows the switch on and ignores presses.
+    let audio = a.songs[0].audio.clone();
+    let setup_open = a.library.setup_open;
+    a.act(Action::Wing(browser::Wing::Player));
+    for (name, folder) in [("rules-free", None), ("rules-forced", Some("purr"))] {
+        if let Some(folder) = folder {
+            a.songs[0].built_in = true;
+            a.songs[0].audio = dir.join(folder).join("song.ost");
+        }
+        w.mouse = (0., 0.);
+        update(&mut a, &w);
+        if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
+            w.snapshot(&PathBuf::from(dir).join(format!("{name}.png")))?;
+        }
+        let forced = folder.is_some();
+        assert_eq!(a.songs[0].needs_newer(0), forced);
+        for on in [true, false] {
+            click(&mut a, &mut w, (600., 628.));
+            assert_eq!(a.prefs.newer, on && !forced);
+        }
+    }
+    a.songs[0].built_in = false;
+    a.songs[0].audio = audio;
+    a.library.setup_open = setup_open;
+    update(&mut a, &w);
     click(&mut a, &mut w, library_at(1583., 141.));
     wait_for_replay(&mut a, &w)?;
     a.act(Action::Pause);
