@@ -6,7 +6,7 @@ Pulsecut is a standalone Windows rhythm game built in Rust with OpenXR and OpenG
 
 ![First Light in the Pulsecut song library, with setup controls on the left and the leaderboard on the right](docs/screenshots/browse.png)
 
-**Scores stay local.** You can browse public scores and replays from the song screen. This edition has no BeatLeader, ScoreSaber or AccSaber sign-in, account linking or score submission. No leaderboard credentials are needed.
+**Scores stay local.** You can browse public scores and replays from the song screen. This edition has no BeatLeader, ScoreSaber or AccSaber sign-in, account linking or score submission. OpenXR identifies the application as Pulsecut. No Meta app ID or leaderboard credentials are needed.
 
 ## Get playing
 
@@ -35,6 +35,8 @@ python -m pip install -r requirements.txt
 ```
 
 Extract **`target\Pulsecut-windows-x64.zip`** to play. The build uses Cargo.lock, publishes the rating helper, verifies a pinned Khronos OpenXR loader download, generates First Light and runs both demo charts through the game. It stages only distribution files. Use `.\build.cmd --skip-counters` to build without .NET. The first build needs internet access.
+
+Rust sources live in `src/`, Python workers in `python/`, Python tests in `tests/` and packaging scripts in `tools/`. Keep the packaged `python/` folder beside the executable.
 
 For development, run `cargo fmt --check`, `cargo test --locked` and `python -B -m unittest discover`. Hardware-dependent checks are opt-in. [Contributing](CONTRIBUTING.md) covers testing and version tags.
 
@@ -69,25 +71,39 @@ Enable **Player → Record replays** and finish a manual VR run. A clear or fail
 
 ## Gallery
 
-These are in-engine captures of the desktop interface and simulated VR views. The UI test fixture uses a short song named Silent. Select an image to see it at full resolution.
+All images are single-eye renders of the VR interface with simulated headset and controller poses. The sabers shown are **BigThinSabre by BigKitten**, loaded locally with `--saber`. The model is not bundled. Select any image to see it at full resolution.
 
-![First Light with a wall, incoming notes, combo and timing indicators](docs/screenshots/play.png)
+### First Light on Hard
 
-### Build a HUD around your sightline
+![Red and blue BigThinSabre blades beside a wall and approaching notes on First Light](docs/screenshots/play.png)
 
-Drag counters around sample notes. Use the wheel for depth and Shift with the wheel for size. Toggle individual elements and save the layout as a profile.
+### Find a section and practice it
 
-![HUD editor with a selected combo frame and the sample lane](docs/screenshots/hud-desktop.png)
+Search without losing sight of the library. Move the start beat to preview the notes, then adjust tempo and note speed independently.
 
-| Practice modifiers | Local replay controls |
+| VR search keyboard | Practice with a lane preview |
 | --- | --- |
-| ![Speed, energy and visibility modifiers](docs/screenshots/desktop-setup.png) | ![Replay timeline, seeking, playback speed and camera](docs/screenshots/desktop-replay-pause.png) |
-| **Reaction time and handedness** | **Note colors and wall faces** |
-| ![VR player settings with a 605 ms reaction time](docs/screenshots/jump-distance.png) | ![Custom RGB colors, accuracy dots and glow](docs/screenshots/colors.png) |
-| **Controller offsets** | **Room calibration** |
-| ![Independent left and right grip settings](docs/screenshots/offsets.png) | ![Reset standing position, forward direction and floor](docs/screenshots/reset-view.png) |
-| **Display settings** | **Quick tip** |
-| ![Anti-aliasing, camera smoothing and menu size](docs/screenshots/settings.png) | In VR, calibrate the end of the controller before setting the floor. Use Recenter to set your standing position and forward direction. |
+| ![Keyboard below the song library](docs/screenshots/keyboard.png) | ![Practice settings beside the upcoming pattern](docs/screenshots/practice.png) |
+| **Modifiers** | **Reaction time and handedness** |
+| ![Speed, energy and visibility options](docs/screenshots/modifiers.png) | ![Player settings and recording controls](docs/screenshots/player.png) |
+
+### Arrange the HUD
+
+Choose the counters you want, drag them around the sample notes and save a profile.
+
+| Element list | Layout controls |
+| --- | --- |
+| ![Scrollable list of HUD counters](docs/screenshots/elements.png) | ![Selected combo counter with session and profile options](docs/screenshots/layout.png) |
+| **Note and wall colors** | **Display settings** |
+| ![Classic palette, accuracy dots and glow](docs/screenshots/colors.png) | ![Anti-aliasing, camera smoothing and menu size](docs/screenshots/display.png) |
+
+### Set up your play space
+
+Calibrate the controller end before setting floor level. Use Recenter to set your standing position and forward direction.
+
+| Controller offsets | Room calibration |
+| --- | --- |
+| ![Independent left and right grip settings](docs/screenshots/offsets.png) | ![Standing position, direction and floor controls](docs/screenshots/reset-view.png) |
 
 ## Credits and license
 

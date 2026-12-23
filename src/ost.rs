@@ -13,7 +13,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-const HELPER: &str = include_str!("../ost.py");
+const HELPER: &str = include_str!("../python/ost.py");
 // Windows limits a command line to 32767 characters.
 const _: () = assert!(HELPER.len() < 30_000);
 /// Raise this when the files written by the helper change.

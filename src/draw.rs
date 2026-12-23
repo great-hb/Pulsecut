@@ -1510,7 +1510,7 @@ pub fn load_mesh(path: &Path) -> Result<[Vec<Surface>; 2]> {
     let result = crate::process::binary(
         Command::new("python")
             .creation_flags(0x08000000)
-            .args(["-I", "-c", include_str!("../saber.py")])
+            .args(["-I", "-c", include_str!("../python/saber.py")])
             .arg(path),
     )?;
 
