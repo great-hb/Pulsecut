@@ -1060,9 +1060,9 @@ impl App {
                         0,
                         "Controller offsets",
                         if self.controllers.draft.enabled {
-                            "Enabled"
+                            "Custom"
                         } else {
-                            "Off"
+                            "Default"
                         },
                         Action::Controllers,
                     ),

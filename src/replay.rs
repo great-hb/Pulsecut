@@ -225,20 +225,6 @@ impl Capture {
         }
         self.meta["controller"] = self.meta["controllerRight"].clone();
     }
-    // With calibration off, blades use OpenXR's aim space. Measure its
-    // transform from grip space once tracking has settled, as in ReplayRecorder.
-    pub fn sample_offsets(&mut self, hands: [Option<Pose>; 2], grips: [Option<Pose>; 2]) {
-        if self.frames.len() < 10
-            || self.meta["controllerOffsets"].is_array()
-            || self.meta["aimOffsets"].is_array()
-        {
-            return;
-        }
-        if let ([Some(l), Some(r)], [Some(gl), Some(gr)]) = (hands, grips) {
-            let local = |g: Pose, blade| values(crate::controllers::compose(g.inverse(), blade));
-            self.meta["aimOffsets"] = json!([local(gl, l), local(gr, r)]);
-        }
-    }
     pub fn local_run(&self, g: &Game, chart: &Chart, end: Outcome, time: f32) -> Option<LocalRun> {
         let journal = g.journal.as_ref()?;
         let mut meta = self.meta.clone();
@@ -1189,19 +1175,6 @@ mod tests {
         cap.set_device(&device);
         assert!(cap.meta.get("controllerRight").is_none());
         cap.frames.resize(10, Frame::default());
-        let grip = Pose {
-            p: V(0., 1., 0.),
-            q: [0., 1., 0., 0.],
-        };
-        let aim = Pose {
-            p: V(0.25, 1., 0.),
-            ..grip
-        };
-        cap.sample_offsets([Some(aim); 2], [Some(grip); 2]);
-        assert_eq!(
-            cap.meta["aimOffsets"][1],
-            json!([-0.25, 0., 0., 0., 0., 0., 1.])
-        );
         device.controllers = ["Left B".into(), "Right C".into()];
         cap.set_device(&device);
         device.controllers = Default::default();

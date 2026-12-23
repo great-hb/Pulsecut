@@ -116,7 +116,6 @@ enum Action {
     WatchLast,
     ExitMenu,
 
-    Launch,
     Record,
     Scrub(i32),
     Rate,
@@ -1318,7 +1317,7 @@ impl App {
                 ],
                 model.trail.opacity,
                 self.prefs.haptics,
-                self.controllers.replay_offsets(),
+                Some(self.controllers.replay_offsets()),
             );
         }
         self.paused_at = held.map(|_| (Instant::now(), SystemTime::now()));
@@ -1626,10 +1625,6 @@ impl App {
                     }
                 }
             }
-            Launch => match hub::launch() {
-                Ok(()) => self.running = false,
-                Err(e) => self.error = e.to_string(),
-            },
             Record => self.record ^= true,
             Scrub(s) => {
                 if let Err(e) = self.seek_movie(self.time + s as f32) {
@@ -2039,7 +2034,7 @@ impl App {
         // Use the same calibrated grip space as the live blades, including
         // unsaved adjustments while the controller editor is open.
         if vr {
-            hands = self.controllers.blades(hands, ctl.grips);
+            hands = self.controllers.blades(ctl.grips);
         }
         if let Some(until) = self.resume_at {
             let lost = vr
@@ -2185,9 +2180,6 @@ impl App {
                     );
                 }
                 if let Some(rec) = &mut self.capture {
-                    if vr {
-                        rec.sample_offsets(hands, ctl.grips);
-                    }
                     rec.push(t, dt, head, hands)
                 }
                 play(
@@ -2979,7 +2971,7 @@ fn desktop_session() -> Result<()> {
     }
     assert!(a.page == Page::Library);
     assert!(a.controllers.draft.enabled);
-    assert_eq!(a.controllers.draft.hands[0][0], 0.1);
+    assert!((a.controllers.draft.hands[0][0] + 0.9).abs() < 1e-6);
     assert_eq!(
         a.controllers.draft,
         controllers::Settings::load(&dir.join("local-controls.json"))?
@@ -3494,6 +3486,10 @@ fn desktop_session() -> Result<()> {
 fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     let y = 0.69;
     let x = (y * w.w as f32 / w.h as f32).atan();
+    // The rays below are built for a nearly unshifted grip.
+    a.controllers.draft.hands = [[0.; 7]; 2];
+    a.controllers.edit(controllers::Edit::Adjust(0, 0, 1))?;
+    a.controllers.edit(controllers::Edit::Save)?;
     // A click and keypress on the monitor must never drive the game in VR.
     w.mouse = (1130., 34.);
     w.click = true;

@@ -23,12 +23,26 @@ pub const LABELS: [&str; 7] = [
     "Z offset",
 ];
 pub const STEPS: [f32; 3] = [0.1, 1., 0.01];
+// Beat Saber's own Touch offsets from the grip pose, left then right.
+pub const DEFAULTS: [[f32; 7]; 2] = [
+    [-1., -4.5, 10., 20., 0., 0., 0.],
+    [1., -4.5, 10., 20., 0., 0., 0.],
+];
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub enabled: bool,
     pub model: String,
     pub hands: [[f32; 7]; 2],
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: String::new(),
+            hands: DEFAULTS,
+        }
+    }
 }
 pub fn source() -> PathBuf {
     install().join(r"UserData\EasyOffset.json")
@@ -167,8 +181,16 @@ impl Settings {
         }
         save
     }
+    // Custom values apply only while they are switched on.
+    fn active(&self) -> [[f32; 7]; 2] {
+        if self.enabled {
+            self.hands
+        } else {
+            DEFAULTS
+        }
+    }
     fn offsets(&self) -> [Pose; 2] {
-        self.hands.map(transform)
+        self.active().map(transform)
     }
 }
 fn limit(i: usize) -> f32 {
@@ -205,7 +227,7 @@ pub enum Edit {
     Import,
     Step,
     Adjust(usize, usize, i32),
-    Zero(usize),
+    Reset(usize),
     Save,
 }
 pub struct Editor {
@@ -248,13 +270,12 @@ impl Editor {
     }
     // Positions in Unity metres, with the axial shift already applied.
     // Angles are the same Unity Euler degrees used to build the local pose.
-    pub fn replay_offsets(&self) -> Option<[[f32; 6]; 2]> {
-        self.draft.enabled.then(|| {
-            std::array::from_fn(|hand| {
-                let V(x, y, z) = self.local[hand].p;
-                let [_, _, _, rx, ry, rz, _] = self.draft.hands[hand];
-                [x, y, -z, rx, ry, rz]
-            })
+    pub fn replay_offsets(&self) -> [[f32; 6]; 2] {
+        let hands = self.draft.active();
+        std::array::from_fn(|hand| {
+            let V(x, y, z) = self.local[hand].p;
+            let [_, _, _, rx, ry, rz, _] = hands[hand];
+            [x, y, -z, rx, ry, rz]
         })
     }
     pub fn edit(&mut self, edit: Edit) -> Result<()> {
@@ -267,7 +288,7 @@ impl Editor {
                 self.message = "Loaded both hands from EasyOffset. Save to keep them.".into();
             }
             Edit::Step => self.step = (self.step + 1) % STEPS.len(),
-            Edit::Zero(i) => self.draft.hands[i] = [0.; 7],
+            Edit::Reset(i) => self.draft.hands[i] = DEFAULTS[i],
             Edit::Adjust(i, j, dir) => {
                 let value = &mut self.draft.hands[i][j];
                 *value = (*value + dir as f32 * STEPS[self.step]).clamp(-limit(j), limit(j));
@@ -283,10 +304,7 @@ impl Editor {
     }
     // The menu and playfield use the same calibrated ray. Never jump to
     // another tracking origin if the grip loses tracking during a cut.
-    pub fn blades(&self, aim: [Option<Pose>; 2], grip: [Option<Pose>; 2]) -> [Option<Pose>; 2] {
-        if !self.draft.enabled {
-            return aim;
-        }
+    pub fn blades(&self, grip: [Option<Pose>; 2]) -> [Option<Pose>; 2] {
         std::array::from_fn(|i| grip[i].map(|pose| compose(pose, self.local[i])))
     }
 }
@@ -298,16 +316,19 @@ mod tests {
         assert!((a - b).len() < 1e-6, "{a:?} != {b:?}");
     }
     #[test]
-    fn exported_offsets_include_the_rotated_z_shift_only_when_enabled() {
+    fn exported_offsets_include_the_rotated_z_shift() {
         let mut editor = Editor::new(PathBuf::new());
         editor.draft.enabled = false;
-        assert_eq!(editor.replay_offsets(), None);
+        let [left, right] = editor.replay_offsets();
+        near(V(left[0], left[1], left[2]), V(-0.01, -0.045, 0.1));
+        near(V(right[0], right[1], right[2]), V(0.01, -0.045, 0.1));
+        assert_eq!([left[3], right[3]], [20.; 2]);
         editor.draft.hands = [
             [2., 1., -5., 0., 90., 0., 10.],
             [1., 2., 3., 0., 0., 0., 5.],
         ];
         editor.edit(Edit::Toggle).unwrap();
-        let [left, right] = editor.replay_offsets().unwrap();
+        let [left, right] = editor.replay_offsets();
         near(V(left[0], left[1], left[2]), V(0.12, 0.01, -0.05));
         assert_eq!(left[4], 90.);
         near(V(right[0], right[1], right[2]), V(0.01, 0.02, 0.08));
@@ -331,17 +352,24 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("pulsecut-control-test-{}.json", std::process::id()));
         let mut editor = Editor::new(path.clone());
-        let aim = [Some(Pose::default()); 2];
         let grip = [None, Some(Pose::default())];
-        assert!(editor.blades(aim, grip)[0].is_some());
+        // Defaults match Beat Saber: 1 cm in, 4.5 cm down, 10 cm ahead,
+        // tilted 20 degrees down.
+        let hands = editor.blades(grip);
+        assert!(hands[0].is_none());
+        let blade = hands[1].unwrap();
+        near(blade.p, V(0.01, -0.045, -0.1));
+        near(blade.dir(V::FRONT), V(0., -0.34202015, -0.9396926));
         editor.edit(Edit::Toggle)?;
+        editor.draft.hands[1] = [0.; 7];
         editor.edit(Edit::Adjust(1, 6, 1))?;
-        assert_eq!(editor.draft.hands[0], [0.; 7]);
-        let hands = editor.blades(aim, grip);
+        assert_eq!(editor.draft.hands[0], DEFAULTS[0]);
+        let hands = editor.blades(grip);
         assert!(hands[0].is_none());
         near(hands[1].unwrap().p, V(0., 0., -0.001));
         editor.edit(Edit::Save)?;
-        editor.edit(Edit::Zero(1))?;
+        editor.edit(Edit::Reset(1))?;
+        assert_eq!(editor.draft.hands[1], DEFAULTS[1]);
         editor.discard();
         assert!(!editor.changed());
         assert_eq!(Settings::load(&path)?, editor.draft);
