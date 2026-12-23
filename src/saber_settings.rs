@@ -81,7 +81,7 @@ impl Settings {
         Self {
             trail: TrailSettings {
                 length: number(trail, "length", defaults.trail.length, 1.0, 100.0),
-                width: number(trail, "width", defaults.trail.width, 0.0, 1.0),
+                width: number(trail, "width", defaults.trail.width, 0.0, 2.0),
                 offset: number(trail, "offset", 0., -1., 1.),
                 opacity: number(trail, "opacity", defaults.trail.opacity, 0.0, 2.0),
                 granularity: integer(trail, "granularity", defaults.trail.granularity, 16, 192),

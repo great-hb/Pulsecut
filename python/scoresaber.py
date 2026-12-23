@@ -389,8 +389,10 @@ def _parse_structured(data, include_frames, judgments=False):
 
     # Built-in level IDs lack a custom chart hash. A schedule can resolve
     # duplicate titles against user-supplied conversions of the same level.
-    if include_frames and not metadata["level_id"].lower().startswith("custom_level_"):
+    if include_frames and (metadata["version3_events"] or not metadata["level_id"].lower().startswith("custom_level_")):
         metadata["schedule"] = _schedule(Reader(data, pointers[3], pointers[4]), metadata["version3_events"])
+    if include_frames and metadata["version3_events"]:
+        metadata["cuts"] = _judgments(Reader(data, pointers[3], pointers[4]))
     score_reader = Reader(data, pointers[4], pointers[5])
     score_count = score_reader.count(12 if metadata["version3_events"] else 8)
     if judgments and not score_count:
@@ -712,6 +714,8 @@ def _read_replay(path):
     result = _public_metadata(parsed, file_path)
     result.update({
         "frames": parsed["frames"] or [],
+        "cuts": parsed.get("cuts", []),
+        "walls": parsed.get("walls", []),
         "schedule": parsed.get("schedule", []),
         "heights": parsed["heights"] or [],
         "height": float(parsed.get("height", 0.0)),

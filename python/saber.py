@@ -131,7 +131,7 @@ def objects(data):
         f.align()
         key, start, length, index = f.unpack("<qQIi" if version >= 22 else "<qIIi")
         cls, nodes, names = classes[index]
-        if cls in (1, 4, 33, 43, 23, 21):
+        if cls in (1, 4, 33, 43, 23, 21, 114):
             yield key, cls, nodes, names, data[base+start:base+start+length]
 
 
@@ -241,7 +241,18 @@ def extract(path, verbose=False):
     data = next(v for k,v in files.items() if not k.lower().endswith((".ress",".resource")))
     meshes, transforms, by_go, names, filters, hidden = {}, {}, {}, {}, {}, set()
     materials, slots = {}, {}
+    trail = None
+    proportions = b""
     for key, cls, nodes, strings, body in objects(data):
+        if cls == 114:
+            if trail is None and b"PointStart" in strings and b"TrailMaterial" in strings:
+                try:
+                    obj = fields(nodes, strings, body)
+                    if ref(obj["TrailMaterial"]):
+                        trail = (uint(obj["Length"]), ref(obj["PointStart"]), ref(obj["PointEnd"]))
+                except (KeyError, ValueError, TypeError, struct.error, AssertionError, IndexError):
+                    pass
+            continue
         if cls == 21:
             try:
                 materials[key] = surface(fields(nodes, strings, body))
@@ -314,8 +325,26 @@ def extract(path, verbose=False):
                 out[1].append(header + b"".join(struct.pack("<3f", -x,y,z)
                                                 for x,y,z in reversed(part)))
     assert any(out), "no static mesh filters"
+    if trail:
+        length, start, end = trail
+        try:
+            def z(key):
+                point = (0., 0., 0.)
+                for _ in range(128):
+                    t = transforms[key]
+                    if not ref(t["m_Father"]):
+                        return point[2]
+                    point = transform(point, t)
+                    key = ref(t["m_Father"])
+                raise ValueError("invalid trail hierarchy")
+            width = abs(z(end) - z(start))
+            if 1 <= length <= 100 and 0 < width <= 2:
+                proportions = struct.pack("<ff", length, width)
+        except (KeyError, ValueError, TypeError, struct.error):
+            pass
     for points in (out[0] or out[1], out[1] or out[0]):
         yield struct.pack("<I",len(points))+b"".join(points)
+    yield proportions
 
 
 

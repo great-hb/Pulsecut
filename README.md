@@ -4,14 +4,20 @@
 
 Pulsecut is a standalone Windows rhythm game built in Rust with OpenXR and OpenGL. Play custom charts with tracked controllers, practice a difficult pattern at reduced speed or watch a replay on the desktop. The package includes **First Light**, a 40-second track with Easy and Hard charts.
 
+![Four seconds of a BeatLeader replay rendered in Pulsecut](docs/replay.gif)
+
+*Replay excerpt from **sink to the deep sea world**, mapped by Oddloop. The viewer uses recorded cuts and the saved score. Playback agreement alone does not verify live scoring.*
+
 ![First Light in the Pulsecut song library, with setup controls on the left and the leaderboard on the right](docs/screenshots/browse.png)
 
-**Scores stay local.** You can browse public scores and replays from the song screen. This edition has no BeatLeader, ScoreSaber or AccSaber sign-in, account linking or score submission. OpenXR identifies the application as Pulsecut. No Meta app ID or leaderboard credentials are needed.
+**Scores stay local.** You can browse public scores and replays from the song screen. This edition has no BeatLeader, ScoreSaber or AccSaber sign-in, account linking or score submission.
+
+**Scoring parity.** Pulsecut aims for 1:1 scoring with Beat Saber on supported charts. Some edge cases still differ. Score submission would be possible in principle with provider approval and a separate integration. It is outside this project's scope.
 
 ## Get playing
 
 1. Use **64-bit Windows** with current graphics drivers. Install [Python 3.13 x64](https://www.python.org/downloads/windows/) and [FFmpeg](https://ffmpeg.org/download.html) with the libvorbis encoder. Make sure `python` and `ffmpeg` work in a new terminal. For VR, enable your headset's PC OpenXR runtime. For the optional rating counters, install the [.NET 10 runtime](https://dotnet.microsoft.com/download/dotnet/10.0).
-2. Open [Windows builds](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml), choose a successful **main** run and download **Pulsecut-windows-x64** under Artifacts. GitHub requires repository access. Extract the artifact and then the enclosed ZIP to a writable location. Keep the files together.
+2. Download **Pulsecut-windows-x64.zip** from [Releases](https://github.com/great-hb/Pulsecut/releases/latest) and extract it to a writable folder. For development builds, open [Windows builds](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml), choose a successful **main** run and download **Pulsecut-windows-x64** under Artifacts. GitHub requires repository access. Extract the artifact and then the enclosed ZIP to a writable location. Keep the files together.
 3. In the extracted Pulsecut folder, run `python -m pip install -r requirements.txt` for artwork and catalog support. Install into the Python used to run the game. Isolated workers ignore user-site packages. A virtual environment works when launching from its activated terminal.
 4. Start **Pulsecut.exe** for VR or **Play Desktop.cmd** for mouse and keyboard. Select **First Light**, pick a difficulty and press **Play**. If another library appears, use the first command below.
 
@@ -48,6 +54,12 @@ For development, run `cargo fmt --check`, `cargo test --locked` and `python -B -
 - **Practice** lets you choose a starting beat, adjust speed and try a section again from the pause menu. Use the lane preview to line up the start with the pattern.
 - **Optional local integration** reads supported profiles and replay folders from an existing installation. Set `$env:PULSECUT_GAME` to the folder containing Beat Saber.exe to override Steam detection. Set `$env:PULSECUT_OST` to an installed 1.47.0 game folder to read supported built-in packs. Cached indexes and previews live under `%LOCALAPPDATA%\Pulsecut`. The repository contains no commercial song packs.
 
+## Sabers
+
+The built-in saber uses a tapered blade and a metal grip. Put custom models in `CustomSabers` beside the executable. Pulsecut selects `BigThinSabre.saber` on first launch if present. See [ModelSaber](https://modelsaber.com/Sabers/?filter=name:BigThinSabre) for community models.
+
+For supported custom sabers, Pulsecut reads the trail length and width from the adjacent installation’s Saber Factory cache or the model itself. Use **Sabers → Trail** to adjust them. Reset restores the model defaults. Custom shaders and particle systems are omitted.
+
 ## Controls
 
 | Action | Input |
@@ -61,6 +73,8 @@ For development, run `cargo fmt --check`, `cargo test --locked` and `python -B -
 
 ## Local replays
 
+BeatLeader and ScoreSaber playback use recorded judgments where available and the saved final score. Older files without judgments can use simulated hits.
+
 Enable **Player → Record replays** and finish a manual VR run. A clear or failure with recorded judgments and a chart identifier saves a **.bsor** beside the native **.pcut** in `PulsecutReplays`. Practice and autoplay do not produce these exports. Desktop runs can record PCUT only.
 
 - Open **Replays** to review the native recording, or run `.\Pulsecut.exe --desktop --replay ".\PulsecutReplays\example.bsor"` with the matching chart installed.
@@ -71,7 +85,7 @@ Enable **Player → Record replays** and finish a manual VR run. A clear or fail
 
 ## Gallery
 
-All images are single-eye renders of the VR interface with simulated headset and controller poses. The sabers shown are **BigThinSabre by BigKitten**, loaded locally with `--saber`. The model is not bundled. Select any image to see it at full resolution.
+The gallery uses simulated headset and controller poses with 4× MSAA. The replay GIF uses recorded movements. New installs default to 2× MSAA. The sabers shown are **BigThinSabre by BigKitten**, loaded locally with `--saber`. The model is not bundled. Select any image to see it at full resolution.
 
 ### First Light on Hard
 

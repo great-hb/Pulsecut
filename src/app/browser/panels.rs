@@ -234,7 +234,11 @@ impl App {
             316.,
             MUTED,
             if m.is_some() {
-                "Simulated base"
+                if m.is_some_and(|m| m.source == "Pulsecut") {
+                    "Simulated base"
+                } else {
+                    "Recorded base"
+                }
             } else {
                 "Score"
             },
@@ -292,7 +296,14 @@ impl App {
             ("Energy", format!("{:.0}%", s.energy * 100.)),
         ];
         if let Some(movie) = m {
-            stats[0] = ("Recorded", digits(&json!(movie.saved(self.time))));
+            stats[0] = if movie.source == "Pulsecut" {
+                ("Recorded", digits(&json!(movie.saved(self.time))))
+            } else {
+                (
+                    "Duration",
+                    format!("{}:{:02}", movie.end() as u32 / 60, movie.end() as u32 % 60),
+                )
+            };
             stats[1] = ("Source", movie.source.to_owned());
         }
         // One strip under the cards with the same outer edges.
