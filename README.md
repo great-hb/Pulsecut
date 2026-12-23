@@ -72,8 +72,6 @@ To open a specific library or validate its charts without a headset, use these c
 
 **Environments are not implemented.** All charts use the same play space.
 
-For Noodle Extensions maps, Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
-
 ### Scoring and hitboxes
 
 Pulsecut aims for 1:1 scoring with Beat Saber on supported charts. Cuts are judged with the same boxes as Beat Saber 1.44.1, and changing the size of the note model doesn't change them.
@@ -92,17 +90,9 @@ Pulsecut aims for 1:1 scoring with Beat Saber on supported charts. Cuts are judg
 - A wall counts as hit when the player's head is inside it.
 - In charts with variable jump speed, chain links get deeper boxes as the speed changes. Beat Saber reuses link objects without resetting those boxes, and Pulsecut reproduces that too.
 
-#### Tracked differences
+### Known differences
 
-To check the details, Pulsecut replays the head and saber movement from real BeatLeader recordings and compares every cut with what Beat Saber wrote down.
-
-| Recordings | What still differs |
-| --- | --- |
-| 362 on custom charts | 28 swing ratings before the cut, 15 cut direction values and one note result |
-| 62 on built-in charts with a constant jump speed | 20 swing ratings, 91 cut direction values, two cut times, two cut positions and one note result. Nine notes have no match. One *Heavy Weight* recording accounts for most of these, including 73 of the direction values and all nine unmatched notes. |
-| 14 on built-in charts with variable jump speed | Eleven match apart from five direction values and two unmatched notes. Three were recorded with a constant jump speed and only match when played that way. |
-
-On custom charts, 22 of the 28 swing rating differences equal one saber sample at the edge of the 0.4 second swing history.
+For Noodle Extensions maps, Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
 
 ### 1.47.0 rules
 
