@@ -77,6 +77,19 @@ Pulsecut targets the same scoring as Beat Saber on supported charts. Two limitat
 - **Noodle Extensions.** Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
 - **Motion verification.** In tests with variable jump speed, five chain links across *Badly* and *KILLSHOT* registered one frame early when Pulsecut reconstructed cuts from recorded poses. This discrepancy has only been observed during replay reconstruction. Normal replay viewing uses the saved judgments when available.
 
+### 1.47.0 rules
+
+**Player → 1.47.0 rules** controls when early rotation events take effect. For example, if a chart places a note and an early 30° right turn on beat 16, the switch determines where that note appears.
+
+| Setting | Note on beat 16 |
+| --- | --- |
+| Off (default, Beat Saber 1.44.1) | The note stays in the original direction. The turn applies after beat 16. |
+| On (Beat Saber 1.47.0) | The note appears 30° to the right. The turn includes beat 16. |
+
+Late rotations apply after their beat in both modes. A clockwise opening turn at beat zero also applies to objects on beat zero in both modes. Charts without rotation events play the same either way. Both modes support variable note jump speed and higher walls in version 4 charts.
+
+Built-in songs added after 1.44.1 and the updated 90° and 360° Expert+ charts for *POP/STARS* always use 1.47.0 rules, even with the switch off.
+
 ## Sabers
 
 The built-in saber uses a tapered blade and a metal grip. Put custom models in `CustomSabers` beside the executable. The screenshots use **BigThinSabre by BigKitten**. If you have a copy, place it at `CustomSabers\BigThinSabre.saber` before first launch to select it automatically. You can find other community models on [ModelSaber](https://modelsaber.com/Sabers/).
