@@ -43,16 +43,10 @@ pub fn decode(path: &Path) -> Result<Vec<u8>> {
 
 pub fn decode_cancellable(
     path: &Path,
-    mut cancel: Option<&mut dyn FnMut() -> bool>,
+    cancel: Option<&mut dyn FnMut() -> bool>,
 ) -> Result<Vec<u8>> {
     let (source, extension): (Box<dyn MediaSource>, _) = if crate::ost::is_song(path) {
-        let stream = match cancel.as_mut() {
-            Some(cancel) => {
-                crate::process::binary_cancellable(&mut crate::ost::reader(path), Some(cancel))
-            }
-            None => crate::process::binary(&mut crate::ost::reader(path)),
-        };
-        (Box::new(Cursor::new(stream?)), Some("ogg"))
+        (Box::new(Cursor::new(crate::ost::audio(path)?)), Some("ogg"))
     } else {
         (decode::file(path)?, extension(path))
     };
