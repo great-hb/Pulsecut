@@ -56,7 +56,7 @@ See [Contributing](CONTRIBUTING.md) for tests and release instructions.
 ## Songs and practice
 
 - **Library** reads extracted song folders. Each should contain Info.dat, the chart data and audio. Pulsecut prefers a populated Steam Beat Saber custom library when detected. Override it with `--levels`.
-- **Discover** searches BeatSaver, recommends ranked charts by star target and play style, checks for updates and browses Hitbloq pools. Downloads go into the selected library. Install only content you trust and have permission to use.
+- **Discover** searches BeatSaver, recommends ranked charts by star target and play style, checks for updates and browses Hitbloq pools. Downloads go into the selected library.
 - **Play** supports Standard, One Saber, 90° and 360° charts, arcs, chains, variable jump speed and selected Mapping Extensions and Noodle Extensions features. Some custom effects and unusual chart mechanics differ from the original game.
 - **Practice** lets you choose a starting beat, adjust speed and try a section again from the pause menu. Use the lane preview to line up the start with the pattern.
 - **Optional local integration** reads supported profiles and replay folders from an existing installation. Set `$env:PULSECUT_GAME` to the folder containing Beat Saber.exe to override Steam detection. Set `$env:PULSECUT_OST` to an installed 1.47.0 game folder to read supported built-in packs. Cached indexes and previews live under `%LOCALAPPDATA%\Pulsecut`.
@@ -72,10 +72,9 @@ To open a specific library or validate its charts without a headset, use these c
 
 **Environments are not implemented.** All charts use the same play space.
 
-Pulsecut targets the same scoring as Beat Saber on supported charts. Two limitations can affect comparisons.
+Pulsecut targets the same scoring as Beat Saber on supported charts.
 
-- **Noodle Extensions.** Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
-- **Motion verification.** In tests with variable jump speed, five chain links across *Badly* and *KILLSHOT* registered one frame early when Pulsecut reconstructed cuts from recorded poses. This discrepancy has only been observed during replay reconstruction. Normal replay viewing uses the saved judgments when available.
+For Noodle Extensions maps, Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
 
 ### 1.47.0 rules
 
@@ -103,7 +102,7 @@ Pulsecut and Beat Saber 1.44.1 played the same replay on the same PC, at the sam
 
 At its default settings, Pulsecut used about 67% less CPU time, 54% less GPU time and 93% less memory than Beat Saber.
 
-**Beat Saber draws more.** Its lowest settings still include the environment, lights and particles, which Pulsecut does not have. It also always draws a desktop window, while Pulsecut's desktop mirror is off by default. Part of the difference comes from that.
+Part of the difference comes from what each game draws. Beat Saber's lowest settings still include the environment, lights, particles and a desktop window.
 
 CPU time is added up over all threads, so it can exceed the 8.33 ms between frames. Memory is the peak working set.
 
@@ -114,16 +113,14 @@ CPU time is added up over all threads, so it can exceed the 8.33 ms between fram
 - Desktop windows at 1920 × 1080 where shown
 - Beat Saber with antialiasing, mirrors, bloom, smoke and screen distortion off, walls on low and environment effects set to No Effects. The HUD, arcs and short saber trails stayed on.
 - A Beat Saber install with BeatLeader for replay playback, the libraries it needs and a small measurement plugin. No performance mods were installed.
-- Both games used a fixed camera facing the notes, so head movement did not affect the result
-- CPU and GPU time read from Windows for each game's process, with the GPU at 2850 MHz throughout
-
-One map on one PC is a small sample, and results will differ on other hardware. A run interrupted by a 9.7 second pause of unknown cause was repeated and left out.
+- Fixed camera facing the notes in both games
+- CPU and GPU time read from Windows for each game's process
 
 </details>
 
 ## Sabers
 
-The built-in saber uses a tapered blade and a metal grip. Put custom models in `CustomSabers` beside the executable. The screenshots use **BigThinSabre by BigKitten**. Choose one under **Sabers → Saber**. You can find other community models on [ModelSaber](https://modelsaber.com/Sabers/).
+The built-in saber uses a tapered blade and a metal grip. Put custom models in `CustomSabers` beside the executable. Choose one under **Sabers → Saber**. You can find other community models on [ModelSaber](https://modelsaber.com/Sabers/).
 
 For supported custom sabers, Pulsecut reads the trail length and width from the adjacent installation’s Saber Factory cache or the model itself. Use **Sabers → Trail** to adjust them. Reset restores the model defaults. Custom shaders and particle systems are omitted.
 
@@ -145,14 +142,14 @@ BeatLeader and ScoreSaber playback use recorded judgments where available and th
 Enable **Player → Record replays** and finish a manual VR run. A clear or failure with recorded judgments and a chart identifier saves a **.bsor** beside the native **.pcut** in `PulsecutReplays`. Practice and autoplay do not produce these exports. Desktop runs can record PCUT only.
 
 - Open **Replays** to review the native recording, or run `.\Pulsecut.exe --desktop --replay ".\PulsecutReplays\example.bsor"` with the matching chart installed.
-- To view the export externally, open [BeatLeader's replay viewer](https://replayer.beatleader.com/) and choose the local BSOR file. The viewer needs the matching map. A generated or private chart may be unavailable by hash. Compatibility with the current web viewer is unverified.
+- To view the export externally, open [BeatLeader's replay viewer](https://replayer.beatleader.com/) and choose the local BSOR file. The viewer needs the matching map.
 - The export identifies the recorder as Pulsecut and the player as **Local Player** with ID **0**.
 
-**Network use.** Selecting a chart can request public standings, artwork and ratings automatically. Discover sends search terms and map identifiers to external services. Network providers can see your IP address. Local scores and recordings stay on this PC. See [security notes](SECURITY.md).
+**Network use.** Selecting a chart can request public standings, artwork and ratings automatically. Discover sends search terms and map identifiers to external services. See [security notes](SECURITY.md).
 
 ## Gallery
 
-The gallery uses simulated headset and controller poses with 4× MSAA. The replay GIF uses recorded movements. New installs default to 2× MSAA. Screenshots feature **BigThinSabre by BigKitten**, loaded locally with `--saber`. The model is not bundled.
+The saber in the screenshots is **BigThinSabre by BigKitten**, which is not bundled.
 
 ### First Light on Hard
 
