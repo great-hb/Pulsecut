@@ -77,7 +77,7 @@ Pulsecut targets the same scoring as Beat Saber on supported charts. Two limitat
 
 ## Sabers
 
-The built-in saber uses a tapered blade and a metal grip. Put custom models in `CustomSabers` beside the executable. Pulsecut selects `BigThinSabre.saber` on first launch if present. See [ModelSaber](https://modelsaber.com/Sabers/?filter=name:BigThinSabre) for community models.
+The built-in saber uses a tapered blade and a metal grip. Put custom models in `CustomSabers` beside the executable. The screenshots use **BigThinSabre by BigKitten**. If you have a copy, place it at `CustomSabers\BigThinSabre.saber` before first launch to select it automatically. You can find other community models on [ModelSaber](https://modelsaber.com/Sabers/).
 
 For supported custom sabers, Pulsecut reads the trail length and width from the adjacent installation’s Saber Factory cache or the model itself. Use **Sabers → Trail** to adjust them. Reset restores the model defaults. Custom shaders and particle systems are omitted.
 
