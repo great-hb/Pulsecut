@@ -234,14 +234,13 @@ impl App {
                 } else {
                     (self.hub.provider(), display(&row["id"]))
                 };
-                let stats = display(&row["localStats"]);
-                if !id.is_empty() || !stats.is_empty() {
+                if !id.is_empty() {
                     b.score_njs = self
                         .filter
                         .get(self.sel)
                         .and_then(|&s| self.songs[s].diffs.get(self.diff))
                         .map(|d| d.speed);
-                    b.detail = Some(spawn(move || hub::details(provider, &id, &stats)));
+                    b.detail = Some(spawn(move || crate::online::detail(provider, &id)));
                 }
             }
             View(i) => b.view = i,
@@ -430,7 +429,7 @@ impl Boards {
                 .collect();
             let urls: Vec<_> = players.map(|v| display(&v["avatar"])).collect();
             if urls.iter().any(|u| !u.is_empty()) {
-                self.pictures = Some(spawn(move || hub::avatars(urls)));
+                self.pictures = Some(spawn(move || Ok(hub::avatars(urls))));
             }
         }
         if let Some(rx) = &self.pictures {

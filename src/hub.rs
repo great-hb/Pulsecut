@@ -1,15 +1,15 @@
 //! Public leaderboards and replay requests.
 use crate::{
     library::install,
+    online,
     replay::{self, Movie},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::mpsc::{self, Receiver},
     thread,
 };
@@ -20,19 +20,6 @@ pub const BOARD_ORDER: [usize; 5] = [1, 2, ACC, HB, 0];
 pub const BOARD_NAMES: [&str; 5] = ["Local", "BeatLeader", "ScoreSaber", "AccSaber", "Hitbloq"];
 
 const SS: &str = include_str!("../python/scoresaber.py");
-const BOARDS: &str = concat!(
-    include_str!("../python/online.py"),
-    "\n",
-    include_str!("../python/bl_board.py"),
-    "\n",
-    include_str!("../python/ss_board.py"),
-    "\n",
-    "import types\n",
-    "def _install(name,source):\n    m=sys.modules[name]=types.ModuleType(name)\n    exec(source, vars(m))\n",
-    "_install('accsaber',r'''",
-    include_str!("../python/accsaber.py"),
-    "\n''')\nraise SystemExit(main())\n"
-);
 pub(crate) fn script(source: &str) -> Command {
     let mut c = crate::process::python();
     c.args(["-I", "-X", "utf8", "-c", source]);
@@ -42,82 +29,30 @@ pub fn ss(action: &str, path: &Path) -> Result<Vec<u8>> {
     crate::process::binary(script(SS).arg(action).arg(path))
 }
 pub fn chart_hash(folder: &Path) -> Result<String> {
-    let raw = request(&["hash".as_ref(), folder.as_os_str()])?;
-    let hash = std::str::from_utf8(&raw)?.trim();
-    ensure!(
-        hash.len() == 40 && hash.bytes().all(|v| v.is_ascii_hexdigit()),
-        "Invalid level identifier"
-    );
-    Ok(hash.to_ascii_uppercase())
+    Ok(online::song_hash(folder)?.to_ascii_uppercase())
 }
-// A standalone levels folder may have no SongCore cache. Reuse the same
-// level ID calculation for every uncached map in one offline helper.
-pub fn playlist_hashes(folders: &[&Path]) -> Result<Vec<Option<String>>> {
-    let input = serde_json::to_vec(&(include_str!("../python/online.py"), folders))?;
-    let mut child = script(
-        r#"
-import json, sys
-source, folders = json.load(sys.stdin)
-module = {"__name__": "online"}
-exec(source, module)
-def level_id(folder):
-    try:
-        return module["compute_song_hash"](folder).lower()
-    except (module["OnlineError"], OSError, ValueError, TypeError, OverflowError):
-        return None
-json.dump([level_id(folder) for folder in folders], sys.stdout)
-"#,
-    )
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .spawn()?;
-    let sent = child.stdin.take().unwrap().write_all(&input);
-    let output = child.wait_with_output()?;
-    sent?;
-    ensure!(output.status.success(), "Could not identify playlist songs");
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
-// Pipe source to the isolated interpreter so it fits beyond Windows' argv limit.
-fn request(args: &[&std::ffi::OsStr]) -> Result<Vec<u8>> {
-    let mut cmd = crate::process::python();
-    if let Some(dir) = std::env::current_exe()?.parent() {
-        cmd.env("PULSECUT_WORKER_ROOT", dir);
-    }
-    let mut child = cmd
-        .args(["-I", "-X", "utf8", "-"])
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let sent = child.stdin.take().unwrap().write_all(BOARDS.as_bytes());
-    let output = child.wait_with_output()?;
-    ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    sent?;
-    Ok(output.stdout)
-}
-pub fn details(provider: &str, id: &str, local_stats: &str) -> Result<Value> {
-    if provider == "ss" && !local_stats.is_empty() {
-        return Ok(serde_json::from_slice(&request(&[
-            "ss-local-stats".as_ref(),
-            local_stats.as_ref(),
-            id.as_ref(),
-        ])?)?);
-    }
-    Ok(serde_json::from_slice(&request(&[
-        "detail".as_ref(),
-        provider.as_ref(),
-        id.as_ref(),
-    ])?)?)
-}
-pub fn avatars(urls: Vec<String>) -> Result<Vec<u8>> {
-    let encoded = serde_json::to_string(&urls)?;
-    Ok(request(&["avatars".as_ref(), encoded.as_ref()])?)
+pub fn avatars(urls: Vec<String>) -> Vec<u8> {
+    const HOSTS: &[&str] = &[
+        "cdn.scoresaber.com",
+        "cdn.assets.beatleader.com",
+        "cdn.beatleader.com",
+        "cdn.beatleader.xyz",
+        "assets.beatleader.com",
+        "avatars.steamstatic.com",
+        "avatars.akamai.steamstatic.com",
+    ];
+    let mut images = vec![None; urls.len()];
+    let share = urls.len().div_ceil(6).max(1);
+    thread::scope(|s| {
+        for (urls, images) in urls.chunks(share).zip(images.chunks_mut(share)) {
+            s.spawn(move || {
+                for (url, image) in urls.iter().zip(images) {
+                    *image = crate::http::fetch(url, HOSTS, "", 3 * 1024 * 1024).ok();
+                }
+            });
+        }
+    });
+    crate::covers::squares(&images, 64)
 }
 pub fn board(
     provider: &str,
@@ -134,15 +69,7 @@ pub fn board(
         // ScoreSaber has no maximum score for built-in songs.
         options["maxScore"] = built_in_maximum(dir, label)?.into();
     }
-    let b = request(&[
-        "board".as_ref(),
-        provider.as_ref(),
-        dir.as_os_str(),
-        label.as_ref(),
-        page.to_string().as_ref(),
-        options.to_string().as_ref(),
-    ])?;
-    let v: Value = serde_json::from_slice(&b)?;
+    let v = online::board(provider, dir, label, page, &options)?;
     ensure!(
         v["rows"].as_array().is_some_and(|rows| rows.len() <= 20),
         "Unexpected leaderboard response"
@@ -156,12 +83,8 @@ fn built_in_maximum(dir: &Path, label: &str) -> Result<u64> {
     Ok(chart.max_score)
 }
 fn remote(provider: &str, key: &str) -> Result<Movie> {
-    ensure!(
-        !key.is_empty() && key.len() < 4096,
-        "No downloadable replay available"
-    );
-    let data = request(&["download".as_ref(), provider.as_ref(), key.as_ref()])?;
-    ensure!(data.len() <= 128 * 1024 * 1024, "Replay too large");
+    ensure!(!key.is_empty(), "No downloadable replay available");
+    let data = online::replay(key)?;
     if data.starts_with(&0x442d3d69i32.to_le_bytes()) {
         return Movie::bl(&data);
     }
@@ -298,7 +221,6 @@ impl Hub {
                     .last()
                     .unwrap_or("Request failed")
                     .trim_start_matches("\"python\": ")
-                    .trim_start_matches("online: ")
                     .trim_start_matches("scoresaber: ")
                     .chars()
                     .take(138)
