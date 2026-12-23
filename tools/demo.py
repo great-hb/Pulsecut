@@ -4,7 +4,7 @@ import math
 from array import array
 from pathlib import Path
 import random
-import subprocess
+import wave
 
 RATE = 24000
 BEATS = 80
@@ -28,9 +28,9 @@ def synth(folder):
         value += .17 * tone * math.exp(-13*u) * min(1, u * 250)
         value += noise * (.09 * math.exp(-95*u) + (beat % 2)*.16*math.exp(-25*t))
         samples.append(int(30000 * value * min(1, (BEATS - i*2/RATE)/6)))
-    subprocess.run(["ffmpeg", "-v", "error", "-f", "s16le", "-ar", str(RATE),
-                    "-ac", "1", "-i", "pipe:0", "-c:a", "libvorbis", "-q:a", "5",
-                    str(folder/"first.ogg")], input=samples.tobytes(), check=True)
+    with wave.open(str(folder/"first.wav"), "wb") as file:
+        file.setparams((1, 2, RATE, len(samples), "NONE", ""))
+        file.writeframes(samples.tobytes())
 
 
 def demo(folder: Path):
@@ -58,7 +58,7 @@ def demo(folder: Path):
                            _noteJumpMovementSpeed=10, _noteJumpStartBeatOffset=0))
     info = dict(_version="2.1.0", _songName="First Light", _songSubName="",
                 _songAuthorName="Pulsecut", _levelAuthorName="Pulsecut", _beatsPerMinute=120,
-                _songFilename="first.ogg", _songTimeOffset=0, _previewStartTime=4,
+                _songFilename="first.wav", _songTimeOffset=0, _previewStartTime=4,
                 _previewDuration=16, _environmentName="DefaultEnvironment",
                 _difficultyBeatmapSets=[dict(_beatmapCharacteristicName="Standard",
                                              _difficultyBeatmaps=charts)])

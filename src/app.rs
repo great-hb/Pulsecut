@@ -2899,7 +2899,7 @@ impl App {
 }
 
 #[test]
-#[ignore = "requires Windows OpenGL, FFmpeg and a playback device"]
+#[ignore = "requires Windows OpenGL and a playback device"]
 fn desktop_session() -> Result<()> {
     use std::fs;
     let dir = std::env::temp_dir().join(format!("pulsecut-smoke-{}", std::process::id()));
@@ -2912,21 +2912,17 @@ fn desktop_session() -> Result<()> {
         dir.join("map.dat"),
         r#"{"colorNotes":[{"b":0.25,"x":1,"y":1,"c":0,"d":0}]}"#,
     )?;
-    let status = std::process::Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "anullsrc=r=48000:cl=stereo",
-            "-t",
-            "0.5",
-        ])
-        .arg(dir.join("test.wav"))
-        .status()?;
-    anyhow::ensure!(status.success(), "failed to generate silent audio");
+    // Half a second of silent 48 kHz stereo.
+    let size = 96_000u32;
+    let mut wav = Vec::from(*b"RIFF");
+    wav.extend((size + 36).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    wav.extend(48_000u32.to_le_bytes());
+    wav.extend(192_000u32.to_le_bytes());
+    wav.extend(b"\x04\0\x10\0data");
+    wav.extend(size.to_le_bytes());
+    wav.resize(wav.len() + size as usize, 0);
+    fs::write(dir.join("test.wav"), wav)?;
     let mut w = Window::new(true)?;
     w.poll();
     let mut a = App::new(

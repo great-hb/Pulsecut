@@ -221,12 +221,11 @@ impl Hud {
             let path = exe
                 .with_file_name("Counters")
                 .join("runtime")
-                .join("Counters.dll");
+                .join("Counters.exe");
             if !path.is_file() {
                 return;
             }
-            let Ok(mut child) = Command::new("dotnet")
-                .arg(path)
+            let Ok(mut child) = Command::new(path)
                 .args(args)
                 .creation_flags(0x08000000)
                 .stdout(Stdio::piped())

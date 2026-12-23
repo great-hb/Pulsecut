@@ -11,7 +11,6 @@ import os
 import re
 import shutil
 import struct
-import subprocess
 import sys
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -427,8 +426,7 @@ def audio(stub):
         source = json.load(file)["source"]
     files, asset = _open(source)
     stream, _ = _song_audio(files, asset, _song_asset(asset)).ogg()
-    command = "ffmpeg -v error -f ogg -i pipe:0 -map 0:a:0 -f s16le -ac 2 -ar 48000 pipe:1"
-    return subprocess.run(command.split(), input=stream, creationflags=0x08000000).returncode
+    sys.stdout.buffer.write(stream)
 
 
 # Pictures
@@ -642,5 +640,6 @@ def bring_in(assets, target, stamp):
 
 if __name__ == "__main__":
     if sys.argv[1] == "audio":
-        raise SystemExit(audio(sys.argv[2]))
-    bring_in(*sys.argv[2:5])
+        audio(sys.argv[2])
+    else:
+        bring_in(*sys.argv[2:5])

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 type DecodeJob = (PathBuf, Sender<Result<Vec<u8>>>);
 
-// A selection can take over the hover job without restarting FFmpeg. Each
+// A selection can take over the hover job without restarting the decoder. Each
 // request owns its reply channel so superseded results cannot reach Play.
 pub(super) struct Decoder {
     jobs: Sender<DecodeJob>,
