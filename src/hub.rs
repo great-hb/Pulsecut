@@ -189,18 +189,6 @@ fn remote(provider: &str, key: &str) -> Result<Movie> {
     let _ = fs::remove_file(&tmp);
     result
 }
-pub fn launch() -> Result<()> {
-    let dir = install();
-    ensure!(
-        dir.join("Beat Saber.exe").is_file(),
-        "Set PULSECUT_GAME to the game folder first."
-    );
-    Command::new(dir.join("Beat Saber.exe"))
-        .current_dir(dir)
-        .spawn()
-        .context("Starting installed Beat Saber")?;
-    Ok(())
-}
 pub enum Output {
     Rows(Value),
     Files(Vec<Value>, String),

@@ -222,7 +222,7 @@ pub fn heights(output: &Path, seed: u32) -> Result<()> {
 }
 
 pub fn generate(output: &Path, seed: u32) -> Result<()> {
-    let mut editor = controllers::Editor::new(controllers::destination()?);
+    let editor = controllers::Editor::new(controllers::destination()?);
     ensure!(!editor.failed, "{}", editor.message);
     let variants = if editor.draft.enabled { 2u32 } else { 1 };
     let mut out = BufWriter::new(fs::File::create_new(output)?);
@@ -230,7 +230,6 @@ pub fn generate(output: &Path, seed: u32) -> Result<()> {
     out.write_all(b"PCSIM001")?;
     out.write_all(&(variants * RATES.len() as u32).to_le_bytes())?;
     for mode in 0..variants {
-        editor.draft.enabled = mode == 1;
         for hz in RATES {
             // Both controller modes receive the same trajectory, clocks and
             // probe displacements. Seed zero retains the readiness fixtures.
@@ -282,11 +281,7 @@ pub fn generate(output: &Path, seed: u32) -> Result<()> {
                     }
                     Some(p)
                 });
-                let poses = if mode == 1 {
-                    editor.blades([None; 2], raw)
-                } else {
-                    editor.blades(raw, [None; 2])
-                };
+                let poses = if mode == 1 { editor.blades(raw) } else { raw };
                 out.write_all(&frame.to_le_bytes())?;
                 for i in 0..2 {
                     let pose = raw[i].unwrap();
