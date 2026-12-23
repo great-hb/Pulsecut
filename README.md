@@ -1,27 +1,42 @@
 # Pulsecut
 
-[![Windows build](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml/badge.svg)](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml)   [Windows builds](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml)   [Controls](#controls)   [Replay export](#local-replays)   [Gallery](#gallery)   [Credits](NOTICE.md)
+[![Windows build](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml/badge.svg)](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml)   [Download](https://github.com/great-hb/Pulsecut/releases/latest)   [Build from source](#build-from-source)   [Controls](#controls)   [Replay export](#local-replays)   [Gallery](#gallery)   [Credits](NOTICE.md)
 
 Pulsecut is a standalone Windows rhythm game built in Rust with OpenXR and OpenGL. Play custom charts with tracked controllers, practice a difficult pattern at reduced speed or watch a replay on the desktop. The package includes **First Light**, a 40-second track with Easy and Hard charts.
 
+![Peak difficulty countdown, blue arcs and walls in Rift on Expert+](docs/replay.gif)
+
+**Rift** mapped by VoltageO (Expert+).
+
 ![First Light in the Pulsecut song library, with setup controls on the left and the leaderboard on the right](docs/screenshots/browse.png)
 
-**Scores stay local.** You can browse public scores and replays from the song screen. This edition has no BeatLeader, ScoreSaber or AccSaber sign-in, account linking or score submission. No leaderboard credentials are needed.
+**Scores and recordings stay local.** Pulsecut can display public leaderboards and play replays without signing in. It does not submit scores.
 
-## Get playing
+## Installation
 
-1. Use **64-bit Windows** with current graphics drivers. Install [Python 3.13 x64](https://www.python.org/downloads/windows/) and [FFmpeg](https://ffmpeg.org/download.html) with the libvorbis encoder. Make sure `python` and `ffmpeg` work in a new terminal. For VR, enable your headset's PC OpenXR runtime. For the optional rating counters, install the [.NET 10 runtime](https://dotnet.microsoft.com/download/dotnet/10.0).
-2. Open [Windows builds](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml), choose a successful **main** run and download **Pulsecut-windows-x64** under Artifacts. GitHub requires repository access. Extract the artifact and then the enclosed ZIP to a writable location. Keep the files together.
-3. In the extracted Pulsecut folder, run `python -m pip install -r requirements.txt` for artwork and catalog support. Install into the Python used to run the game. Isolated workers ignore user-site packages. A virtual environment works when launching from its activated terminal.
-4. Start **Pulsecut.exe** for VR or **Play Desktop.cmd** for mouse and keyboard. Select **First Light**, pick a difficulty and press **Play**. If another library appears, use the first command below.
+### Requirements
 
-```powershell
-.\Pulsecut.exe --desktop --levels .\CustomLevels
-.\Pulsecut.exe --levels "C:\Maps\CustomLevels"
-.\Pulsecut.exe --check --levels .\CustomLevels
-```
+- Windows x64 with current graphics drivers
+- [Python 3.13 x64](https://www.python.org/downloads/windows/) and [FFmpeg](https://ffmpeg.org/download.html) with libvorbis support, both on `PATH`
+- For VR, an active OpenXR runtime for your headset
+- For rating counters, the [.NET 10 runtime](https://dotnet.microsoft.com/download/dotnet/10.0)
 
-The last command parses and simulates charts without opening a headset session. To verify the ZIP, compare `Get-FileHash .\Pulsecut-windows-x64.zip` with the supplied SHA-256 file.
+### Quick start
+
+1. Download [**Pulsecut-windows-x64.zip**](https://github.com/great-hb/Pulsecut/releases/latest) and extract it to a writable folder.
+2. Open PowerShell in the folder containing `Pulsecut.exe` and run `python -m pip install -r requirements.txt`.
+3. Launch **Pulsecut.exe** for VR or **Play Desktop.cmd** for keyboard and mouse.
+4. Select **First Light**, choose a difficulty and press **Play**.
+
+If Pulsecut opens an existing song library, run `.\Pulsecut.exe --desktop --levels .\CustomLevels` to try the bundled charts.
+
+Pulsecut's Python workers ignore user-site packages. If you use a virtual environment, launch the game from the same activated terminal.
+
+### Development builds
+
+Download the **Pulsecut-windows-x64** artifact from a successful [Windows build on main](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml?query=branch%3Amain). Extract the artifact, then follow the installation steps with the ZIP inside.
+
+To verify a release, compare the output of `Get-FileHash .\Pulsecut-windows-x64.zip` with the published SHA-256 checksum.
 
 ## Build from source
 
@@ -34,17 +49,80 @@ python -m pip install -r requirements.txt
 .\build.cmd
 ```
 
-Extract **`target\Pulsecut-windows-x64.zip`** to play. The build uses Cargo.lock, publishes the rating helper, verifies a pinned Khronos OpenXR loader download, generates First Light and runs both demo charts through the game. It stages only distribution files. Use `.\build.cmd --skip-counters` to build without .NET. The first build needs internet access.
+The first build requires internet access. The build script verifies the Khronos OpenXR loader, builds the rating helper and tests both **First Light** charts. Extract `target\Pulsecut-windows-x64.zip` to play. Use `.\build.cmd --skip-counters` to omit the .NET dependency.
 
-For development, run `cargo fmt --check`, `cargo test --locked` and `python -B -m unittest discover`. Hardware-dependent checks are opt-in. [Contributing](CONTRIBUTING.md) covers testing and version tags.
+See [Contributing](CONTRIBUTING.md) for tests and release instructions.
 
 ## Songs and practice
 
 - **Library** reads extracted song folders. Each should contain Info.dat, the chart data and audio. Pulsecut prefers a populated Steam Beat Saber custom library when detected. Override it with `--levels`.
-- **Discover** searches BeatSaver, recommends ranked charts by star target and play style, checks for updates and browses Hitbloq pools. Downloads go into the selected library. Install only content you trust and have permission to use.
+- **Discover** searches BeatSaver, recommends ranked charts by star target and play style, checks for updates and browses Hitbloq pools. Downloads go into the selected library.
 - **Play** supports Standard, One Saber, 90° and 360° charts, arcs, chains, variable jump speed and selected Mapping Extensions and Noodle Extensions features. Some custom effects and unusual chart mechanics differ from the original game.
 - **Practice** lets you choose a starting beat, adjust speed and try a section again from the pause menu. Use the lane preview to line up the start with the pattern.
-- **Optional local integration** reads supported profiles and replay folders from an existing installation. Set `$env:PULSECUT_GAME` to the folder containing Beat Saber.exe to override Steam detection. Set `$env:PULSECUT_OST` to an installed 1.47.0 game folder to read supported built-in packs. Cached indexes and previews live under `%LOCALAPPDATA%\Pulsecut`. The repository contains no commercial song packs.
+- **Optional local integration** reads supported profiles and replay folders from an existing installation. Set `$env:PULSECUT_GAME` to the folder containing Beat Saber.exe to override Steam detection. Set `$env:PULSECUT_OST` to an installed 1.47.0 game folder to read supported built-in packs. Cached indexes and previews live under `%LOCALAPPDATA%\Pulsecut`.
+
+To open a specific library or validate its charts without a headset, use these commands.
+
+```powershell
+.\Pulsecut.exe --levels "C:\Maps\CustomLevels"
+.\Pulsecut.exe --check --levels "C:\Maps\CustomLevels"
+```
+
+### Chart compatibility
+
+**Environments are not implemented.** All charts use the same play space.
+
+Pulsecut targets the same scoring as Beat Saber on supported charts.
+
+For Noodle Extensions maps, Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
+
+### 1.47.0 rules
+
+**Player → 1.47.0 rules** controls when early rotation events take effect. For example, if a chart places a note and an early 30° right turn on beat 16, the switch determines where that note appears.
+
+| Setting | Note on beat 16 |
+| --- | --- |
+| Off (default, Beat Saber 1.44.1) | The note stays in the original direction. The turn applies after beat 16. |
+| On (Beat Saber 1.47.0) | The note appears 30° to the right. The turn includes beat 16. |
+
+Late rotations apply after their beat in both modes. A clockwise opening turn at beat zero also applies to objects on beat zero in both modes. Charts without rotation events play the same either way. Both modes support variable note jump speed and higher walls in version 4 charts.
+
+Built-in songs added after 1.44.1 and the updated 90° and 360° Expert+ charts for *POP/STARS* always use 1.47.0 rules, even with the switch off.
+
+## Performance
+
+Pulsecut and Beat Saber 1.44.1 played the same replay on the same PC, at the same headset resolution and with Beat Saber's lowest graphics settings. Both held 120 Hz. The numbers are averages per headset frame over 60 seconds of *Cinderella* on Expert+. Each row is the mean of three runs.
+
+| | CPU time | GPU time | Memory |
+| --- | --- | --- | --- |
+| Beat Saber, lowest settings | 9.35 ms | 0.65 ms | 2,311 MB |
+| Pulsecut, no antialiasing, desktop mirror off | 2.93 ms | 0.22 ms | 163 MB |
+| Pulsecut, 2× MSAA, desktop mirror on | 3.53 ms | 0.42 ms | 181 MB |
+| Pulsecut, 2× MSAA, desktop mirror off (default) | 3.06 ms | 0.30 ms | 164 MB |
+
+At its default settings, Pulsecut used about 67% less CPU time, 54% less GPU time and 93% less memory than Beat Saber.
+
+Part of the difference comes from what each game draws. Beat Saber's lowest settings still include the environment, lights, particles and a desktop window.
+
+CPU time is added up over all threads, so it can exceed the 8.33 ms between frames. Memory is the peak working set.
+
+<details>
+<summary>Test setup</summary>
+
+- RTX 4070 SUPER, Core i5-13500 and a Quest headset over Link at 120 Hz, 2720 × 2736 pixels per eye
+- Desktop windows at 1920 × 1080 where shown
+- Beat Saber with antialiasing, mirrors, bloom, smoke and screen distortion off, walls on low and environment effects set to No Effects. The HUD, arcs and short saber trails stayed on.
+- A Beat Saber install with BeatLeader for replay playback, the libraries it needs and a small measurement plugin. No performance mods were installed.
+- Fixed camera facing the notes in both games
+- CPU and GPU time read from Windows for each game's process
+
+</details>
+
+## Sabers
+
+The built-in saber uses a tapered blade and a metal grip. Put custom models in `CustomSabers` beside the executable. Choose one under **Sabers → Saber**. You can find other community models on [ModelSaber](https://modelsaber.com/Sabers/).
+
+For supported custom sabers, Pulsecut reads the trail length and width from the adjacent installation’s Saber Factory cache or the model itself. Use **Sabers → Trail** to adjust them. Reset restores the model defaults. Custom shaders and particle systems are omitted.
 
 ## Controls
 
@@ -59,35 +137,55 @@ For development, run `cargo fmt --check`, `cargo test --locked` and `python -B -
 
 ## Local replays
 
+BeatLeader and ScoreSaber playback use recorded judgments where available and the saved final score. Older files without judgments can use simulated hits.
+
 Enable **Player → Record replays** and finish a manual VR run. A clear or failure with recorded judgments and a chart identifier saves a **.bsor** beside the native **.pcut** in `PulsecutReplays`. Practice and autoplay do not produce these exports. Desktop runs can record PCUT only.
 
 - Open **Replays** to review the native recording, or run `.\Pulsecut.exe --desktop --replay ".\PulsecutReplays\example.bsor"` with the matching chart installed.
-- To view the export externally, open [BeatLeader's replay viewer](https://replay.beatleader.xyz/) and choose the local BSOR file. The viewer needs the matching map. A generated or private chart may be unavailable by hash. The open-source decoder has been tested with a sample export. Full playback depends on the viewer and chart.
-- The export identifies the recorder as Pulsecut and the player as **Local Player** with ID **0**. Treat both formats as private. Motion, timestamps, equipment, settings and chart information can still identify you. Opening a file with another service is your choice.
+- To view the export externally, open [BeatLeader's replay viewer](https://replayer.beatleader.com/) and choose the local BSOR file. The viewer needs the matching map.
+- The export identifies the recorder as Pulsecut and the player as **Local Player** with ID **0**.
 
-**Network use.** Selecting a chart can request public standings, artwork and ratings automatically. Discover sends search terms and map identifiers to external services. Network providers can see your IP address. Local scores and recordings stay on this PC. See [security notes](SECURITY.md).
+**Network use.** Selecting a chart can request public standings, artwork and ratings automatically. Discover sends search terms and map identifiers to external services. See [security notes](SECURITY.md).
 
 ## Gallery
 
-These are in-engine captures of the desktop interface and simulated VR views. The UI test fixture uses a short song named Silent. Select an image to see it at full resolution.
+The saber in the screenshots is **BigThinSabre by BigKitten**, which is not bundled.
 
-![First Light with a wall, incoming notes, combo and timing indicators](docs/screenshots/play.png)
+### First Light on Hard
 
-### Build a HUD around your sightline
+![Red and blue BigThinSabre blades beside a wall and approaching notes on First Light](docs/screenshots/play.png)
 
-Drag counters around sample notes. Use the wheel for depth and Shift with the wheel for size. Toggle individual elements and save the layout as a profile.
+### Find a section and practice it
 
-![HUD editor with a selected combo frame and the sample lane](docs/screenshots/hud-desktop.png)
+Search without losing sight of the library. Move the start beat to preview the notes, then adjust tempo and note speed independently.
 
-| Practice modifiers | Local replay controls |
+| VR search keyboard | Practice with a lane preview |
 | --- | --- |
-| ![Speed, energy and visibility modifiers](docs/screenshots/desktop-setup.png) | ![Replay timeline, seeking, playback speed and camera](docs/screenshots/desktop-replay-pause.png) |
-| **Reaction time and handedness** | **Note colors and wall faces** |
-| ![VR player settings with a 605 ms reaction time](docs/screenshots/jump-distance.png) | ![Custom RGB colors, accuracy dots and glow](docs/screenshots/colors.png) |
-| **Controller offsets** | **Room calibration** |
-| ![Independent left and right grip settings](docs/screenshots/offsets.png) | ![Reset standing position, forward direction and floor](docs/screenshots/reset-view.png) |
-| **Display settings** | **Quick tip** |
-| ![Anti-aliasing, camera smoothing and menu size](docs/screenshots/settings.png) | In VR, calibrate the end of the controller before setting the floor. Use Recenter to set your standing position and forward direction. |
+| ![Keyboard below the song library](docs/screenshots/keyboard.png) | ![Practice settings beside the upcoming pattern](docs/screenshots/practice.png) |
+| **Modifiers** | **Reaction time and handedness** |
+| ![Speed, energy and visibility options](docs/screenshots/modifiers.png) | ![Player settings and recording controls](docs/screenshots/player.png) |
+
+### Arrange the HUD
+
+Choose the counters you want, drag them around the sample notes and save a profile.
+
+| Element list | Layout controls |
+| --- | --- |
+| ![Scrollable list of HUD counters](docs/screenshots/elements.png) | ![Selected combo counter with session and profile options](docs/screenshots/layout.png) |
+| **Note and wall colors** | **Display settings** |
+| ![Classic palette, accuracy dots and glow](docs/screenshots/colors.png) | ![Anti-aliasing, camera smoothing and menu size](docs/screenshots/display.png) |
+
+### Set up your play space
+
+Calibrate the controller end before setting floor level. Use Recenter to set your standing position and forward direction.
+
+| Controller offsets | Room calibration |
+| --- | --- |
+| ![Independent left and right grip settings](docs/screenshots/offsets.png) | ![Standing position, direction and floor controls](docs/screenshots/reset-view.png) |
+
+## How I used AI
+
+I used AI heavily throughout the project. It wouldn't be possible to make this and rapidly prototype without it.
 
 ## Credits and license
 

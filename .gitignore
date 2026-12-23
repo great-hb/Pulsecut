@@ -17,17 +17,10 @@
 !/SECURITY.md
 !/Play Desktop.cmd
 !/build.cmd
+!/build.rs
 !/requirements.txt
-!/accsaber.py
-!/bl_board.py
-!/discover.py
-!/online.py
-!/ost.py
-!/saber.py
-!/scoresaber.py
-!/song_catalog.py
-!/ss_board.py
-!/test_*.py
+!/python/
+!/tests/
 **/bin/
 **/obj/
 **/runtime/

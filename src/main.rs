@@ -53,7 +53,7 @@ fn main() -> Result<()> {
 
 fn run() -> Result<()> {
     let mut root = library::default_levels();
-    let mut saber = PathBuf::from(library::DEFAULT_SABER);
+    let mut saber = PathBuf::from(library::SABERS);
     let mut profile = library::hsv_path();
     let (mut mode, mut check, mut scan, mut xr_check) = (None, false, false, false);
     let mut snapshot = None;

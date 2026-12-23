@@ -8,8 +8,9 @@ from urllib.error import HTTPError, URLError
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-BASE = Path(__file__).resolve().parent
-sys.path.insert(0, str(BASE))
+WORKERS = Path(__file__).resolve().parent
+BASE = WORKERS.parent
+sys.path.insert(0, str(WORKERS))
 from online import compute_song_hash, _hb_accuracy, _hb_maximum, _hb_names
 
 BS = "https://api.beatsaver.com/"

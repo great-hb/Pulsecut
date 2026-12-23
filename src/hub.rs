@@ -20,18 +20,18 @@ pub const REPLAYS: usize = 5;
 pub const BOARD_ORDER: [usize; 5] = [1, 2, ACC, HB, 0];
 pub const BOARD_NAMES: [&str; 5] = ["Local", "BeatLeader", "ScoreSaber", "AccSaber", "Hitbloq"];
 
-const SS: &str = include_str!("../scoresaber.py");
+const SS: &str = include_str!("../python/scoresaber.py");
 const BOARDS: &str = concat!(
-    include_str!("../online.py"),
+    include_str!("../python/online.py"),
     "\n",
-    include_str!("../bl_board.py"),
+    include_str!("../python/bl_board.py"),
     "\n",
-    include_str!("../ss_board.py"),
+    include_str!("../python/ss_board.py"),
     "\n",
     "import types\n",
     "def _install(name,source):\n    m=sys.modules[name]=types.ModuleType(name)\n    exec(source, vars(m))\n",
     "_install('accsaber',r'''",
-    include_str!("../accsaber.py"),
+    include_str!("../python/accsaber.py"),
     "\n''')\nraise SystemExit(main())\n"
 );
 pub(crate) fn script(source: &str) -> Command {
@@ -55,7 +55,7 @@ pub fn chart_hash(folder: &Path) -> Result<String> {
 // A standalone levels folder may have no SongCore cache. Reuse the same
 // level ID calculation for every uncached map in one offline helper.
 pub fn playlist_hashes(folders: &[&Path]) -> Result<Vec<Option<String>>> {
-    let input = serde_json::to_vec(&(include_str!("../online.py"), folders))?;
+    let input = serde_json::to_vec(&(include_str!("../python/online.py"), folders))?;
     let mut child = script(
         r#"
 import json, sys
@@ -83,6 +83,9 @@ json.dump([level_id(folder) for folder in folders], sys.stdout)
 // Pipe source to the isolated interpreter so it fits beyond Windows' argv limit.
 fn request(args: &[&std::ffi::OsStr]) -> Result<Vec<u8>> {
     let mut cmd = Command::new("python");
+    if let Some(dir) = std::env::current_exe()?.parent() {
+        cmd.env("PULSECUT_WORKER_ROOT", dir);
+    }
     let mut child = cmd
         .creation_flags(0x08000000)
         .args(["-I", "-X", "utf8", "-"])

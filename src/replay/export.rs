@@ -627,9 +627,13 @@ mod tests {
                 headset: model.into(),
                 ..Default::default()
             };
+            // Older local recordings may have additional identity fields.
+            m["playerId"] = json!("private-fixture");
+            m["playerName"] = json!("private-fixture");
             m["platform"] = device.platform().into();
             m["hmd"] = device.headset.into();
             let bytes = encode(&m, &[Frame::default()], &[note(32_111, 0)], &[], &[]).unwrap();
+            assert!(!bytes.windows(15).any(|w| w == b"private-fixture"));
             let mut remaining = &bytes[6..];
             let fields: Vec<_> = (0..9)
                 .map(|_| {
@@ -639,6 +643,8 @@ mod tests {
                     name
                 })
                 .collect();
+            assert_eq!(fields[0], env!("CARGO_PKG_VERSION"));
+            assert_eq!(&fields[3..5], &["0", "Local Player"]);
             assert_eq!(&fields[5..8], &[platform, "OpenXR", model]);
             assert!(matches!(fields[5].len(), 5 | 6 | 8));
         }
