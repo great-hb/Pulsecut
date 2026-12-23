@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from http.client import IncompleteRead
 import urllib.request
 from zipfile import ZipFile
 
@@ -30,8 +32,16 @@ def loader(out):
     archive = TARGET / "xr.zip"
     if not archive.is_file() or sha(archive) != XR_SHA:
         print("Downloading the Khronos OpenXR loader", flush=True)
-        with urllib.request.urlopen(XR, timeout=90) as response:
-            data = response.read()
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(XR, timeout=45) as response:
+                    data = response.read()
+                break
+            except (OSError, IncompleteRead) as exc:
+                if attempt == 3:
+                    raise
+                print(f"Download failed ({exc}). Retrying...", flush=True)
+                time.sleep(2 ** attempt)
         if hashlib.sha256(data).hexdigest() != XR_SHA:
             sys.exit("The OpenXR archive did not match its pinned SHA-256.")
         archive.write_bytes(data)
