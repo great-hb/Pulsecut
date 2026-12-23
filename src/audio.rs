@@ -1,0 +1,1569 @@
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    mem::{size_of, zeroed},
+    os::windows::process::CommandExt,
+    path::Path,
+    process::Command,
+    ptr::null_mut,
+    sync::{
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use winapi::{
+    shared::mmreg::WAVEFORMATEX,
+    um::{mmeapi::*, mmsystem::*},
+};
+
+const RATE: u32 = 48_000;
+const HEADER: u32 = size_of::<WAVEHDR>() as u32;
+const WAVE_HEADER_DONE: u32 = 0x0000_0001;
+const MIX_FRAMES: usize = 480;
+const MIX_CHANNELS: usize = 2;
+const HIT_QUEUE: usize = 128;
+const SONG_CHUNK_FRAMES: usize = 480;
+const SONG_BUFFER_COUNT: usize = 6;
+const WALL_CUTOFF_HZ: f32 = 150.0;
+const NORMAL_CUTOFF_HZ: f32 = 22_000.0;
+const WALL_CUTOFF_SMOOTHING: f32 = 8.0;
+
+pub fn decode(path: &Path) -> Result<Vec<u8>> {
+    decode_cancellable(path, None)
+}
+
+pub fn decode_cancellable(
+    path: &Path,
+    cancel: Option<&mut dyn FnMut() -> bool>,
+) -> Result<Vec<u8>> {
+    let mut command = if crate::ost::is_song(path) {
+        crate::ost::decoder(path)
+    } else {
+        let mut ffmpeg = Command::new("ffmpeg");
+        ffmpeg
+            .creation_flags(0x08000000)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+            ])
+            .arg(path)
+            .args([
+                "-map", "0:a:0", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
+            ]);
+        ffmpeg
+    };
+    let output =
+        crate::process::binary_cancellable(&mut command, cancel).context("Audio decode failed")?;
+    ensure!(!output.is_empty(), "No audio decoded");
+    ensure!(
+        output.len() % 4 == 0,
+        "Decoded PCM is not stereo 16-bit audio"
+    );
+    Ok(output)
+}
+
+pub fn seconds(data: &[u8]) -> f32 {
+    data.len() as f32 / (4 * RATE) as f32
+}
+
+// Seek before decoding, so a late preview on a long song is still inexpensive.
+pub fn preview_clip(path: &Path, start: f32, length: f32) -> Option<Vec<u8>> {
+    if crate::ost::is_song(path) {
+        let (clip, from) = crate::ost::preview(path)?;
+        return preview_clip(&clip, (start - from).max(0.), length);
+    }
+    let output = Command::new("ffmpeg")
+        .creation_flags(0x08000000 | 0x4000) // hidden, below normal priority
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-threads",
+            "1",
+            "-ss",
+        ])
+        .arg(start.to_string())
+        .arg("-i")
+        .arg(path)
+        .arg("-t")
+        .arg(length.to_string())
+        .args([
+            "-map", "0:a:0", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
+        ])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let pcm = output.stdout;
+    (output.status.success()
+        && pcm.len() % 4 == 0
+        && !pcm.is_empty()
+        && seconds(&pcm) <= length + 0.001)
+        .then_some(pcm)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputDevice {
+    pub id: u32,
+    pub name: String,
+    endpoint: Option<Vec<u16>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputRoute {
+    /// Follow the output selected as the Windows default device.
+    Default,
+    /// Prefer a device whose name contains Quest, Meta, or Oculus.
+    Headset,
+    /// Use a device ID from `Settings::devices`.
+    Device(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitSound {
+    Default,
+    ChromapperTick,
+    OsuHitsound,
+    ThumpyHitsound,
+    GalxHitsound,
+    RabbitViewerTick,
+}
+
+impl HitSound {
+    const ALL: [Self; 6] = [
+        Self::Default,
+        Self::ChromapperTick,
+        Self::OsuHitsound,
+        Self::ThumpyHitsound,
+        Self::GalxHitsound,
+        Self::RabbitViewerTick,
+    ];
+
+    pub fn all() -> &'static [Self] {
+        &Self::ALL
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "ChroViewer default",
+            Self::ChromapperTick => "Chromapper Tick",
+            Self::OsuHitsound => "Osu Hitsound",
+            Self::ThumpyHitsound => "Thumpy Hitsound",
+            Self::GalxHitsound => "Galx Hitsound",
+            Self::RabbitViewerTick => "RabbitViewer Tick",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Audio preferences and the current waveOut device list, suitable for a UI.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub devices: Vec<OutputDevice>,
+    pub route: OutputRoute,
+    /// Gain from 0.0 (silent) to 1.0 (original PCM level).
+    pub volume: f32,
+    /// Gain from 0.0 (silent) to 1.0 (original PCM level).
+    pub hit_volume: f32,
+    pub hit_sound: HitSound,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            devices: enumerate_devices().unwrap_or_default(),
+            route: OutputRoute::Default,
+            volume: 1.0,
+            hit_volume: 0.8,
+            hit_sound: HitSound::Default,
+        }
+    }
+}
+
+impl Settings {
+    pub fn refresh_devices(&mut self) -> Result<()> {
+        self.devices = enumerate_devices()?;
+        Ok(())
+    }
+}
+
+pub fn enumerate_devices() -> Result<Vec<OutputDevice>> {
+    list_outputs(&[])
+}
+
+// WAVEOUTCAPS truncates device names at 31 UTF-16 units. Read the endpoint
+// property for these entries so headsets remain identifiable in the picker.
+fn endpoint_id(id: u32) -> Option<Vec<u16>> {
+    const QUERY_FUNCTION_INSTANCE_ID: u32 = 0x0811;
+    let mut key = [0u16; 512];
+    let result = unsafe {
+        waveOutMessage(
+            id as HWAVEOUT,
+            QUERY_FUNCTION_INSTANCE_ID,
+            key.as_mut_ptr() as usize,
+            std::mem::size_of_val(&key),
+        )
+    };
+    if result != 0 || key[0] == 0 {
+        return None;
+    }
+    let end = key.iter().position(|&u| u == 0)?;
+    Some(key[..=end].to_vec())
+}
+fn endpoint_label(key: &[u16]) -> Option<String> {
+    use winapi::{
+        shared::{wtypes::VT_LPWSTR, wtypesbase::CLSCTX_INPROC_SERVER},
+        um::{
+            combaseapi::{CoCreateInstance, CoInitializeEx, CoUninitialize},
+            functiondiscoverykeys_devpkey::PKEY_Device_FriendlyName,
+            mmdeviceapi::{CLSID_MMDeviceEnumerator, IMMDeviceEnumerator},
+            propidl::{PropVariantClear, PROPVARIANT},
+        },
+        Interface,
+    };
+    unsafe {
+        if key.last() != Some(&0) {
+            return None;
+        }
+        let init = CoInitializeEx(null_mut(), 0);
+        let mut list: *mut IMMDeviceEnumerator = null_mut();
+        let mut label = None;
+        if CoCreateInstance(
+            &CLSID_MMDeviceEnumerator,
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IMMDeviceEnumerator::uuidof(),
+            (&mut list as *mut *mut IMMDeviceEnumerator).cast(),
+        ) >= 0
+        {
+            let mut device = null_mut();
+            if (*list).GetDevice(key.as_ptr(), &mut device) >= 0 {
+                let mut store = null_mut();
+                if (*device).OpenPropertyStore(0, &mut store) >= 0 {
+                    let mut prop: PROPVARIANT = zeroed();
+                    if (*store).GetValue(&PKEY_Device_FriendlyName, &mut prop) >= 0
+                        && prop.vt == VT_LPWSTR as u16
+                    {
+                        let p = *prop.data.pwszVal();
+                        if !p.is_null() {
+                            let n = winapi::um::winbase::lstrlenW(p);
+                            if n > 0 {
+                                label = Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                                    p, n as usize,
+                                )));
+                            }
+                        }
+                    }
+                    PropVariantClear(&mut prop);
+                    (*store).Release();
+                }
+                (*device).Release();
+            }
+            (*list).Release();
+        }
+        if init >= 0 {
+            CoUninitialize();
+        }
+        label
+    }
+}
+
+// Overlapping device queries can crash inside the Windows audio libraries.
+static DEVICE_QUERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn list_outputs(known: &[OutputDevice]) -> Result<Vec<OutputDevice>> {
+    let _query = DEVICE_QUERY.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let count = waveOutGetNumDevs();
+        let mut devices = Vec::with_capacity(count as usize);
+        for id in 0..count {
+            let mut caps: WAVEOUTCAPSW = zeroed();
+            if waveOutGetDevCapsW(id as usize, &mut caps, size_of::<WAVEOUTCAPSW>() as u32) != 0 {
+                continue;
+            }
+            let name_units = std::ptr::read_unaligned(std::ptr::addr_of!(caps.szPname));
+            let end = name_units
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(name_units.len());
+            let endpoint = endpoint_id(id);
+            let name = endpoint
+                .as_ref()
+                .and_then(|key| {
+                    if end + 1 < name_units.len() {
+                        return None;
+                    }
+                    known
+                        .iter()
+                        .find(|e| e.endpoint.as_ref() == Some(key))
+                        .map(|e| e.name.clone())
+                        .or_else(|| endpoint_label(key))
+                })
+                .unwrap_or_else(|| String::from_utf16_lossy(&name_units[..end]));
+            devices.push(OutputDevice { id, name, endpoint });
+        }
+        Ok(devices)
+    }
+}
+
+pub struct Audio {
+    worker_tx: SyncSender<SongCommand>,
+    worker: Option<thread::JoinHandle<()>>,
+    position_samples: Arc<AtomicU64>,
+    wall_target: Arc<AtomicU32>,
+    rate: f32,
+    base: f32,
+    paused: bool,
+    t: f32,
+    last: Instant,
+    pub end: f32,
+    route_name: String,
+}
+
+enum SongCommand {
+    PreviewTail { from: usize, pcm: Vec<u8> },
+    Pause(bool, SyncSender<()>),
+    Stop,
+}
+
+#[derive(Clone, Copy)]
+enum Playback {
+    Once(usize),
+    Held(usize),
+    Preview,
+}
+
+struct SongBuffer {
+    header: Box<WAVEHDR>,
+    samples: Vec<i16>,
+    prepared: bool,
+    queued: bool,
+}
+
+impl SongBuffer {
+    fn new() -> Self {
+        Self {
+            header: Box::new(unsafe { zeroed() }),
+            samples: vec![0; SONG_CHUNK_FRAMES * MIX_CHANNELS],
+            prepared: false,
+            queued: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WallDsp {
+    cutoff_hz: f64,
+    low_left: [f32; 2],
+    low_right: [f32; 2],
+}
+
+impl WallDsp {
+    fn new() -> Self {
+        Self {
+            cutoff_hz: NORMAL_CUTOFF_HZ as f64,
+            low_left: [0.0; 2],
+            low_right: [0.0; 2],
+        }
+    }
+
+    fn process(&mut self, pcm: &[u8], output: &mut [i16], target_inside: bool, sample_rate: u32) {
+        let frames = (pcm.len() / 4).min(output.len() / MIX_CHANNELS);
+        let target = if target_inside {
+            WALL_CUTOFF_HZ as f64
+        } else {
+            NORMAL_CUTOFF_HZ as f64
+        };
+        let sample_rate = sample_rate.max(1) as f64;
+        let ramp = 1.0 - (-(WALL_CUTOFF_SMOOTHING as f64) / sample_rate).exp();
+        for frame in 0..frames {
+            self.cutoff_hz += (target - self.cutoff_hz) * ramp;
+            if (target - self.cutoff_hz).abs() < 1.0 {
+                self.cutoff_hz = target;
+            }
+            let input = frame * 4;
+            let out = frame * MIX_CHANNELS;
+            let left = i16::from_le_bytes([pcm[input], pcm[input + 1]]) as f32;
+            let right = i16::from_le_bytes([pcm[input + 2], pcm[input + 3]]) as f32;
+            if self.cutoff_hz >= (NORMAL_CUTOFF_HZ - 1.0) as f64 {
+                self.low_left = [left; 2];
+                self.low_right = [right; 2];
+                output[out] = left as i16;
+                output[out + 1] = right as i16;
+                continue;
+            }
+            let alpha =
+                (1.0 - (-std::f64::consts::TAU * self.cutoff_hz / sample_rate).exp()) as f32;
+            let mut l = left;
+            let mut r = right;
+            for stage in 0..2 {
+                self.low_left[stage] += alpha * (l - self.low_left[stage]);
+                self.low_right[stage] += alpha * (r - self.low_right[stage]);
+                l = self.low_left[stage];
+                r = self.low_right[stage];
+            }
+            output[out] = l.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            output[out + 1] = r.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        }
+        output[frames * MIX_CHANNELS..].fill(0);
+    }
+}
+
+impl Audio {
+    pub fn extend_preview(&mut self, pcm: &[u8], start: f32, length: f32) {
+        let first = ((start * RATE as f32).floor() as usize).min(pcm.len() / 4);
+        let last = (((start + length) * RATE as f32).ceil() as usize).min(pcm.len() / 4);
+        let used = (self.end * RATE as f32).round() as usize;
+        if first + used >= last {
+            return;
+        }
+        // A seek can give the resampler a different phase. Blend 10 ms at
+        // matching song times without changing the length of the preview.
+        let from = used.saturating_sub(RATE as usize / 100);
+        let tail = SongCommand::PreviewTail {
+            from: from * 4,
+            pcm: pcm[(first + from) * 4..last * 4].to_vec(),
+        };
+        if self.worker_tx.try_send(tail).is_ok() {
+            self.end = (last - first) as f32 / RATE as f32;
+        }
+    }
+    /// Existing default-device entry point, retained for callers and tests.
+    #[cfg(test)]
+    pub fn play(pcm: Vec<u8>, start: f32, rate: f32) -> Result<Self> {
+        Self::play_with_settings(Arc::new(pcm), start, rate, &Settings::default())
+    }
+
+    pub fn play_with_settings(
+        pcm: Arc<Vec<u8>>,
+        start: f32,
+        rate: f32,
+        settings: &Settings,
+    ) -> Result<Self> {
+        ensure!(!pcm.is_empty(), "No audio decoded");
+        ensure!(pcm.len() % 4 == 0, "PCM is not stereo 16-bit audio");
+        ensure!(start.is_finite(), "Invalid playback start");
+        let end = seconds(&pcm);
+        let start = start.clamp(0.0, (end - 0.1).max(0.0));
+        let offset = (start * RATE as f32).floor() as usize * 4;
+        Self::play_range(pcm, start, end, rate, settings, Playback::Once(offset))
+    }
+
+    /// Open the song at a position without playing it until the first unpause.
+    pub fn hold_with_settings(
+        pcm: Arc<Vec<u8>>,
+        start: f32,
+        rate: f32,
+        settings: &Settings,
+    ) -> Result<Self> {
+        ensure!(!pcm.is_empty(), "No audio decoded");
+        ensure!(start.is_finite(), "Invalid playback start");
+        let end = seconds(&pcm);
+        let start = start.clamp(0.0, (end - 0.1).max(0.0));
+        let offset = (start * RATE as f32).floor() as usize * 4;
+        Self::play_range(pcm, start, end, rate, settings, Playback::Held(offset))
+    }
+
+    /// Loop the preview on the existing output until the selection changes.
+    pub fn preview(pcm: &[u8], start: f32, end: f32, settings: &Settings) -> Result<Self> {
+        ensure!(pcm.len() % 4 == 0, "PCM is not stereo 16-bit audio");
+        ensure!(
+            start.is_finite() && end.is_finite(),
+            "Invalid preview range"
+        );
+        let duration = seconds(pcm);
+        let start = start.clamp(0.0, duration);
+        let end = end.clamp(start, duration);
+        ensure!(end > start, "Preview slice is empty");
+        let first = (start * RATE as f32).floor() as usize * 4;
+        let last = ((end * RATE as f32).ceil() as usize * 4).min(pcm.len());
+        Self::play_range(
+            Arc::new(pcm[first..last].to_vec()),
+            start,
+            end,
+            1.0,
+            settings,
+            Playback::Preview,
+        )
+    }
+
+    fn play_range(
+        pcm: Arc<Vec<u8>>,
+        start: f32,
+        end: f32,
+        rate: f32,
+        settings: &Settings,
+        playback: Playback,
+    ) -> Result<Self> {
+        ensure!(pcm.len() % 4 == 0, "PCM is not stereo 16-bit audio");
+        ensure!(rate.is_finite() && rate > 0.0, "Invalid playback rate");
+        let offset = match playback {
+            Playback::Once(offset) | Playback::Held(offset) => offset,
+            Playback::Preview => 0,
+        };
+        ensure!(offset < pcm.len(), "Audio start is out of range");
+        let hz = (RATE as f32 * rate).round();
+        ensure!(
+            hz >= 1.0 && hz <= 768_000.0,
+            "Playback rate is out of range"
+        );
+        let hz = hz as u32;
+        let fmt = format(hz);
+        let (worker_tx, worker_rx) = mpsc::sync_channel(4);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let position_samples = Arc::new(AtomicU64::new(0));
+        let worker_position = Arc::clone(&position_samples);
+        let wall_target = Arc::new(AtomicU32::new(0));
+        let worker_wall_target = Arc::clone(&wall_target);
+        let worker_settings = settings.clone();
+        let worker = thread::spawn(move || {
+            song_worker(
+                pcm,
+                playback,
+                fmt,
+                worker_settings,
+                worker_wall_target,
+                worker_position,
+                worker_rx,
+                ready_tx,
+            );
+        });
+        let route_name = match ready_rx.recv().context("Song audio worker did not start")? {
+            Ok(route_name) => route_name,
+            Err(message) => {
+                let _ = worker.join();
+                bail!("{message}");
+            }
+        };
+        Ok(Self {
+            worker_tx,
+            worker: Some(worker),
+            position_samples,
+            wall_target,
+            rate,
+            base: start,
+            paused: matches!(playback, Playback::Held(_)),
+            t: start,
+            last: Instant::now(),
+            end,
+            route_name,
+        })
+    }
+
+    pub fn route_name(&self) -> &str {
+        &self.route_name
+    }
+
+    /// Muffle music while the player is inside a wall. The change is applied to
+    /// newly streamed audio with the same 150 Hz target and 8/s cutoff smoothing
+    /// used by Beat Saber 1.40.8's MainAudioEffects component.
+    pub fn set_in_wall(&self, inside: bool) {
+        self.wall_target.store(u32::from(inside), Ordering::Relaxed);
+    }
+
+    pub fn pause(&mut self, pause: bool) {
+        if pause == self.paused {
+            return;
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self
+            .worker_tx
+            .send(SongCommand::Pause(pause, ack_tx))
+            .is_ok()
+        {
+            let _ = ack_rx.recv();
+        }
+        if pause {
+            let device_time =
+                self.base + self.position_samples.load(Ordering::Acquire) as f32 / RATE as f32;
+            self.t = self.t.max(device_time.min(self.end));
+        }
+        self.paused = pause;
+        self.last = Instant::now();
+    }
+
+    pub fn time(&mut self) -> f32 {
+        if self.paused {
+            return self.t;
+        }
+        let now = Instant::now();
+        let estimated = self.t + (now - self.last).as_secs_f32() * self.rate;
+        self.last = now;
+        let worker_pos =
+            self.base + self.position_samples.load(Ordering::Acquire) as f32 / RATE as f32;
+        let t = if self.t < self.end - 0.05 && worker_pos < self.end - 0.025 {
+            estimated.clamp(worker_pos - 0.01, worker_pos + 0.025 * self.rate)
+        } else {
+            estimated
+        };
+        self.t = t.max(self.t);
+        self.t
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        let _ = self.worker_tx.send(SongCommand::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn append_preview(clip: &mut Vec<u8>, from: usize, tail: &[u8]) {
+    let overlap = clip.len() - from;
+    let frames = (overlap / 4) as i32;
+    for (i, (before, after)) in clip[from..]
+        .chunks_exact_mut(2)
+        .zip(tail.chunks_exact(2))
+        .enumerate()
+    {
+        let a = i16::from_le_bytes([before[0], before[1]]) as i32;
+        let b = i16::from_le_bytes([after[0], after[1]]) as i32;
+        let step = (i / 2 + 1) as i32;
+        let mixed = (a * (frames - step) + b * step) / frames;
+        before.copy_from_slice(&(mixed as i16).to_le_bytes());
+    }
+    clip.extend_from_slice(&tail[overlap..]);
+}
+
+// Mix the last 40 ms with the beginning of the next pass. Work on
+// the output only so a late arriving full preview can still extend the clip.
+fn preview_buffer(pcm: &[u8], cursor: &mut usize, out: &mut [i16]) {
+    let frames = pcm.len() / 4;
+    let fade = (RATE as usize / 25).min(frames / 2);
+    let mut pos = *cursor / 4;
+    for frame in out.chunks_exact_mut(2) {
+        if pos == frames {
+            pos = fade;
+        }
+        for (ch, value) in frame.iter_mut().enumerate() {
+            let sample = |i: usize| {
+                let at = i * 4 + ch * 2;
+                i16::from_le_bytes([pcm[at], pcm[at + 1]]) as i32
+            };
+            *value = if pos < frames - fade {
+                sample(pos)
+            } else {
+                let i = pos - (frames - fade);
+                let weight = (i + 1) as i32;
+                (sample(pos) * (fade as i32 - weight) + sample(i) * weight) / fade as i32
+            } as i16;
+        }
+        pos += 1;
+    }
+    *cursor = pos * 4;
+}
+
+fn song_worker(
+    mut pcm: Arc<Vec<u8>>,
+    playback: Playback,
+    fmt: WAVEFORMATEX,
+    settings: Settings,
+    wall_target: Arc<AtomicU32>,
+    position_samples: Arc<AtomicU64>,
+    commands: Receiver<SongCommand>,
+    ready: SyncSender<std::result::Result<String, String>>,
+) {
+    let (out, route_name) = match open_output(&fmt, &settings) {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = ready.send(Err(format!("Song output failed: {error:#}")));
+            return;
+        }
+    };
+    let mut stream: Vec<SongBuffer> = (0..SONG_BUFFER_COUNT).map(|_| SongBuffer::new()).collect();
+    unsafe {
+        for buffer in &mut stream {
+            buffer.header.lpData = buffer.samples.as_mut_ptr().cast();
+            buffer.header.dwBufferLength = (buffer.samples.len() * size_of::<i16>()) as u32;
+            let result = waveOutPrepareHeader(out, &mut *buffer.header, HEADER);
+            if result != 0 {
+                let _ = ready.send(Err(format!("waveOutPrepareHeader failed ({result})")));
+                close_song_output(out, &mut stream);
+                return;
+            }
+            buffer.prepared = true;
+        }
+    }
+    let mut dsp = WallDsp::new();
+    let mut source_cursor = match playback {
+        Playback::Once(offset) | Playback::Held(offset) => offset,
+        Playback::Preview => 0,
+    };
+    let held = matches!(playback, Playback::Held(_));
+    if held {
+        // Pause before queueing so no sound escapes.
+        unsafe {
+            waveOutPause(out);
+        }
+    }
+    let looping = matches!(playback, Playback::Preview);
+    let gain = safe_gain(settings.volume);
+    for index in 0..stream.len() {
+        match queue_song_buffer(
+            out,
+            &mut stream,
+            index,
+            &pcm,
+            &mut source_cursor,
+            looping,
+            gain,
+            &mut dsp,
+            &wall_target,
+            fmt.nSamplesPerSec,
+        ) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                let _ = ready.send(Err(format!("Initial song buffer failed: {error:#}")));
+                close_song_output(out, &mut stream);
+                return;
+            }
+        }
+    }
+    if ready.send(Ok(route_name)).is_err() {
+        close_song_output(out, &mut stream);
+        return;
+    }
+
+    let sample_rate = fmt.nSamplesPerSec.max(1);
+    let mut clock_origin = Instant::now();
+    let mut paused = held;
+    let mut paused_samples = 0u64;
+    let mut running = true;
+    while running {
+        match commands.recv_timeout(Duration::from_millis(1)) {
+            Ok(SongCommand::PreviewTail { from, pcm: tail }) => {
+                append_preview(Arc::make_mut(&mut pcm), from, &tail);
+            }
+            Ok(SongCommand::Pause(next_paused, ack)) => {
+                if next_paused != paused {
+                    unsafe {
+                        if next_paused {
+                            waveOutPause(out);
+                            update_wave_position(out, sample_rate, &position_samples, clock_origin);
+                            paused_samples = position_samples.load(Ordering::Acquire);
+                            paused = true;
+                        } else {
+                            let rewind =
+                                Duration::from_secs_f64(paused_samples as f64 / sample_rate as f64);
+                            clock_origin = Instant::now()
+                                .checked_sub(rewind)
+                                .unwrap_or_else(Instant::now);
+                            waveOutRestart(out);
+                            paused = false;
+                        }
+                    }
+                }
+                let _ = ack.send(());
+            }
+            Ok(SongCommand::Stop) => running = false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => running = false,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if !running || paused {
+            continue;
+        }
+        update_wave_position(out, sample_rate, &position_samples, clock_origin);
+        for index in 0..stream.len() {
+            let buffer = &mut stream[index];
+            if buffer.queued
+                && unsafe { std::ptr::read_volatile(std::ptr::addr_of!(buffer.header.dwFlags)) }
+                    & WAVE_HEADER_DONE
+                    != 0
+            {
+                buffer.queued = false;
+            }
+            if !buffer.queued && (looping || source_cursor < pcm.len()) {
+                if queue_song_buffer(
+                    out,
+                    &mut stream,
+                    index,
+                    &pcm,
+                    &mut source_cursor,
+                    looping,
+                    gain,
+                    &mut dsp,
+                    &wall_target,
+                    sample_rate,
+                )
+                .is_err()
+                {
+                    running = false;
+                    break;
+                }
+            }
+        }
+    }
+    close_song_output(out, &mut stream);
+}
+
+fn queue_song_buffer(
+    out: HWAVEOUT,
+    stream: &mut [SongBuffer],
+    index: usize,
+    pcm: &[u8],
+    source_cursor: &mut usize,
+    looping: bool,
+    gain: f32,
+    dsp: &mut WallDsp,
+    wall_target: &AtomicU32,
+    sample_rate: u32,
+) -> Result<bool> {
+    let buffer = &mut stream[index];
+    let bytes = if looping {
+        preview_buffer(pcm, source_cursor, &mut buffer.samples);
+        SONG_CHUNK_FRAMES * 4
+    } else {
+        let remaining = pcm.len().saturating_sub(*source_cursor);
+        if remaining == 0 {
+            return Ok(false);
+        }
+        let bytes = remaining.min(SONG_CHUNK_FRAMES * 4);
+        let last = *source_cursor + bytes;
+        let inside = wall_target.load(Ordering::Relaxed) != 0;
+        dsp.process(
+            &pcm[*source_cursor..last],
+            &mut buffer.samples,
+            inside,
+            sample_rate,
+        );
+        *source_cursor = last;
+        bytes
+    };
+    // Scale only this output buffer. Starting or seeking a long song can
+    // now share the decoded samples without copying or scanning the track.
+    if gain < 0.9999 {
+        for sample in &mut buffer.samples[..bytes / 2] {
+            *sample = (*sample as f32 * gain).round() as i16;
+        }
+    }
+    buffer.header.dwBufferLength = bytes as u32;
+    let result = unsafe { waveOutWrite(out, &mut *buffer.header, HEADER) };
+    ensure!(result == 0, "waveOutWrite failed ({result})");
+    buffer.queued = true;
+    Ok(true)
+}
+
+fn update_wave_position(
+    out: HWAVEOUT,
+    sample_rate: u32,
+    position_samples: &AtomicU64,
+    clock_origin: Instant,
+) {
+    let estimated = clock_origin.elapsed().as_secs_f64() * sample_rate as f64;
+    let mut position = estimated.max(0.0) as u64;
+    unsafe {
+        let mut time: MMTIME = zeroed();
+        time.wType = TIME_SAMPLES;
+        if waveOutGetPosition(out, &mut time, size_of::<MMTIME>() as u32) == 0 {
+            let union = time.u;
+            let device_position = match time.wType {
+                TIME_SAMPLES => *union.sample() as u64,
+                TIME_BYTES => *union.cb() as u64 / 4,
+                _ => (*union.ms() as u64 * sample_rate as u64) / 1000,
+            };
+            position = device_position;
+        }
+    }
+    position_samples.store(position, Ordering::Release);
+}
+
+fn close_song_output(out: HWAVEOUT, stream: &mut [SongBuffer]) {
+    unsafe {
+        waveOutReset(out);
+        for buffer in stream {
+            if buffer.prepared {
+                waveOutUnprepareHeader(out, &mut *buffer.header, HEADER);
+            }
+        }
+        waveOutClose(out);
+    }
+}
+
+fn format(hz: u32) -> WAVEFORMATEX {
+    WAVEFORMATEX {
+        wFormatTag: 1,
+        nChannels: 2,
+        nSamplesPerSec: hz,
+        nAvgBytesPerSec: hz * 4,
+        nBlockAlign: 4,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    }
+}
+
+fn headset_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("quest") || name.contains("meta") || name.contains("oculus")
+}
+
+fn open_output(fmt: &WAVEFORMATEX, settings: &Settings) -> Result<(HWAVEOUT, String)> {
+    let devices = list_outputs(&settings.devices).unwrap_or_else(|_| settings.devices.clone());
+    let mut candidates: Vec<(u32, String)> = Vec::new();
+    let mut push = |id: u32, name: String| {
+        if !candidates.iter().any(|(existing, _)| *existing == id) {
+            candidates.push((id, name));
+        }
+    };
+    if let OutputRoute::Device(id) = settings.route {
+        // Windows renumbers outputs when Link connects or disconnects.
+        if let Some(saved) = settings.devices.iter().find(|device| device.id == id) {
+            if let Some(live) = devices
+                .iter()
+                .find(|device| device.endpoint.is_some() && device.endpoint == saved.endpoint)
+                .or_else(|| {
+                    devices
+                        .iter()
+                        .find(|device| device.name == saved.name && device.id == id)
+                })
+                .or_else(|| devices.iter().find(|device| device.name == saved.name))
+            {
+                push(live.id, live.name.clone());
+            }
+        }
+    }
+    if settings.route == OutputRoute::Headset {
+        for device in &devices {
+            if headset_name(&device.name) {
+                push(device.id, device.name.clone());
+            }
+        }
+    }
+    push(u32::MAX, "Windows default".to_owned());
+    for device in &devices {
+        push(device.id, device.name.clone());
+    }
+
+    let mut errors = Vec::new();
+    for (id, name) in candidates {
+        let mut out = null_mut();
+        let err = unsafe { waveOutOpen(&mut out, id, fmt, 0, 0, 0) };
+        if err == 0 {
+            return Ok((out, name));
+        }
+        errors.push(format!("{name}: waveOutOpen failed ({err})"));
+    }
+    bail!("Could not open any audio output: {}", errors.join("; "))
+}
+
+#[derive(Clone)]
+struct Voice {
+    sound: usize,
+    position: usize,
+    gain: f32,
+}
+
+struct MixBuffer {
+    header: Box<WAVEHDR>,
+    samples: Vec<i16>,
+    prepared: bool,
+    queued: bool,
+}
+
+impl MixBuffer {
+    fn new() -> Self {
+        Self {
+            header: Box::new(unsafe { zeroed() }),
+            samples: vec![0; MIX_FRAMES * MIX_CHANNELS],
+            prepared: false,
+            queued: false,
+        }
+    }
+}
+
+enum HitCommand {
+    Play(usize, f32),
+    Stop,
+}
+
+/// Background waveOut mixer. `hit()` only enqueues a short command and never waits for audio.
+pub struct HitFeedback {
+    tx: SyncSender<HitCommand>,
+    sound: AtomicUsize,
+    volume: AtomicU32,
+    error: Arc<Mutex<Option<String>>>,
+    route_name: String,
+    _worker: thread::JoinHandle<()>,
+}
+
+impl HitFeedback {
+    /// Creates the mixer and opens its output. Call during setup, outside the frame loop.
+    pub fn new(settings: &Settings) -> Result<Self> {
+        let sounds = Arc::new(load_hit_sounds()?);
+        let (tx, rx) = mpsc::sync_channel(HIT_QUEUE);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let error = Arc::new(Mutex::new(None));
+        let worker_error = Arc::clone(&error);
+        let worker_settings = settings.clone();
+        let worker =
+            thread::spawn(move || hit_worker(worker_settings, sounds, rx, ready_tx, worker_error));
+        match ready_rx.recv().context("Hitsound mixer did not start")? {
+            Ok(route_name) => Ok(Self {
+                tx,
+                sound: AtomicUsize::new(settings.hit_sound.index()),
+                volume: AtomicU32::new(safe_gain(settings.hit_volume).to_bits()),
+                error,
+                route_name,
+                _worker: worker,
+            }),
+            Err(message) => {
+                let _ = worker.join();
+                bail!("{message}")
+            }
+        }
+    }
+
+    /// Enqueue one successful hit event. False means the short queue is full or stopped.
+    pub fn hit(&self) -> bool {
+        self.cut(true)
+    }
+
+    pub fn cut(&self, good: bool) -> bool {
+        let volume = f32::from_bits(self.volume.load(Ordering::Relaxed));
+        let command = if good {
+            HitCommand::Play(self.sound.load(Ordering::Relaxed), volume)
+        } else {
+            HitCommand::Play(HitSound::ALL.len(), volume * 0.67)
+        };
+        match self.tx.try_send(command) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    /// Apply sound and gain changes from the settings UI to future hit events.
+    pub fn update_settings(&self, settings: &Settings) {
+        self.sound
+            .store(settings.hit_sound.index(), Ordering::Relaxed);
+        self.volume
+            .store(safe_gain(settings.hit_volume).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Returns the most recent mixer error, if playback failed after startup.
+    pub fn last_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|error| error.clone())
+    }
+
+    pub fn route_name(&self) -> &str {
+        &self.route_name
+    }
+}
+
+impl Drop for HitFeedback {
+    fn drop(&mut self) {
+        let _ = self.tx.try_send(HitCommand::Stop);
+    }
+}
+
+fn safe_gain(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn hit_worker(
+    settings: Settings,
+    sounds: Arc<Vec<Vec<i16>>>,
+    rx: Receiver<HitCommand>,
+    ready: SyncSender<std::result::Result<String, String>>,
+    error_state: Arc<Mutex<Option<String>>>,
+) {
+    let fmt = format(RATE);
+    let (out, route) = match open_output(&fmt, &settings) {
+        Ok(opened) => opened,
+        Err(error) => {
+            let message = format!("Hitsound output failed: {error:#}");
+            let _ = ready.send(Err(message.clone()));
+            set_error(&error_state, message);
+            return;
+        }
+    };
+    let mut buffers = [MixBuffer::new(), MixBuffer::new()];
+    let mut setup_error = None;
+    unsafe {
+        for buffer in &mut buffers {
+            buffer.header.lpData = buffer.samples.as_mut_ptr().cast();
+            buffer.header.dwBufferLength = (buffer.samples.len() * size_of::<i16>()) as u32;
+            let result = waveOutPrepareHeader(out, &mut *buffer.header, HEADER);
+            if result != 0 {
+                setup_error = Some(format!("Could not prepare hitsound buffer ({result})"));
+                break;
+            }
+            buffer.prepared = true;
+        }
+    }
+    if let Some(message) = setup_error {
+        unsafe {
+            waveOutReset(out);
+            for buffer in &mut buffers {
+                if buffer.prepared {
+                    waveOutUnprepareHeader(out, &mut *buffer.header, HEADER);
+                }
+            }
+            waveOutClose(out);
+        }
+        let _ = ready.send(Err(message.clone()));
+        set_error(&error_state, message);
+        return;
+    }
+    let _ = ready.send(Ok(route.clone()));
+
+    let mut voices = Vec::<Voice>::new();
+    let mut stopped = false;
+    while !stopped {
+        let timeout = if voices.is_empty() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(2)
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(HitCommand::Play(sound, gain)) => voices.push(Voice {
+                sound: sound.min(sounds.len() - 1),
+                position: 0,
+                gain,
+            }),
+            Ok(HitCommand::Stop) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        loop {
+            match rx.try_recv() {
+                Ok(HitCommand::Play(sound, gain)) => voices.push(Voice {
+                    sound: sound.min(sounds.len() - 1),
+                    position: 0,
+                    gain,
+                }),
+                Ok(HitCommand::Stop) => {
+                    stopped = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        if stopped {
+            break;
+        }
+        for buffer in &mut buffers {
+            if buffer.queued
+                && unsafe { std::ptr::read_volatile(std::ptr::addr_of!(buffer.header.dwFlags)) }
+                    & WAVE_HEADER_DONE
+                    != 0
+            {
+                buffer.queued = false;
+            }
+            if buffer.queued || voices.is_empty() {
+                continue;
+            }
+            mix_block(&mut buffer.samples, &mut voices, &sounds);
+            let result = unsafe { waveOutWrite(out, &mut *buffer.header, HEADER) };
+            if result != 0 {
+                set_error(
+                    &error_state,
+                    format!("Hitsound waveOutWrite failed on {route} ({result})"),
+                );
+                stopped = true;
+                break;
+            }
+            buffer.queued = true;
+        }
+    }
+    unsafe {
+        waveOutReset(out);
+        for buffer in &mut buffers {
+            if buffer.prepared {
+                waveOutUnprepareHeader(out, &mut *buffer.header, HEADER);
+            }
+        }
+        waveOutClose(out);
+    }
+}
+
+fn set_error(state: &Mutex<Option<String>>, message: String) {
+    if let Ok(mut error) = state.lock() {
+        *error = Some(message);
+    }
+}
+
+fn mix_block(output: &mut [i16], voices: &mut Vec<Voice>, sounds: &[Vec<i16>]) {
+    output.fill(0);
+    for voice in voices.iter_mut() {
+        let sound = &sounds[voice.sound];
+        let frames = ((sound.len().saturating_sub(voice.position)) / MIX_CHANNELS)
+            .min(output.len() / MIX_CHANNELS);
+        for frame in 0..frames {
+            let source = voice.position + frame * MIX_CHANNELS;
+            let target = frame * MIX_CHANNELS;
+            for channel in 0..MIX_CHANNELS {
+                let sum =
+                    output[target + channel] as f32 + sound[source + channel] as f32 * voice.gain;
+                output[target + channel] = sum.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            }
+        }
+        voice.position += frames * MIX_CHANNELS;
+    }
+    voices.retain(|voice| voice.position < sounds[voice.sound].len());
+}
+
+// ChroViewer core/clock/hitsounds.ts uses oscillators for the default good
+// and bad cuts. Render their exponential gain envelopes once at startup.
+fn tone(good: bool) -> Vec<i16> {
+    let (hz, decay, duration) = if good {
+        (880., 0.035, 0.040)
+    } else {
+        (180., 0.070, 0.075)
+    };
+    let mut out = Vec::new();
+    for i in 0..(duration * RATE as f32) as usize {
+        let t = i as f32 / RATE as f32;
+        let cycle = (hz * t).fract();
+        let wave = if good {
+            (std::f32::consts::TAU * cycle).sin()
+        } else if cycle < 0.5 {
+            1.
+        } else {
+            -1.
+        };
+        let gain = 0.0001f32.powf((t / decay).min(1.));
+        out.extend([((wave * gain) * 32767.).round() as i16; 2]);
+    }
+    out
+}
+fn load_hit_sounds() -> Result<Vec<Vec<i16>>> {
+    Ok(vec![
+        tone(true),
+        decode_wav(include_bytes!("../assets/hitsounds/ChromapperTick.wav"))?,
+        decode_wav(include_bytes!("../assets/hitsounds/OsuHitsound.wav"))?,
+        decode_wav(include_bytes!("../assets/hitsounds/ThumpyHitsound.wav"))?,
+        decode_wav(include_bytes!("../assets/hitsounds/GalxHitsound.wav"))?,
+        decode_wav(include_bytes!("../assets/hitsounds/RabbitViewerTick.wav"))?,
+        tone(false),
+    ])
+}
+
+fn decode_wav(wav: &[u8]) -> Result<Vec<i16>> {
+    ensure!(
+        wav.get(0..4) == Some(&b"RIFF"[..]),
+        "Hitsound is not a RIFF WAV"
+    );
+    ensure!(
+        wav.get(8..12) == Some(&b"WAVE"[..]),
+        "Hitsound is not a WAV file"
+    );
+    let mut cursor = 12usize;
+    let mut format_data = None;
+    let mut sample_data = None;
+    while cursor + 8 <= wav.len() {
+        let id = &wav[cursor..cursor + 4];
+        let length = u32::from_le_bytes(wav[cursor + 4..cursor + 8].try_into()?) as usize;
+        let first = cursor + 8;
+        let last = first
+            .checked_add(length)
+            .context("Malformed hitsound WAV")?;
+        ensure!(last <= wav.len(), "Truncated hitsound WAV chunk");
+        if id == b"fmt " {
+            format_data = Some(&wav[first..last]);
+        } else if id == b"data" {
+            sample_data = Some(&wav[first..last]);
+        }
+        cursor = last + (length & 1);
+    }
+    let format_data = format_data.context("Hitsound WAV has no format chunk")?;
+    let sample_data = sample_data.context("Hitsound WAV has no sample data")?;
+    ensure!(format_data.len() >= 16, "Malformed hitsound WAV format");
+    let encoding = u16::from_le_bytes(format_data[0..2].try_into()?);
+    let channels = u16::from_le_bytes(format_data[2..4].try_into()?) as usize;
+    let rate = u32::from_le_bytes(format_data[4..8].try_into()?);
+    let bits = u16::from_le_bytes(format_data[14..16].try_into()?);
+    ensure!(
+        encoding == 1 && bits == 16,
+        "Hitsound WAV must use 16-bit PCM"
+    );
+    ensure!(
+        (channels == 1 || channels == 2) && rate > 0,
+        "Unsupported hitsound layout"
+    );
+    let frame_bytes = channels * 2;
+    ensure!(
+        sample_data.len() % frame_bytes == 0,
+        "Malformed hitsound sample data"
+    );
+    let input_frames = sample_data.len() / frame_bytes;
+    let output_frames =
+        ((input_frames as u64 * RATE as u64 + rate as u64 / 2) / rate as u64) as usize;
+    let mut output = Vec::with_capacity(output_frames * MIX_CHANNELS);
+    for frame in 0..output_frames {
+        let position = frame as f64 * rate as f64 / RATE as f64;
+        let left_frame = (position.floor() as usize).min(input_frames.saturating_sub(1));
+        let right_frame = (left_frame + 1).min(input_frames.saturating_sub(1));
+        let fraction = (position - left_frame as f64) as f32;
+        for channel in 0..MIX_CHANNELS {
+            let source_channel = if channels == 1 { 0 } else { channel };
+            let left_offset = left_frame * frame_bytes + source_channel * 2;
+            let right_offset = right_frame * frame_bytes + source_channel * 2;
+            let left =
+                i16::from_le_bytes(sample_data[left_offset..left_offset + 2].try_into()?) as f32;
+            let right =
+                i16::from_le_bytes(sample_data[right_offset..right_offset + 2].try_into()?) as f32;
+            output.push((left + (right - left) * fraction).round() as i16);
+        }
+    }
+    if let Some(first) = output
+        .chunks_exact(2)
+        .position(|frame| frame.iter().any(|v| v.unsigned_abs() > 32))
+    {
+        output.drain(..first * 2);
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pcm_sine(hz: f32, frames: usize) -> Vec<u8> {
+        (0..frames)
+            .flat_map(|i| {
+                let sample = (10_000.0
+                    * (std::f32::consts::TAU * hz * i as f32 / RATE as f32).sin())
+                .round() as i16;
+                sample.to_le_bytes().into_iter().chain(sample.to_le_bytes())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn preview_wraps_with_stereo_crossfade_and_accepts_late_extension() {
+        let mut clip: Vec<u8> = (1i16..=6)
+            .flat_map(|i| [100 * i, -100 * i])
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let mut cursor = 0;
+        let mut out = [0; 20];
+        preview_buffer(&clip, &mut cursor, &mut out);
+        assert_eq!(&out[..6], &[100, -100, 200, -200, 300, -300]);
+        assert_eq!(&out[6..12], &out[12..18]);
+        assert!(out.chunks_exact(2).all(|p| p[0] > 0 && p[0] == -p[1]));
+        clip.extend(
+            (7i16..=24)
+                .flat_map(|i| [100 * i, -100 * i])
+                .flat_map(i16::to_le_bytes),
+        );
+        preview_buffer(&clip, &mut cursor, &mut out);
+        assert!(out.contains(&1100));
+    }
+    #[test]
+    fn preview_continuation_blends_both_channels_at_the_same_song_position() {
+        let stereo = |levels: &[i16]| {
+            levels
+                .iter()
+                .flat_map(|&v| [v, -v])
+                .flat_map(i16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let mut intro = stereo(&[10, 20, 30, 40, 50]);
+        append_preview(&mut intro, 12, &stereo(&[60, 70, 80, 90]));
+        assert_eq!(intro, stereo(&[10, 20, 30, 50, 70, 80, 90]));
+    }
+
+    #[test]
+    fn wall_filter_bypasses_normal_audio_exactly() {
+        let input = pcm_sine(1_000.0, RATE as usize / 20);
+        let mut dsp = WallDsp::new();
+        let mut output = vec![0; input.len() / 2];
+        dsp.process(&input, &mut output, false, RATE);
+        let decoded: Vec<i16> = input
+            .chunks_exact(2)
+            .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
+            .collect();
+        assert_eq!(output, decoded);
+    }
+
+    #[test]
+    fn wall_filter_reduces_high_frequencies_and_keeps_stereo_separate() {
+        let frames = RATE as usize;
+        let input = pcm_sine(1_000.0, frames);
+        let mut dsp = WallDsp::new();
+        let mut output = vec![0; input.len() / 2];
+        dsp.process(&input, &mut output, true, RATE);
+        let tail = &output[(frames - RATE as usize / 10) * MIX_CHANNELS..];
+        let rms = (tail
+            .iter()
+            .map(|sample| (*sample as f64).powi(2))
+            .sum::<f64>()
+            / tail.len() as f64)
+            .sqrt();
+        assert!(rms < 900.0, "1 kHz RMS after wall filter was {rms}");
+        for frame in output.chunks_exact(2) {
+            assert_eq!(frame[0], frame[1]);
+        }
+    }
+
+    #[test]
+    fn wall_cutoff_ramps_in_and_out_without_a_parameter_step() {
+        let mut dsp = WallDsp::new();
+        let silence = vec![0; RATE as usize / 10 * 4];
+        let mut output = vec![0; silence.len() / 2];
+        dsp.process(&silence, &mut output, true, RATE);
+        assert!(dsp.cutoff_hz < NORMAL_CUTOFF_HZ as f64);
+        assert!(dsp.cutoff_hz > WALL_CUTOFF_HZ as f64);
+        let inside_cutoff = dsp.cutoff_hz;
+        dsp.process(&silence, &mut output, false, RATE);
+        assert!(dsp.cutoff_hz > inside_cutoff);
+        assert!(dsp.cutoff_hz < NORMAL_CUTOFF_HZ as f64);
+        for _ in 0..20 {
+            dsp.process(&silence, &mut output, false, RATE);
+        }
+        assert_eq!(dsp.cutoff_hz, NORMAL_CUTOFF_HZ as f64);
+    }
+
+    #[test]
+    fn wall_cutoff_ramp_uses_real_output_sample_rate() {
+        let frames_1x = RATE as usize / 2;
+        let frames_15x = frames_1x * 3 / 2;
+        let silence_1x = vec![0; frames_1x * 4];
+        let silence_15x = vec![0; frames_15x * 4];
+        let mut out_1x = vec![0; frames_1x * MIX_CHANNELS];
+        let mut out_15x = vec![0; frames_15x * MIX_CHANNELS];
+        let mut at_1x = WallDsp::new();
+        let mut at_15x = WallDsp::new();
+        at_1x.process(&silence_1x, &mut out_1x, true, RATE);
+        at_15x.process(&silence_15x, &mut out_15x, true, RATE * 3 / 2);
+        assert!((at_1x.cutoff_hz - at_15x.cutoff_hz).abs() < 0.1);
+    }
+
+    #[test]
+    fn bundled_hitsounds_decode_as_stereo_pcm() -> Result<()> {
+        let sounds = load_hit_sounds()?;
+        ensure!(sounds.len() == HitSound::all().len() + 1);
+        for sound in sounds {
+            ensure!(!sound.is_empty());
+            ensure!(sound.len() % MIX_CHANNELS == 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixer_overlaps_and_clamps_voices() {
+        let sounds = [vec![30_000; 4], vec![30_000; 4], vec![], vec![], vec![]];
+        let mut voices = vec![
+            Voice {
+                sound: 0,
+                position: 0,
+                gain: 1.0,
+            },
+            Voice {
+                sound: 1,
+                position: 0,
+                gain: 1.0,
+            },
+        ];
+        let mut output = [0; 4];
+        mix_block(&mut output, &mut voices, &sounds);
+        assert_eq!(output, [i16::MAX; 4]);
+        assert!(voices.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "uses the Windows default audio device with a silent PCM buffer"]
+fn windows_playback_and_pause() -> Result<()> {
+    use std::{thread::sleep, time::Duration};
+    let preview = Audio::preview(&vec![0; RATE as usize], 0., 0.25, &Settings::default())?;
+    sleep(Duration::from_millis(870));
+    assert!(preview.position_samples.load(Ordering::Acquire) > RATE as u64 / 2);
+    drop(preview);
+    for rate in [1.0, 1.5] {
+        let mut a = Audio::play(vec![0; RATE as usize * 4 * 12], 0.0, rate)?;
+        sleep(Duration::from_millis(200)); // allow device startup before measuring
+        let start = a.position_samples.load(Ordering::Acquire);
+        sleep(Duration::from_millis(1_050)); // deliberately no render-thread polling
+        let finish = a.position_samples.load(Ordering::Acquire);
+        let delta_seconds = finish.saturating_sub(start) as f64 / (RATE as f64 * rate as f64);
+        println!(
+            "waveOut device {} at {rate}x advanced {} samples ({delta_seconds:.3}s normalized)",
+            a.route_name,
+            finish.saturating_sub(start)
+        );
+        ensure!(
+            (0.90..=1.20).contains(&delta_seconds),
+            "device position advanced {delta_seconds:.3}s during 1.05s at {rate}x on {}",
+            a.route_name
+        );
+        let rendered_time = a.time();
+        ensure!(
+            rendered_time > 0.90 * rate,
+            "render clock did not follow device at {rate}x"
+        );
+        a.pause(true);
+        let paused_samples = a.position_samples.load(Ordering::Acquire);
+        sleep(Duration::from_millis(120));
+        assert_eq!(paused_samples, a.position_samples.load(Ordering::Acquire));
+        a.pause(false);
+        sleep(Duration::from_millis(150));
+        ensure!(
+            a.position_samples.load(Ordering::Acquire) > paused_samples,
+            "device position did not resume at {rate}x"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "plays a short, quiet example when PULSECUT_AUDIO_MAP is set"]
+fn headset_music_and_hits() -> Result<()> {
+    let Some(folder) = std::env::var_os("PULSECUT_AUDIO_MAP") else {
+        return Ok(());
+    };
+    let song = crate::map::song(Path::new(&folder))?;
+    let pcm = decode(&song.audio)?;
+    let mut settings = Settings {
+        route: OutputRoute::Headset,
+        volume: 0.08,
+        hit_volume: 0.12,
+        ..Default::default()
+    };
+    let hits = HitFeedback::new(&settings)?;
+    let mut a = Audio::play_with_settings(Arc::new(pcm), 30., 1., &settings)?;
+    println!("Music and hit output {}", a.route_name());
+    assert_eq!(a.route_name(), hits.route_name());
+    if settings.devices.iter().any(|d| headset_name(&d.name)) {
+        assert!(headset_name(a.route_name()));
+    }
+    let wait = |ms| thread::sleep(Duration::from_millis(ms));
+    wait(400);
+    ensure!(a.time() > 30.12, "music clock stalled");
+    ensure!(hits.hit());
+    wait(220);
+    a.pause(true);
+    wait(260);
+    for &sound in HitSound::all() {
+        settings.hit_sound = sound;
+        hits.update_settings(&settings);
+        ensure!(hits.hit());
+        wait(170);
+    }
+    ensure!(hits.cut(false));
+    wait(250);
+    ensure!(hits.last_error().is_none());
+    a.pause(false);
+    wait(300);
+    Ok(())
+}

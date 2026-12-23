@@ -1,0 +1,98 @@
+"""Build a Windows x64 distribution from an explicit list of inputs."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from zipfile import ZipFile
+
+from demo import demo
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = ROOT / "target"
+XR = "https://github.com/KhronosGroup/OpenXR-SDK-Source/releases/download/release-1.1.65/openxr_loader_windows-1.1.65.zip"
+XR_SHA = "859d7de35b7a968112db770b09ed8bddeed3cb16fd8ae070643a857676bea6fd"
+
+
+def run(*args, **kwargs):
+    subprocess.run(args, check=True, **kwargs)
+
+
+def sha(file):
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+def loader(out):
+    archive = TARGET / "xr.zip"
+    if not archive.is_file() or sha(archive) != XR_SHA:
+        print("Downloading the Khronos OpenXR loader", flush=True)
+        with urllib.request.urlopen(XR, timeout=90) as response:
+            data = response.read()
+        if hashlib.sha256(data).hexdigest() != XR_SHA:
+            sys.exit("The OpenXR archive did not match its pinned SHA-256.")
+        archive.write_bytes(data)
+    with ZipFile(archive) as files:
+        (out/"openxr_loader.dll").write_bytes(files.read("x64/bin/openxr_loader.dll"))
+        (out/"OpenXR-LICENSE.txt").write_bytes(files.read("share/doc/openxr/LICENSE"))
+
+
+def build(out, counters):
+    # Rust panic locations may include absolute Cargo or toolchain paths.
+    env = os.environ.copy()
+    paths = [(ROOT, "pulsecut"), (Path.home(), "home")]
+    if "CARGO_HOME" in env:
+        paths.append((Path(env["CARGO_HOME"]), "cargo"))
+    flags = [f"--remap-path-prefix={src}={dst}" for src, dst in paths]
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+    run("cargo", "build", "--release", "--locked", "--target-dir", TARGET, env=env)
+    shutil.copyfile(TARGET/"release/pulsecut.exe", out/"Pulsecut.exe")
+    for name in ("Play Desktop.cmd", "discover.py", "online.py", "song_catalog.py",
+                 "bl_board.py", "ss_board.py", "LICENSE", "NOTICE.md", "SECURITY.md", "CONTRIBUTING.md",
+                 "README.md", "requirements.txt"):
+        shutil.copyfile(name, out/Path(name).name)
+    (out/"assets").mkdir()
+    shutil.copyfile("assets/Teko-OFL.txt", out/"assets/Teko-OFL.txt")
+    shutil.copytree("docs/screenshots", out/"docs/screenshots", ignore=lambda _, names:
+                    [n for n in names if not n.endswith(".png")])
+    if counters:
+        runtime = out/"Counters/runtime"
+        run("dotnet", "publish", "Counters/Counters.csproj", "-c", "Release", "-o", runtime,
+            "-p:UseAppHost=false", "-p:DebugType=None", "-p:DebugSymbols=false")
+        (out/"Counters/NotCounters").mkdir()
+        shutil.copyfile("Counters/NotCounters/LICENSE", out/"Counters/NotCounters/LICENSE")
+        shutil.copyfile("Counters/Newtonsoft-LICENSE.txt", out/"Counters/Newtonsoft-LICENSE.txt")
+    loader(out)
+    demo(out/"CustomLevels/First Light")
+    run(out/"Pulsecut.exe", "--check", "--levels", out/"CustomLevels", cwd=out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--skip-counters", action="store_true",
+                        help="Skip .NET rating estimates")
+    args = parser.parse_args()
+    os.chdir(ROOT)
+    if sys.platform != "win32":
+        sys.exit("Use Windows x64 with the stable Rust MSVC toolchain.")
+    for tool in ["ffmpeg", "cargo", "python"] + ([] if args.skip_counters else ["dotnet"]):
+        if not shutil.which(tool):
+            sys.exit(f"Missing {tool} on PATH. See the README for prerequisites.")
+    TARGET.mkdir(exist_ok=True)
+    # Keep the staging folder separate from every previous installation and
+    # from the source tree. Never collect user data in release archives.
+    name = "Pulsecut-windows-x64"
+    with tempfile.TemporaryDirectory(dir=TARGET) as staging:
+        out = Path(staging)/"Pulsecut"
+        out.mkdir()
+        build(out, not args.skip_counters)
+        archive = Path(shutil.make_archive(str(TARGET/name), "zip", staging, "Pulsecut"))
+    archive.with_suffix(".zip.sha256").write_text(f"{sha(archive)}  {archive.name}\n")
+    print(f"Extract {archive} into a writable directory to play.")
+
+
+if __name__ == "__main__":
+    main()
