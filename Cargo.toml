@@ -1,0 +1,15 @@
+[package]
+name = "pulsecut"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+winapi = {version="0.3", features=["winuser","wingdi","libloaderapi","gl-gl","mmreg","mmeapi","mmsystem","timeapi","mmdeviceapi","combaseapi","functiondiscoverykeys_devpkey","winbase","winreg"]}
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

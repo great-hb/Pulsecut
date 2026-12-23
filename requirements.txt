@@ -1,0 +1,2 @@
+Pillow==13.0.0
+protobuf==7.37.1
