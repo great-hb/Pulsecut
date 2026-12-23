@@ -26,7 +26,7 @@ impl App {
             d,
             b,
             [36., 95., 681., 58.],
-            "Grip offsets",
+            "Custom offsets",
             cfg.enabled,
             Action::Tweak(Edit::Toggle),
         );
@@ -73,7 +73,7 @@ impl App {
                 43.,
                 "Reset",
                 false,
-                Action::Tweak(Edit::Zero(i)),
+                Action::Tweak(Edit::Reset(i)),
             );
             for (j, field) in controllers::LABELS.iter().enumerate() {
                 let y = 231. + j as f32 * 49. + (j / 3) as f32 * 5.;
@@ -157,16 +157,6 @@ impl App {
         let d = &mut self.draw;
         header(d, b, "Exit Pulsecut", "Cancel");
         b(d, 237., 301., 726., 83., "Quit", false, Action::Quit);
-        b(
-            d,
-            237.,
-            404.,
-            726.,
-            83.,
-            "Exit and launch Beat Saber",
-            false,
-            Action::Launch,
-        );
         label_lines(d, 98., 551., 22., 1004., HANDS[0], &self.error, 3);
     }
     pub(super) fn replay_return_label(&self) -> &'static str {
