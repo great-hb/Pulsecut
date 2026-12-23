@@ -1,9 +1,8 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::{
+    io::Cursor,
     mem::{size_of, zeroed},
-    os::windows::process::CommandExt,
     path::Path,
-    process::Command,
     ptr::null_mut,
     sync::{
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -13,10 +12,18 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use symphonia::core::io::MediaSource;
 use winapi::{
     shared::mmreg::WAVEFORMATEX,
-    um::{mmeapi::*, mmsystem::*},
+    um::{
+        mmeapi::*,
+        mmsystem::*,
+        processthreadsapi::{GetCurrentThread, SetThreadPriority},
+        winbase::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL},
+    },
 };
+
+mod decode;
 
 const RATE: u32 = 48_000;
 const HEADER: u32 = size_of::<WAVEHDR>() as u32;
@@ -36,36 +43,30 @@ pub fn decode(path: &Path) -> Result<Vec<u8>> {
 
 pub fn decode_cancellable(
     path: &Path,
-    cancel: Option<&mut dyn FnMut() -> bool>,
+    mut cancel: Option<&mut dyn FnMut() -> bool>,
 ) -> Result<Vec<u8>> {
-    let mut command = if crate::ost::is_song(path) {
-        crate::ost::decoder(path)
+    let (source, extension): (Box<dyn MediaSource>, _) = if crate::ost::is_song(path) {
+        let stream = match cancel.as_mut() {
+            Some(cancel) => {
+                crate::process::binary_cancellable(&mut crate::ost::reader(path), Some(cancel))
+            }
+            None => crate::process::binary(&mut crate::ost::reader(path)),
+        };
+        (Box::new(Cursor::new(stream?)), Some("ogg"))
     } else {
-        let mut ffmpeg = Command::new("ffmpeg");
-        ffmpeg
-            .creation_flags(0x08000000)
-            .args([
-                "-nostdin",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-i",
-            ])
-            .arg(path)
-            .args([
-                "-map", "0:a:0", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
-            ]);
-        ffmpeg
+        (decode::file(path)?, extension(path))
     };
-    let output =
-        crate::process::binary_cancellable(&mut command, cancel).context("Audio decode failed")?;
+    let output = decode::pcm(source, extension, None, cancel).context("Audio decode failed")?;
     ensure!(!output.is_empty(), "No audio decoded");
-    ensure!(
-        output.len() % 4 == 0,
-        "Decoded PCM is not stereo 16-bit audio"
-    );
     Ok(output)
+}
+fn extension(path: &Path) -> Option<&str> {
+    let name = path.extension()?.to_str()?;
+    Some(if name.eq_ignore_ascii_case("egg") {
+        "ogg"
+    } else {
+        name
+    })
 }
 
 pub fn seconds(data: &[u8]) -> f32 {
@@ -78,35 +79,12 @@ pub fn preview_clip(path: &Path, start: f32, length: f32) -> Option<Vec<u8>> {
         let (clip, from) = crate::ost::preview(path)?;
         return preview_clip(&clip, (start - from).max(0.), length);
     }
-    let output = Command::new("ffmpeg")
-        .creation_flags(0x08000000 | 0x4000) // hidden, below normal priority
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-threads",
-            "1",
-            "-ss",
-        ])
-        .arg(start.to_string())
-        .arg("-i")
-        .arg(path)
-        .arg("-t")
-        .arg(length.to_string())
-        .args([
-            "-map", "0:a:0", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
-        ])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let pcm = output.stdout;
-    (output.status.success()
-        && pcm.len() % 4 == 0
-        && !pcm.is_empty()
-        && seconds(&pcm) <= length + 0.001)
-        .then_some(pcm)
+    // Previews load ahead of time and should not compete with the game.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL as i32) };
+    let range = Some((start as f64, length as f64));
+    let pcm = decode::file(path).and_then(|f| decode::pcm(f, extension(path), range, None));
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL as i32) };
+    pcm.ok().filter(|pcm| !pcm.is_empty())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

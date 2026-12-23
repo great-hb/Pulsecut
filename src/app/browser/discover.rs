@@ -2,8 +2,7 @@ use super::*;
 use serde_json::json;
 use std::{
     io::Write,
-    os::windows::process::CommandExt,
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -64,10 +63,9 @@ fn worker(data: Value) -> Receiver<Value> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let run = || -> Option<Value> {
-            let mut child = Command::new("python")
+            let mut child = crate::process::python()
                 .args(["-I", "-X", "utf8"])
                 .arg(base().join("python/discover.py"))
-                .creation_flags(0x08000000)
                 .stdout(Stdio::piped())
                 .stdin(Stdio::piped())
                 .stderr(Stdio::null())

@@ -8,7 +8,6 @@ use serde_json::Value;
 use std::{
     fs,
     io::Write,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver},
@@ -35,9 +34,8 @@ const BOARDS: &str = concat!(
     "\n''')\nraise SystemExit(main())\n"
 );
 pub(crate) fn script(source: &str) -> Command {
-    let mut c = Command::new("python");
-    c.creation_flags(0x08000000)
-        .args(["-I", "-X", "utf8", "-c", source]);
+    let mut c = crate::process::python();
+    c.args(["-I", "-X", "utf8", "-c", source]);
     c
 }
 pub fn ss(action: &str, path: &Path) -> Result<Vec<u8>> {
@@ -82,12 +80,11 @@ json.dump([level_id(folder) for folder in folders], sys.stdout)
 }
 // Pipe source to the isolated interpreter so it fits beyond Windows' argv limit.
 fn request(args: &[&std::ffi::OsStr]) -> Result<Vec<u8>> {
-    let mut cmd = Command::new("python");
+    let mut cmd = crate::process::python();
     if let Some(dir) = std::env::current_exe()?.parent() {
         cmd.env("PULSECUT_WORKER_ROOT", dir);
     }
     let mut child = cmd
-        .creation_flags(0x08000000)
         .args(["-I", "-X", "utf8", "-"])
         .args(args)
         .stdin(Stdio::piped())

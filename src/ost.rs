@@ -112,8 +112,8 @@ pub fn songs() -> Result<Vec<Song>> {
 pub fn is_song(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "ost")
 }
-/// Writes the full song to standard output as 48 kHz stereo PCM.
-pub fn decoder(path: &Path) -> Command {
+/// Writes the full song to standard output as an Ogg stream.
+pub fn reader(path: &Path) -> Command {
     let mut command = crate::hub::script(HELPER);
     command.arg("audio").arg(path);
     command

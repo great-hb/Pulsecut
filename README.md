@@ -16,21 +16,18 @@ Pulsecut is a standalone Windows rhythm game built in Rust with OpenXR and OpenG
 
 ### Requirements
 
-- Windows x64 with current graphics drivers
-- [Python 3.13 x64](https://www.python.org/downloads/windows/) and [FFmpeg](https://ffmpeg.org/download.html) with libvorbis support, both on `PATH`
+- Windows 10 or 11 x64 with current graphics drivers
 - For VR, an active OpenXR runtime for your headset
-- For rating counters, the [.NET 10 runtime](https://dotnet.microsoft.com/download/dotnet/10.0)
+
+Everything else is included in the ZIP.
 
 ### Quick start
 
 1. Download [**Pulsecut-windows-x64.zip**](https://github.com/great-hb/Pulsecut/releases/latest) and extract it to a writable folder.
-2. Open PowerShell in the folder containing `Pulsecut.exe` and run `python -m pip install -r requirements.txt`.
-3. Launch **Pulsecut.exe** for VR or **Play Desktop.cmd** for keyboard and mouse.
-4. Select **First Light**, choose a difficulty and press **Play**.
+2. Launch **Pulsecut.exe** for VR or **Play Desktop.cmd** for keyboard and mouse.
+3. Select **First Light**, choose a difficulty and press **Play**.
 
 If Pulsecut opens an existing song library, run `.\Pulsecut.exe --desktop --levels .\CustomLevels` to try the bundled charts.
-
-Pulsecut's Python workers ignore user-site packages. If you use a virtual environment, launch the game from the same activated terminal.
 
 ### Development builds
 
@@ -40,7 +37,7 @@ To verify a release, compare the output of `Get-FileHash .\Pulsecut-windows-x64.
 
 ## Build from source
 
-Install [Git](https://git-scm.com/download/win), [stable Rust](https://rustup.rs/) for x64 MSVC and Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK. Install the Python and FFmpeg prerequisites above. Use the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) for the full build.
+Install [Git](https://git-scm.com/download/win), [stable Rust](https://rustup.rs/) for x64 MSVC and Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK. Install [Python 3.13 x64](https://www.python.org/downloads/windows/) and put it on `PATH`. Use the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) for the full build.
 
 ```powershell
 git clone https://github.com/great-hb/Pulsecut.git
@@ -49,7 +46,7 @@ python -m pip install -r requirements.txt
 .\build.cmd
 ```
 
-The first build requires internet access. The build script verifies the Khronos OpenXR loader, builds the rating helper and tests both **First Light** charts. Extract `target\Pulsecut-windows-x64.zip` to play. Use `.\build.cmd --skip-counters` to omit the .NET dependency.
+The first build requires internet access. The build script downloads and verifies the Khronos OpenXR loader and the bundled Python runtime, builds the rating helper and tests both **First Light** charts. Extract `target\Pulsecut-windows-x64.zip` to play. Use `.\build.cmd --skip-counters` to omit the .NET dependency.
 
 See [Contributing](CONTRIBUTING.md) for tests and release instructions.
 

@@ -6,11 +6,8 @@ use crate::scene::MenuSurface;
 use anyhow::{ensure, Result};
 use std::{
     collections::HashMap,
-    io::Write,
     mem::{size_of, zeroed},
-    os::windows::process::CommandExt,
     path::Path,
-    process::{Command, Stdio},
     ptr::{null, null_mut},
 };
 use winapi::{
@@ -259,27 +256,13 @@ impl Window {
     }
     pub fn snapshot(&self, file: &Path) -> Result<()> {
         let data = self.pixels();
-        let path = std::env::temp_dir().join(format!("pulsecut-frame-{}.rgba", std::process::id()));
-        std::fs::File::create_new(&path)?.write_all(&data)?;
-        let result = Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-f",
-                "rawvideo",
-                "-pixel_format",
-                "rgba",
-                "-video_size",
-                &format!("{}x{}", self.w, self.h),
-                "-i",
-            ])
-            .arg(&path)
-            .args(["-vf", "vflip", "-frames:v", "1", "-y"])
-            .arg(file)
-            .stdin(Stdio::null())
-            .status();
-        let _ = std::fs::remove_file(path);
-        ensure!(result?.success(), "image write failed");
+        let out = std::io::BufWriter::new(std::fs::File::create(file)?);
+        let mut png = png::Encoder::new(out, self.w as u32, self.h as u32);
+        png.set_color(png::ColorType::Rgba);
+        // OpenGL stores the bottom row first.
+        let rows = data.chunks_exact(self.w as usize * 4).rev();
+        png.write_header()?
+            .write_image_data(&rows.flatten().copied().collect::<Vec<_>>())?;
         Ok(())
     }
 }
@@ -1562,8 +1545,7 @@ pub fn load_mesh(path: &Path) -> Result<[Vec<Surface>; 2]> {
 }
 fn read_model(path: &Path) -> Result<([Vec<Surface>; 2], Option<(f32, f32)>)> {
     let result = crate::process::binary(
-        Command::new("python")
-            .creation_flags(0x08000000)
+        crate::process::python()
             .args(["-I", "-c", include_str!("../python/saber.py")])
             .arg(path),
     )?;
