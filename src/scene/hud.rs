@@ -88,7 +88,12 @@ pub(crate) fn display(
                 write(d, 0.16, 0.23, name);
                 write(d, -0.13, 0.38, &value)
             };
-            let rating = |j: usize| d.hud.ratings[j]["title"].as_str().unwrap_or("").to_string();
+            let rating = |j: usize| {
+                d.hud.ratings[j]
+                    .as_ref()
+                    .map_or("", |r| &r.title)
+                    .to_string()
+            };
             match i {
                 0 => {
                     if anim.alpha > 0. {
