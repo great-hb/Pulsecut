@@ -1113,7 +1113,14 @@ impl Game {
             }
         }
         if let Some(links) = &mut self.links {
-            links.spawn(c, now, self.speed, self.speed_changed, &mut self.link_depth);
+            links.spawn(
+                c,
+                now,
+                head,
+                self.speed,
+                self.speed_changed,
+                &mut self.link_depth,
+            );
         }
         // The recording also needs the order in which the sabers met the notes.
         let contacts: Vec<_> = if self.journal.is_some() {

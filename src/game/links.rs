@@ -28,9 +28,14 @@ impl Links {
     fn corner(n: &Note, p: V, grown: f32) -> f32 {
         let (s, c) = n.angle.sin_cos();
         let (s, c) = (s.abs(), c.abs());
-        let x = p.0 + 0.4 * c + 0.25 * s;
-        let y = p.1 + 0.4 * s + 0.25 * c;
+        let x = p.0 + 0.4 * c + 0.1 * s;
+        let y = p.1 + 0.4 * s + 0.1 * c;
         x.max(y).max(0.25 - p.2 + grown * 0.5)
+    }
+
+    /// A box that is switched off has no size, so only its position counts.
+    fn empty(p: V) -> f32 {
+        p.0.max(p.1).max(-p.2)
     }
 
     /// Charts with a constant jump speed never resize their links.
@@ -75,11 +80,12 @@ impl Links {
             let n = &chart.notes[i];
             if changed {
                 let before = std::mem::replace(&mut depths[i], Self::depth(chart, i, speed));
-                // The box is switched off outside its jump and has no size.
+                let p = n.sample_at(now, head, speed).p;
+                // The box is switched off outside its jump.
                 radii[i] = if done[i] || n.t - now > n.half_at_speed(speed) {
-                    0.
+                    Self::empty(p)
                 } else {
-                    Self::corner(n, n.sample_at(now, head, speed).p, depths[i] - before)
+                    Self::corner(n, p, depths[i] - before)
                 };
             }
             let flying = now - n.t < n.half_at_speed(speed);
@@ -103,6 +109,7 @@ impl Links {
         &mut self,
         chart: &Chart,
         now: f32,
+        head: V,
         speed: f32,
         changed: bool,
         depths: &mut [f32],
@@ -115,7 +122,10 @@ impl Links {
             self.ahead.pop();
             let kept = self.free.pop().unwrap_or((0., RADIUS));
             (depths[i], self.radii[i]) = if changed {
-                (Self::depth(chart, i, speed), 0.)
+                (
+                    Self::depth(chart, i, speed),
+                    Self::empty(n.sample_at(now, head, speed).p),
+                )
             } else {
                 kept
             };
@@ -140,17 +150,21 @@ mod tests {
         let mut links = Links::new(&c, &done).unwrap();
         let ids: Vec<_> = links.ahead.iter().rev().copied().collect();
         assert_eq!(ids.len(), 4);
+        let head = V(0., 1.6, 0.);
         // Both links of a chain appear with its head. The speed changed here,
         // so they get their own depth.
         let start = c.notes[ids[0]].chain.0 - c.notes[ids[0]].spawn_ahead;
-        links.spawn(&c, start - 0.01, c.speed, true, &mut depths);
+        links.spawn(&c, start - 0.01, head, c.speed, true, &mut depths);
         assert!(links.live.is_empty());
-        links.spawn(&c, start, c.speed, true, &mut depths);
+        links.spawn(&c, start, head, c.speed, true, &mut depths);
         assert_eq!(links.live, ids[..2]);
         let own = [depths[ids[0]], depths[ids[1]]];
         assert!(own[0] > 0.);
+        // The box is still switched off, so its radius is the distance ahead.
+        let waiting = c.notes[ids[0]].sample_at(start, head, c.speed).p;
+        assert_eq!(links.radius(ids[0]), -waiting.2);
+        assert!(links.radius(ids[0]) > 1.);
         // Resizing during the jump measures the box where it is.
-        let head = V(0., 1.6, 0.);
         links.moved(
             &c,
             c.notes[ids[0]].t,
@@ -160,14 +174,20 @@ mod tests {
             &done,
             &mut depths,
         );
-        assert!(links.radius(ids[0]) > 0.);
+        let n = &c.notes[ids[0]];
+        let p = n.sample_at(n.t, head, c.speed).p;
+        let (s, k) = n.angle.sin_cos();
+        let (s, k) = (s.abs(), k.abs());
+        // A link's box is 0.8 m wide and 0.2 m high.
+        let far = (p.0 + 0.4 * k + 0.1 * s).max(p.1 + 0.4 * s + 0.1 * k);
+        assert_eq!(links.radius(ids[0]), far.max(0.25 - p.2));
         depths[ids[0]] = 0.7;
         depths[ids[1]] = 0.9;
         done[ids[0]] = true;
         links.cut(ids[0], &depths);
         links.cut(ids[1], &depths);
         let later = c.notes[ids[2]].chain.0 - c.notes[ids[2]].spawn_ahead;
-        links.spawn(&c, later, c.speed, false, &mut depths);
+        links.spawn(&c, later, head, c.speed, false, &mut depths);
         assert_eq!([depths[ids[2]], depths[ids[3]]], [0.9, 0.7]);
     }
 }

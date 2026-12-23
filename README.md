@@ -72,9 +72,37 @@ To open a specific library or validate its charts without a headset, use these c
 
 **Environments are not implemented.** All charts use the same play space.
 
-Pulsecut targets the same scoring as Beat Saber on supported charts.
-
 For Noodle Extensions maps, Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
+
+### Scoring and hitboxes
+
+Pulsecut aims for 1:1 scoring with Beat Saber on supported charts. Cuts are judged with the same boxes as Beat Saber 1.44.1, and changing the size of the note model doesn't change them.
+
+| Object | Good cut (width × height × depth) | Bad cut |
+| --- | --- | --- |
+| Arrow notes | 0.8 × 0.5 × 1.0 m, reaching 0.75 m toward the player and 0.25 m behind the note | 0.35 m cube |
+| Dot notes | 0.8 × 0.8 × 1.0 m, with the same reach | 0.35 m cube |
+| Chain links | 0.8 × 0.2 × 1.0 m, with the same reach | 0.35 × 0.1 × 0.35 m |
+| Notes in Pro Mode | 0.5 m cubes at the note, 0.5 m in front of it and along the path it moved since the last frame | The same cubes without the one in front |
+| Bombs | | Within 0.18 m of the center |
+
+- A cut needs a saber speed above 2 m/s. Its direction must be within 60° of the arrow, or 40° with Strict Angles. Dot notes and chain links accept any direction.
+- The path of the blade between two frames is tested, so a fast swing can't skip over a note.
+- Small Notes scales the boxes to 75%, and the bad cut box of chain links to 50%.
+- A wall counts as hit when the player's head is inside it.
+- In charts with variable jump speed, chain links get deeper boxes as the speed changes. Beat Saber reuses link objects without resetting those boxes, and Pulsecut reproduces that too.
+
+#### Tracked differences
+
+To check the details, Pulsecut replays the head and saber movement from real BeatLeader recordings and compares every cut with what Beat Saber wrote down.
+
+| Recordings | What still differs |
+| --- | --- |
+| 362 on custom charts | 28 swing ratings before the cut, 15 cut direction values and one note result |
+| 62 on built-in charts with a constant jump speed | 20 swing ratings, 91 cut direction values, two cut times, two cut positions and one note result. Nine notes have no match. One *Heavy Weight* recording accounts for most of these, including 73 of the direction values and all nine unmatched notes. |
+| 14 on built-in charts with variable jump speed | Ten match apart from a few direction values and two unmatched notes. Three were recorded with a constant jump speed and only match when played that way. One *Badly* recording differs in most of its direction values for an unknown reason. |
+
+On custom charts, 22 of the 28 swing rating differences equal one saber sample at the edge of the 0.4 second swing history.
 
 ### 1.47.0 rules
 
@@ -144,6 +172,8 @@ Enable **Player → Record replays** and finish a manual VR run. A clear or fail
 - Open **Replays** to review the native recording, or run `.\Pulsecut.exe --desktop --replay ".\PulsecutReplays\example.bsor"` with the matching chart installed.
 - To view the export externally, open [BeatLeader's replay viewer](https://replayer.beatleader.com/) and choose the local BSOR file. The viewer needs the matching map.
 - The export identifies the recorder as Pulsecut and the player as **Local Player** with ID **0**.
+
+Score submission would be possible in principle with provider approval and a separate integration. It is outside this project's scope.
 
 **Network use.** Selecting a chart can request public standings, artwork and ratings automatically. Discover sends search terms and map identifiers to external services. See [security notes](SECURITY.md).
 
