@@ -823,16 +823,10 @@ impl Xr {
 
     fn initialize(&mut self) -> Result<()> {
         let loader_path = std::env::var_os("PULSECUT_XR_LOADER").unwrap_or_else(|| {
-            let local = std::env::current_exe()
+            std::env::current_exe()
                 .unwrap_or_default()
-                .with_file_name("openxr_loader.dll");
-            if local.is_file() {
-                local.into_os_string()
-            } else {
-                crate::library::install()
-                    .join(r"Beat Saber_Data\Plugins\x86_64\openxr_loader.dll")
-                    .into_os_string()
-            }
+                .with_file_name("openxr_loader.dll")
+                .into_os_string()
         });
         let wide: Vec<u16> = loader_path.encode_wide().chain(Some(0)).collect();
         unsafe {

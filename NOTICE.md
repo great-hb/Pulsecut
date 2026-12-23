@@ -44,7 +44,7 @@ The following projects informed features, file formats and testing. Mention here
 | Search and library | **kalbuus** for [BeatLocator](https://github.com/kalbuus/BeatLocator), **nanikit** for [BetterSort](https://github.com/nanikit/BetterSort), **zjavierf** for MoreFilters+, **PixelBoom and iza** for [BeatSaverUpdater](https://github.com/iza-ttv/BeatSaverUpdater), **Top_Cat** for BeatSaverVoting as a design reference |
 | Practice and timing | **SieR** for AdvancedPractice, **Auros** for [Intro-Skip](https://github.com/Auros/Intro-Skip), **MadSquids** for [SimpleClock](https://github.com/MadSquids/SimpleClock) |
 | HUD and practice graphs | **NotNic** for NotCounters, **Caeden117 and Counters+ contributors**, **Eris and ErisApps contributors** for [HitScoreVisualizer](https://github.com/ErisApps/HitScoreVisualizer) and [SongChartVisualizer](https://github.com/ErisApps/SongChartVisualizer) |
-| Models and controls | **Toni Macaroni and SaberFactory contributors**, the BigThinSabre trail preset, **Reezonate** and [EasyOffset contributors](https://github.com/Reezonate/EasyOffset), Unity OpenXR and Quaternion documentation |
+| Models and controls | **Toni Macaroni and SaberFactory contributors**, **BigKitten** for BigThinSabre (shown in screenshots only) and its trail preset, **Reezonate** and [EasyOffset contributors](https://github.com/Reezonate/EasyOffset), Unity OpenXR and Quaternion documentation |
 | Extended maps | **Aeroluna and Noodle Extensions contributors**, the Quest port team, Mapping Extensions and Chroma communities |
 | Local library conventions | SongCore, SessionRecap, BSManager, BSIPA, SiraUtil, and the [Beat Saber Modding Group](https://bsmg.wiki/) documentation community |
 

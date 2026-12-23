@@ -50,15 +50,17 @@ def build(out, counters):
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
     run("cargo", "build", "--release", "--locked", "--target-dir", TARGET, env=env)
     shutil.copyfile(TARGET/"release/pulsecut.exe", out/"Pulsecut.exe")
-    for name in ("Play Desktop.cmd", "discover.py", "online.py", "song_catalog.py",
-                 "bl_board.py", "ss_board.py", "LICENSE", "NOTICE.md", "SECURITY.md", "CONTRIBUTING.md",
+    (out/"python").mkdir()
+    for name in ("discover.py", "online.py", "song_catalog.py", "bl_board.py", "ss_board.py"):
+        shutil.copyfile(ROOT/"python"/name, out/"python"/name)
+    for name in ("Play Desktop.cmd", "LICENSE", "NOTICE.md", "SECURITY.md", "CONTRIBUTING.md",
                  "README.md", "requirements.txt"):
         shutil.copyfile(name, out/Path(name).name)
     (out/"assets").mkdir()
     shutil.copyfile("assets/Teko-OFL.txt", out/"assets/Teko-OFL.txt")
     (out/"docs/screenshots").mkdir(parents=True)
-    for name in ("browse", "play", "hud-desktop", "desktop-setup", "desktop-replay-pause",
-                 "jump-distance", "colors", "offsets", "reset-view", "settings"):
+    for name in ("browse", "play", "keyboard", "practice", "modifiers", "player",
+                 "elements", "layout", "colors", "display", "offsets", "reset-view"):
         image = Path("docs/screenshots") / (name + ".png")
         shutil.copyfile(image, out/image)
     if counters:
@@ -75,6 +77,12 @@ def build(out, counters):
         shutil.copyfile("Counters/Newtonsoft-LICENSE.txt", out/"Counters/Newtonsoft-LICENSE.txt")
     loader(out)
     demo(out/"CustomLevels/First Light")
+    # Start Discover just as the game does, with an empty offline request.
+    result = subprocess.check_output(
+        ["python", "-I", "-B", "-X", "utf8", out/"python/discover.py"],
+        input=b'{"op":"covers","hashes":[],"root":"CustomLevels"}', cwd=out)
+    if result.strip() != b"{}":
+        sys.exit("Packaged Discover worker failed its offline check.")
     run(out/"Pulsecut.exe", "--check", "--levels", out/"CustomLevels", cwd=out)
 
 
