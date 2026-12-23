@@ -19,14 +19,10 @@ pub const REPLAYS: usize = 5;
 pub const BOARD_ORDER: [usize; 5] = [1, 2, ACC, HB, 0];
 pub const BOARD_NAMES: [&str; 5] = ["Local", "BeatLeader", "ScoreSaber", "AccSaber", "Hitbloq"];
 
-const SS: &str = include_str!("../python/scoresaber.py");
 pub(crate) fn script(source: &str) -> Command {
     let mut c = crate::process::python();
     c.args(["-I", "-X", "utf8", "-c", source]);
     c
-}
-pub fn ss(action: &str, path: &Path) -> Result<Vec<u8>> {
-    crate::process::binary(script(SS).arg(action).arg(path))
 }
 pub fn chart_hash(folder: &Path) -> Result<String> {
     Ok(online::song_hash(folder)?.to_ascii_uppercase())
@@ -89,25 +85,12 @@ fn remote(provider: &str, key: &str) -> Result<Movie> {
         return Movie::bl(&data);
     }
     ensure!(
-        provider == "ss"
-            && (data.starts_with(b"ScoreSaber Replay") || data.starts_with(&[0x5d, 0, 0, 0x80])),
+        provider == "ss" && replay::scoresaber::recognized(&data),
         "Unexpected replay format"
     );
-    let tmp = std::env::temp_dir().join(format!(
-        "pulsecut-ss-{}-{}.dat",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    ));
-    let mut f = fs::File::create_new(&tmp)?;
-    let result = (|| {
-        std::io::Write::write_all(&mut f, &data)?;
-        drop(f);
-        Movie::load(&tmp)
-    })();
-    let _ = fs::remove_file(&tmp);
-    result
+    let file = replay::scoresaber::File::read(&data)?;
+    let meta = file.details();
+    Movie::ss(file, meta)
 }
 pub enum Output {
     Rows(Value),
