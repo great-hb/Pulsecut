@@ -37,7 +37,7 @@ To verify a release, compare the output of `Get-FileHash .\Pulsecut-windows-x64.
 
 ## Build from source
 
-Install [Git](https://git-scm.com/download/win), [stable Rust](https://rustup.rs/) for x64 MSVC and Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK. Install [Python 3.13 x64](https://www.python.org/downloads/windows/) and put it on `PATH`. Use the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) for the full build.
+Install [Git](https://git-scm.com/download/win), [stable Rust](https://rustup.rs/) for x64 MSVC and Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK. Install [Python 3.13 x64](https://www.python.org/downloads/windows/) and put it on `PATH`.
 
 ```powershell
 git clone https://github.com/great-hb/Pulsecut.git
@@ -46,7 +46,7 @@ python -m pip install -r requirements.txt
 .\build.cmd
 ```
 
-The first build requires internet access. The build script downloads and verifies the Khronos OpenXR loader and the bundled Python runtime, builds the rating helper and tests both **First Light** charts. Extract `target\Pulsecut-windows-x64.zip` to play. Use `.\build.cmd --skip-counters` to omit the .NET dependency.
+The first build requires internet access. The build script downloads and verifies the Khronos OpenXR loader and the bundled Python runtime and tests both **First Light** charts. Extract `target\Pulsecut-windows-x64.zip` to play.
 
 See [Contributing](CONTRIBUTING.md) for tests and release instructions.
 

@@ -1,11 +1,9 @@
-use crate::game::Mods;
-use serde_json::{json, Value};
-use std::{
-    io::{BufRead, BufReader},
-    os::windows::process::CommandExt,
-    process::{Command, Stdio},
-    sync::mpsc,
+use crate::{
+    game::Mods,
+    ratings::{self, Rating},
 };
+use serde_json::{json, Value};
+use std::sync::mpsc;
 
 pub const N: usize = 21;
 pub const NAMES: [&str; N] = [
@@ -152,8 +150,8 @@ pub struct Hud {
     pub decimals: usize,
     pub title: String,
     pub pb: Option<f64>,
-    pub ratings: [Value; 3],
-    rx: Option<mpsc::Receiver<Value>>,
+    pub ratings: [Option<Rating>; 3],
+    rx: Option<mpsc::Receiver<(usize, Rating)>>,
 }
 impl Default for Hud {
     fn default() -> Self {
@@ -200,67 +198,42 @@ impl Hud {
             .reduce(f64::max);
         self.ratings = Default::default();
         self.rx = None;
-        if !online || ![7, 8, 14, 15, 16].iter().any(|&i| self.layout[i].on) {
+        let Some(hash) = hash.filter(|_| online) else {
             return;
-        }
-        let Some(hash) = hash else { return };
+        };
         let (mode, diff) = label.rsplit_once(' ').unwrap_or(("Standard", label));
-        let mods = json!({"SongSpeed":([0,2,3,1][m.speed]),"NoFail":m.life==1,"InstaFail":m.life==2,"FourLives":m.life==3,"NoBombs":m.no_bombs,"NoWalls":m.no_walls,"NoArrows":m.vision==3,"DisappearingArrows":m.vision==1,"GhostNotes":m.vision==2,"SmallNotes":m.small,"ProMode":m.pro,"StrictAngles":m.strict});
-        let args = [
-            hash.to_owned(),
-            mode.to_owned(),
-            diff.to_owned(),
-            mods.to_string(),
-        ];
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-        std::thread::spawn(move || {
-            let Ok(exe) = std::env::current_exe() else {
-                return;
-            };
-            let path = exe
-                .with_file_name("Counters")
-                .join("runtime")
-                .join("Counters.exe");
-            if !path.is_file() {
-                return;
+        // Ask only for the providers whose elements are shown.
+        for (provider, items) in [
+            (ratings::BEATLEADER, [7, 14]),
+            (ratings::SCORESABER, [7, 15]),
+            (ratings::ACCSABER, [8, 16]),
+        ] {
+            if !items.iter().any(|&i| self.layout[i].on) {
+                continue;
             }
-            let Ok(mut child) = Command::new(path)
-                .args(args)
-                .creation_flags(0x08000000)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
-                return;
-            };
-            for line in BufReader::new(child.stdout.take().unwrap())
-                .lines()
-                .map_while(Result::ok)
-            {
-                if let Ok(v) = serde_json::from_str(&line) {
-                    if tx.send(v).is_err() {
-                        break;
-                    }
+            let (tx, hash, mode, diff) = (
+                tx.clone(),
+                hash.to_owned(),
+                mode.to_owned(),
+                diff.to_owned(),
+            );
+            std::thread::spawn(move || {
+                if let Some(rating) = ratings::load(provider, &hash, &mode, &diff, m) {
+                    let _ = tx.send((provider, rating));
                 }
-            }
-            let _ = child.wait();
-        });
+            });
+        }
     }
     pub fn poll(&mut self) {
         if let Some(rx) = &self.rx {
-            for v in rx.try_iter() {
-                if let Some(i) = v["provider"].as_u64().filter(|i| *i < 3) {
-                    self.ratings[i as usize] = v
-                }
+            for (provider, rating) in rx.try_iter() {
+                self.ratings[provider] = Some(rating);
             }
         }
     }
     pub fn points(&self, i: usize, acc: f32, failed: bool) -> Option<f64> {
-        let a = &self.ratings[i]["samples"][failed as usize];
-        let t = 1000. * (1. - (1. - acc.clamp(0., 1.) as f64).sqrt());
-        let j = t.floor() as usize;
-        let lo = a[j].as_f64()?;
-        Some(lo + (a[(j + 1).min(1000)].as_f64()? - lo) * t.fract())
+        self.ratings[i].as_ref()?.points(acc, failed)
     }
 }
