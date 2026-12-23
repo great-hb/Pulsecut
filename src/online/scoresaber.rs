@@ -467,3 +467,73 @@ pub fn replay(score_id: &str) -> Result<Vec<u8>> {
     let url = format!("{API}scores/{score_id}/replay");
     http::fetch(&url, HOSTS, "", REPLAY_LIMIT)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scores_boards_and_statistics_are_readable() {
+        let score = json!({
+            "id": 57636596, "rank": 1, "unmodifiedScore": 299554, "modifiedScore": 299554,
+            "accuracy": 0.989296, "hasReplay": true, "fullCombo": true,
+            "createdAt": "2025-09-04T19:53:27.000Z",
+            "player": {"id": "1", "name": "Player", "country": "CA"}, "device": {"hmd": "Rift S"},
+        });
+        let row = row(&score, 1).unwrap();
+        assert_eq!(
+            (&row["id"], &row["score"]),
+            (&json!("57636596"), &json!(299554))
+        );
+        assert_eq!(
+            (&row["fc"], &row["mistakeCount"]),
+            (&json!(true), &json!(0))
+        );
+        assert_eq!(
+            (&row["device"], &row["date"]),
+            (&json!("Rift S"), &json!("2025-09-04"))
+        );
+
+        let board = json!({
+            "maxScore": 443555, "totalScores": 1200,
+            "difficulty": {"rawDifficulty": "_ExpertPlus_SoloOneSaber"},
+            "realm": {"stars": 0, "leaderboardStatus": "UNRANKED"},
+        });
+        let (summary, info) = describe(&board, &Value::Null);
+        assert_eq!(summary, "Unranked, Max 443,555, 1,200 scores");
+        let expected = [
+            ["Mode", "OneSaber"],
+            ["Difficulty", "Expert+"],
+            ["Status", "Unranked"],
+            ["Max score", "443,555"],
+            ["Scores", "1,200"],
+        ];
+        assert_eq!(info, expected.map(|pair| json!(pair)));
+
+        let stats = json!({
+            "max115Streak": 5,
+            "scoreGraph": [0.99, 0.98],
+            "gridCutDetails": {"grid": vec![json!({"avgScore": 115.}); 12]},
+            "accuracyTimeline": {"left": {"actual": [115., 100.]}, "right": {"actual": [110., 115.]}},
+            "handSummary": [{"label": "Head", "left": {"count": 3, "avgScore": 110, "avgTd": 0.9}}],
+            "underswingStats": {"leftRatio": 0.12},
+        });
+        let result = statistics(&stats, Vec::new());
+        assert_eq!(result["graphLeft"], json!([1., 100. / 115.]));
+        assert_eq!(result["grid"], json!(vec![1.; 12]));
+        let info = result["info"].as_array().unwrap();
+        for pair in [
+            ["Left Head", "3 cuts    110.00 avg    0.900 TD"],
+            ["Underswing Left Ratio", "0.12"],
+            ["Max115 Streak", "5"],
+        ] {
+            assert!(info.contains(&json!(pair)), "{pair:?}");
+        }
+    }
+    #[test]
+    fn a_country_board_needs_a_country() {
+        for scope in ["country", "around"] {
+            let options = json!({"scope": scope});
+            assert!(board(&"a".repeat(40), "Standard", 5, 1, &options).is_err());
+        }
+    }
+}

@@ -17,14 +17,9 @@
 !/Play Desktop.cmd
 !/build.cmd
 !/build.rs
-!/requirements.txt
-!/python/
-!/tests/
 **/bin/
 **/obj/
 **/runtime/
-**/__pycache__/
-*.pyc
 *.exe
 *.dll
 *.pdb

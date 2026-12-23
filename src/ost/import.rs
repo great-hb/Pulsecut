@@ -1,5 +1,6 @@
 //! Copy charts, covers and short previews out of the game's own files.
 use super::vorbis::{Vorbis, RATE};
+use crate::process::parallel;
 use crate::unity::{Asset, Bundle, Field, Opened};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -9,8 +10,6 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::atomic::{AtomicUsize, Ordering},
-    thread,
 };
 
 const DIFFICULTIES: [&str; 5] = ["Easy", "Normal", "Hard", "Expert", "ExpertPlus"];
@@ -123,13 +122,13 @@ impl Game {
     }
     /// Find out which bundle holds each inner file.
     fn locate(&mut self) -> Result<()> {
-        let inside = parallel(&self.names, |name| {
+        let inside = parallel(&self.names, 8, |name| -> Result<_> {
             let data = fs::read(self.folder.join(name))?;
             let bundle = Bundle::new(&data)?;
             Ok(bundle.names().map(str::to_lowercase).collect::<Vec<_>>())
-        })?;
+        });
         for (name, inside) in self.names.iter().zip(inside) {
-            let entries = inside.into_iter().map(|entry| (entry, name.clone()));
+            let entries = inside?.into_iter().map(|entry| (entry, name.clone()));
             self.places.extend(entries);
         }
         Ok(())
@@ -171,29 +170,6 @@ impl Game {
             rect: ["x", "y", "width", "height"].map(side),
         })
     }
-}
-fn parallel<T: Sync, R: Send>(
-    items: &[T],
-    work: impl Fn(&T) -> Result<R> + Sync,
-) -> Result<Vec<R>> {
-    let next = AtomicUsize::new(0);
-    let run = || {
-        let mut out = Vec::new();
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some(item) = items.get(i) else { break out };
-            out.push((i, work(item)));
-        }
-    };
-    let mut out: Vec<_> = thread::scope(|s| {
-        let threads: Vec<_> = (0..8).map(|_| s.spawn(run)).collect();
-        let joined = threads
-            .into_iter()
-            .map(|t| t.join().expect("import thread"));
-        joined.flatten().collect()
-    });
-    out.sort_by_key(|&(i, _)| i);
-    out.into_iter().map(|(_, r)| r).collect()
 }
 
 struct Level {
@@ -387,7 +363,8 @@ pub fn run(assets: &Path, target: &Path, stamp: &str) -> Result<()> {
         }
     }
 
-    let saved = parallel(&levels, |level| level.save(&fresh.join(&level.id)))?;
+    let saved = parallel(&levels, 8, |level| level.save(&fresh.join(&level.id)));
+    let saved = saved.into_iter().collect::<Result<Vec<_>>>()?;
     let kept = levels.iter().zip(saved).filter(|(_, saved)| *saved);
     let kept: HashSet<_> = kept.map(|(level, _)| &level.id).collect();
     for (cover, path) in covers {

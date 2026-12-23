@@ -245,6 +245,16 @@ pub fn problem(status: u32) -> String {
     }
 }
 
+/// The error for a status other than success.
+#[derive(Debug)]
+pub struct Status(pub u32);
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&problem(self.0))
+    }
+}
+impl std::error::Error for Status {}
+
 /// Download from a listed server. Redirects may only lead to listed servers.
 pub fn fetch(url: &str, hosts: &[&str], headers: &str, limit: usize) -> Result<Vec<u8>> {
     let mut url = url.to_owned();
@@ -277,7 +287,7 @@ pub fn fetch(url: &str, hosts: &[&str], headers: &str, limit: usize) -> Result<V
                     next
                 };
             }
-            status => bail!(problem(status)),
+            status => bail!(Status(status)),
         }
     }
     bail!("blocked URL")

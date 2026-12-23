@@ -663,3 +663,59 @@ pub fn replay(score_id: &str) -> Result<Vec<u8>> {
     );
     http::fetch(url, REPLAYS, "", REPLAY_LIMIT)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn has(info: &Value, name: &str, value: &str) -> bool {
+        info.as_array().unwrap().contains(&json!([name, value]))
+    }
+    #[test]
+    fn scores_and_statistics_are_readable() {
+        let score = json!({
+            "id": 26267610, "rank": 1, "baseScore": 298999, "modifiedScore": 298999,
+            "accuracy": 0.98, "modifiers": "FS", "badCuts": 0, "missedNotes": 0,
+            "bombCuts": 0, "wallsHit": 0, "fullCombo": true, "headsetName": "Quest 3",
+            "timeset": "1757015450",
+            "player": {"id": "1", "name": "Player", "country": "ca", "clans": [{"tag": "CRAB"}]},
+        });
+        let row = row(&score, 1).unwrap();
+        assert_eq!(row["score"], 298999);
+        assert_eq!(row["accuracy"].as_f64(), Some(98.));
+        for (key, value) in [
+            ("country", "CA"),
+            ("clan", "CRAB"),
+            ("mods", "FS"),
+            ("mistakes", "FC"),
+            ("timestamp", "2025-09-04 19:50:50"),
+        ] {
+            assert_eq!(row[key], value, "{key}");
+        }
+        assert!(has(&row["info"], "Headset", "Quest 3"));
+
+        let grid: Vec<_> = (100..112).collect();
+        let stats = json!({
+            "accuracyTracker": {"gridAcc": grid},
+            "hitTracker": {"leftTiming": 0.12, "rightTiming": 0.15},
+            "scoreGraphTracker": {"graph": [0.8, 0.9], "graphLeft": [0.7, 0.8]},
+        });
+        let mut result = json!({"info": []});
+        statistics(&stats, &score, &mut result);
+        assert_eq!(result["graphLeft"], json!([0.7, 0.8]));
+        // BeatLeader counts rows from the bottom, the grid starts at the top.
+        assert_eq!(result["grid"][0].as_f64(), Some(108. / 115.));
+        assert_eq!(result["grid"][11].as_f64(), Some(103. / 115.));
+        assert!(has(&result["info"], "Timing", "Left 120 ms, right 150 ms"));
+    }
+    #[test]
+    fn unsafe_options_stop_before_the_network() {
+        for options in [
+            json!({"scope": "around"}),
+            json!({"context": "../"}),
+            json!({"scope": "clan", "clanTag": "a/b"}),
+        ] {
+            assert!(board(&"a".repeat(40), "Standard", 5, 1, &options).is_err());
+        }
+        assert!(detail("not-a-score").is_err());
+    }
+}

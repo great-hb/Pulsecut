@@ -1,6 +1,8 @@
 //! Read-only leaderboards, score details and chart identification.
 mod accsaber;
 pub mod beatleader;
+mod catalog;
+pub mod discover;
 mod hitbloq;
 pub mod scoresaber;
 
@@ -9,8 +11,11 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::{
+    collections::HashMap,
     fs,
+    io::Read,
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 pub const LEVELS: [(u64, &str); 5] = [
@@ -40,7 +45,7 @@ pub fn get(url: &str, hosts: &[&str]) -> Result<Value> {
 pub const REPLAY_LIMIT: usize = 64 << 20;
 
 /// A download kept in target/discover for this many seconds.
-pub fn cached(url: &str, hosts: &[&str], keep: u64) -> Result<Vec<u8>> {
+pub fn cached(url: &str, hosts: &[&str], keep: u64, limit: usize) -> Result<Vec<u8>> {
     let name = format!("{:x}", sha2::Sha256::digest(url));
     let path = base().join("target/discover").join(&name);
     let fresh = fs::metadata(&path)
@@ -51,13 +56,28 @@ pub fn cached(url: &str, hosts: &[&str], keep: u64) -> Result<Vec<u8>> {
             return Ok(body);
         }
     }
-    let body = http::fetch(url, hosts, "", http::JSON_LIMIT)?;
-    let part = path.with_extension(std::process::id().to_string());
+    let body = http::fetch(url, hosts, "", limit)?;
     // A copy that cannot be saved only costs another download.
-    let _ = fs::create_dir_all(base().join("target/discover"))
-        .and_then(|()| fs::write(&part, &body))
-        .and_then(|()| fs::rename(&part, &path));
+    let _ = store(&path, &body);
     Ok(body)
+}
+/// A name that no other file of this or another running game has.
+pub fn unique() -> String {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{count}", std::process::id())
+}
+/// Write a file completely before it replaces the old one.
+pub fn store(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let part = path.with_extension(unique());
+    let done = fs::write(&part, body).and_then(|()| fs::rename(&part, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    done
 }
 
 // Values
@@ -526,40 +546,6 @@ mod tests {
         assert_eq!(board_id("bl", level.into()).unwrap(), level);
         assert!(board_id("hb", level.into()).is_err());
     }
-
-    // PARITY-BEGIN
-    #[test]
-    #[ignore]
-    fn parity() {
-        let Ok(path) = std::env::var("PULSECUT_CASES") else {
-            return;
-        };
-        let cases: Vec<Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        let mut out = Vec::new();
-        for c in &cases {
-            let s = |i: usize| c[i].as_str().unwrap();
-            let r = match s(0) {
-                "board" => board(
-                    s(1),
-                    Path::new(s(2)),
-                    s(3),
-                    c[4].as_u64().unwrap() as usize,
-                    &c[5],
-                ),
-                "detail" => detail(s(1), s(2)),
-                "avatars" => {
-                    let urls: Vec<String> = serde_json::from_value(c[1].clone()).unwrap();
-                    fs::write(format!("{path}.bgra"), crate::hub::avatars(urls)).unwrap();
-                    Ok(Value::Null)
-                }
-                "hash" => song_hash(Path::new(s(1))).map(Value::from),
-                _ => replay(s(1)).map(|b| format!("{:x}", Sha1::digest(b)).into()),
-            };
-            out.push(r.unwrap_or_else(|e| json!({"error": e.to_string()})));
-        }
-        fs::write(path + ".out", json!(out).to_string()).unwrap();
-    }
-    // PARITY-END
 
     #[test]
     fn songs_hash_like_songcore() {

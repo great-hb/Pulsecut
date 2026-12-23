@@ -551,6 +551,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tools"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "serde_json",
+ "sha2",
+ "zip",
+]
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

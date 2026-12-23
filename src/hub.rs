@@ -7,9 +7,7 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::{
-    fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::mpsc::{self, Receiver},
     thread,
 };
@@ -19,11 +17,6 @@ pub const REPLAYS: usize = 5;
 pub const BOARD_ORDER: [usize; 5] = [1, 2, ACC, HB, 0];
 pub const BOARD_NAMES: [&str; 5] = ["Local", "BeatLeader", "ScoreSaber", "AccSaber", "Hitbloq"];
 
-pub(crate) fn script(source: &str) -> Command {
-    let mut c = crate::process::python();
-    c.args(["-I", "-X", "utf8", "-c", source]);
-    c
-}
 pub fn chart_hash(folder: &Path) -> Result<String> {
     Ok(online::song_hash(folder)?.to_ascii_uppercase())
 }
@@ -203,8 +196,6 @@ impl Hub {
                     .lines()
                     .last()
                     .unwrap_or("Request failed")
-                    .trim_start_matches("\"python\": ")
-                    .trim_start_matches("scoresaber: ")
                     .chars()
                     .take(138)
                     .collect()

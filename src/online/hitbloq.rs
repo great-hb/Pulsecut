@@ -5,7 +5,7 @@ use std::collections::HashMap;
 const HOSTS: &[&str] = &["hitbloq.com"];
 const MAPS: &[&str] = &["api.beatsaver.com"];
 
-fn maximum(song: &str, mode: &str, level: &str) -> Option<f64> {
+pub fn maximum(song: &str, mode: &str, level: &str) -> Option<f64> {
     let url = format!(
         "https://api.beatsaver.com/maps/hash/{}",
         song.to_lowercase()
@@ -20,13 +20,28 @@ fn maximum(song: &str, mode: &str, level: &str) -> Option<f64> {
     diff["maxScore"].as_f64()
 }
 /// Playlist names by ID, from the copy Discover also uses.
-fn names() -> HashMap<String, String> {
-    let list = cached("https://hitbloq.com/api/map_pools_detailed", HOSTS, 86400);
+pub fn names() -> HashMap<String, String> {
+    let list = cached(
+        "https://hitbloq.com/api/map_pools_detailed",
+        HOSTS,
+        86400,
+        16_000_000,
+    );
     let list = list.ok().and_then(|b| serde_json::from_slice(&b).ok());
     let list: Vec<Value> = list.unwrap_or_default();
     list.iter()
         .map(|x| (text(&x["id"]), text(&x["title"])))
         .collect()
+}
+
+/// The accuracy in percent, from the score when its maximum is known.
+/// Hitbloq sometimes divides by a placeholder maximum of 9,999,999.
+pub fn accuracy(x: &Value, most: Option<f64>) -> Value {
+    let score = number(&x["score"]);
+    match most {
+        Some(m) if m > 0. && (0. ..=m).contains(&score) => json!(round(100. * score / m, 2)),
+        _ => x["accuracy"].clone(),
+    }
 }
 
 pub fn board(song: &str, mode: &str, level: u64, page: usize, options: &Value) -> Result<Value> {
@@ -53,14 +68,7 @@ pub fn board(song: &str, mode: &str, level: u64, page: usize, options: &Value) -
     let mut rows = Vec::new();
     for x in data {
         let device = text(&x["src"]).to_uppercase();
-        let score = number(&x["score"]);
-        let accuracy = match most {
-            // Hitbloq sometimes divides by a placeholder maximum of 9,999,999.
-            Some(m) if m > 0. && (0. ..=m).contains(&score) => {
-                json!(round(100. * score / m, 2))
-            }
-            _ => x["accuracy"].clone(),
-        };
+        let accuracy = accuracy(x, most);
         let mut info = vec![json!(["Source", device])];
         info.extend(pairs([
             ("Max combo", x["max_combo"].clone()),
