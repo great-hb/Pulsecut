@@ -56,12 +56,20 @@ def build(out, counters):
         shutil.copyfile(name, out/Path(name).name)
     (out/"assets").mkdir()
     shutil.copyfile("assets/Teko-OFL.txt", out/"assets/Teko-OFL.txt")
-    shutil.copytree("docs/screenshots", out/"docs/screenshots", ignore=lambda _, names:
-                    [n for n in names if not n.endswith(".png")])
+    (out/"docs/screenshots").mkdir(parents=True)
+    for name in ("browse", "play", "hud-desktop", "desktop-setup", "desktop-replay-pause",
+                 "jump-distance", "colors", "offsets", "reset-view", "settings"):
+        image = Path("docs/screenshots") / (name + ".png")
+        shutil.copyfile(image, out/image)
     if counters:
         runtime = out/"Counters/runtime"
-        run("dotnet", "publish", "Counters/Counters.csproj", "-c", "Release", "-o", runtime,
+        publish = out.parent / "publish"
+        run("dotnet", "publish", "Counters/Counters.csproj", "-c", "Release", "-o", publish,
             "-p:UseAppHost=false", "-p:DebugType=None", "-p:DebugSymbols=false")
+        runtime.mkdir(parents=True)
+        for name in ("Counters.dll", "Counters.runtimeconfig.json", "Counters.deps.json",
+                     "Newtonsoft.Json.dll"):
+            shutil.copyfile(publish/name, runtime/name)
         (out/"Counters/NotCounters").mkdir()
         shutil.copyfile("Counters/NotCounters/LICENSE", out/"Counters/NotCounters/LICENSE")
         shutil.copyfile("Counters/Newtonsoft-LICENSE.txt", out/"Counters/Newtonsoft-LICENSE.txt")
