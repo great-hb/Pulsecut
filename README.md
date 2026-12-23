@@ -100,7 +100,7 @@ To check the details, Pulsecut replays the head and saber movement from real Bea
 | --- | --- |
 | 362 on custom charts | 28 swing ratings before the cut, 15 cut direction values and one note result |
 | 62 on built-in charts with a constant jump speed | 20 swing ratings, 91 cut direction values, two cut times, two cut positions and one note result. Nine notes have no match. One *Heavy Weight* recording accounts for most of these, including 73 of the direction values and all nine unmatched notes. |
-| 14 on built-in charts with variable jump speed | Ten match apart from a few direction values and two unmatched notes. Three were recorded with a constant jump speed and only match when played that way. One *Badly* recording differs in most of its direction values for an unknown reason. |
+| 14 on built-in charts with variable jump speed | Eleven match apart from five direction values and two unmatched notes. Three were recorded with a constant jump speed and only match when played that way. |
 
 On custom charts, 22 of the 28 swing rating differences equal one saber sample at the edge of the 0.4 second swing history.
 
