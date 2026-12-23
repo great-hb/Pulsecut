@@ -188,7 +188,7 @@ Calibrate the controller end before setting floor level. Use Recenter to set you
 
 ## How I used AI
 
-I used AI heavily throughout this project for rapid prototyping. Most of the code was written with it.
+I used AI heavily throughout the project. It wouldn't be possible to make this and rapidly prototype without it.
 
 ## Credits and license
 
