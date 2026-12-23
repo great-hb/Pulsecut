@@ -100,7 +100,7 @@ Enable **Player → Record replays** and finish a manual VR run. A clear or fail
 
 - Open **Replays** to review the native recording, or run `.\Pulsecut.exe --desktop --replay ".\PulsecutReplays\example.bsor"` with the matching chart installed.
 - To view the export externally, open [BeatLeader's replay viewer](https://replayer.beatleader.com/) and choose the local BSOR file. The viewer needs the matching map. A generated or private chart may be unavailable by hash. Compatibility with the current web viewer is unverified.
-- The export identifies the recorder as Pulsecut and the player as **Local Player** with ID **0**. Treat both formats as private. Motion, timestamps, equipment, settings and chart information can still identify you.
+- The export identifies the recorder as Pulsecut and the player as **Local Player** with ID **0**.
 
 **Network use.** Selecting a chart can request public standings, artwork and ratings automatically. Discover sends search terms and map identifiers to external services. Network providers can see your IP address. Local scores and recordings stay on this PC. See [security notes](SECURITY.md).
 
