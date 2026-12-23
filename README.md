@@ -70,6 +70,8 @@ To open a specific library or validate its charts without a headset, use these c
 
 ### Chart compatibility
 
+**Environments are not implemented.** All charts use the same play space.
+
 Pulsecut targets the same scoring as Beat Saber on supported charts. Two limitations can affect comparisons.
 
 - **Noodle Extensions.** Pulsecut supports player root motion. It skips individual head and hand track targets and animation points that depend on live `base…` values. Objects on maps using these features can move differently.
