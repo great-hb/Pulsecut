@@ -1,9 +1,22 @@
 use anyhow::{ensure, Context, Result};
 use std::{
     fs,
+    os::windows::process::CommandExt,
     process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
+
+/// The interpreter bundled beside the program, or the installed one in a
+/// source checkout.
+pub fn python() -> Command {
+    let bundled = std::env::current_exe()
+        .map(|exe| exe.with_file_name("runtime").join("python.exe"))
+        .ok()
+        .filter(|path| path.is_file());
+    let mut command = Command::new(bundled.unwrap_or_else(|| "python".into()));
+    command.creation_flags(0x08000000);
+    command
+}
 
 /// Collect binary output without unbounded pipe buffering on Windows.
 pub fn binary(cmd: &mut Command) -> Result<Vec<u8>> {

@@ -1,15 +1,18 @@
 using System;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Threading.Tasks;
-using System.Text.Json;
+using Newtonsoft.Json;
 using NotCounters.Core.Pp;
 using NotCounters.Core.Leaderboards;
 
+// The game reads UTF-8, which is not the console default.
+Console.SetOut(TextWriter.Synchronized(new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true }));
 // Read public ratings only. Sample more densely near perfect accuracy.
 var level = new LevelIdentity(args[0], args[1], args[2]);
 if (!level.IsValid) return;
-var mods = JsonSerializer.Deserialize<ModifierSet>(args[3])!;
+var mods = JsonConvert.DeserializeObject<ModifierSet>(args[3])!;
 using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(6) };
 client.DefaultRequestHeaders.UserAgent.ParseAdd("Pulsecut/1.0");
 async Task<string?> Get(string? url) {
@@ -20,7 +23,7 @@ async Task<string?> Get(string? url) {
 void Send(int provider, string title, Func<double,bool,double?> calc) {
     var samples = new[]{false,true}.Select(failed => Enumerable.Range(0,1001).Select(i =>
         calc(1-Math.Pow(1-i/1000d, 2),failed)).ToArray()).ToArray();
-    Console.WriteLine(JsonSerializer.Serialize(new {provider,title,samples}));
+    Console.WriteLine(JsonConvert.SerializeObject(new {provider,title,samples}));
 }
 async Task Bl() {
     if (BeatLeaderApiParser.TryParseLeaderboard(await Get(new BeatLeaderApi().LeaderboardUrl(level)),out var map,out _)
