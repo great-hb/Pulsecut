@@ -9,7 +9,7 @@ anyhow = "1"
 serde_json = "1"
 png = "0.17"
 symphonia = {version="0.5.5", default-features=false, features=["ogg","vorbis","mp3","wav","pcm","adpcm","flac"]}
-winapi = {version="0.3", features=["winuser","wingdi","libloaderapi","gl-gl","mmreg","mmeapi","mmsystem","timeapi","mmdeviceapi","combaseapi","functiondiscoverykeys_devpkey","winbase","winreg","processthreadsapi"]}
+winapi = {version="0.3", features=["winuser","wingdi","libloaderapi","gl-gl","mmreg","mmeapi","mmsystem","timeapi","mmdeviceapi","combaseapi","functiondiscoverykeys_devpkey","winbase","winreg","processthreadsapi","winhttp"]}
 
 # Song decoding is too slow for the tests without optimization.
 [profile.dev]
