@@ -1,10 +1,7 @@
 use super::*;
+use crate::online::base;
 use serde_json::json;
-use std::{
-    io::Write,
-    process::Stdio,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 mod filters;
 pub(super) mod layout;
@@ -49,38 +46,9 @@ pub(in crate::app) struct Discover {
     pack: Option<Receiver<Value>>,
     history: Vec<(Op, usize, usize, usize, Vec<Value>, bool, String)>,
 }
-fn base() -> PathBuf {
-    if cfg!(test) {
-        return PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    }
-    std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_owned()
-}
 fn worker(data: Value) -> Receiver<Value> {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let run = || -> Option<Value> {
-            let mut child = crate::process::python()
-                .args(["-I", "-X", "utf8"])
-                .arg(base().join("python/discover.py"))
-                .stdout(Stdio::piped())
-                .stdin(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            child
-                .stdin
-                .take()?
-                .write_all(data.to_string().as_bytes())
-                .ok()?;
-            let output = child.wait_with_output().ok()?;
-            serde_json::from_str(String::from_utf8_lossy(&output.stdout).lines().last()?).ok()
-        };
-        let _ = tx.send(run().unwrap_or(json!({"error":"Discover worker unavailable"})));
-    });
+    thread::spawn(move || tx.send(crate::online::discover::run(&data)));
     rx
 }
 fn field<'a>(v: &'a Value, k: &str) -> &'a str {

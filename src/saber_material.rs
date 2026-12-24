@@ -1,49 +1,53 @@
-//! Static surface parameters exported by saber.py in mesh renderer slot order.
+//! How the surfaces of a saber model are drawn.
 use crate::{
     draw::{shade, C},
     math::V,
 };
 use anyhow::{ensure, Result};
 
+/// Material properties in the order of the mesh renderer's slots.
+#[derive(Clone)]
+pub struct Material {
+    /// Use the color of the hand.
+    pub custom: bool,
+    pub color: [f32; 3],
+    pub light: [f32; 3],
+    pub glow: f32,
+    pub bloom: f32,
+}
+#[derive(Clone)]
 pub struct Surface {
     pub vertices: Vec<V>,
-    custom: u32,
+    custom: bool,
     color: C,
     light: V,
     glow: f32,
     bloom: f32,
 }
 impl Surface {
-    pub fn read(data: &mut &[u8]) -> Result<Self> {
-        ensure!(data.len() >= 40, "Short saber surface header");
-        let count = u32::from_le_bytes(data[..4].try_into()?) as usize;
-        let custom = u32::from_le_bytes(data[4..8].try_into()?);
+    /// An unknown material is drawn in the color of the hand.
+    pub fn new(vertices: Vec<V>, material: Option<&Material>) -> Result<Self> {
         ensure!(
-            custom <= 2
-                && count > 0
-                && count % 3 == 0
-                && count <= 1_500_000
-                && data.len() >= 40 + count * 12,
+            !vertices.is_empty() && vertices.len() % 3 == 0,
             "Invalid saber surface"
         );
-        let mut attrs = [0.; 8];
-        for (i, bytes) in data[8..40].chunks_exact(4).enumerate() {
-            let v = f32::from_le_bytes(bytes.try_into()?);
-            ensure!(v.is_finite(), "Invalid material property");
-            attrs[i] = v;
-        }
-        let [r, g, b, x, y, z, glow, bloom] = attrs;
-        let mut vertices = Vec::with_capacity(count);
-        for p in data[40..40 + count * 12].chunks_exact(12) {
-            let v = |i| f32::from_le_bytes(p[i..i + 4].try_into().unwrap());
-            let p = V(v(0), v(4), v(8));
-            ensure!(p.len() < 100., "Invalid mesh transform");
-            vertices.push(p);
-        }
-        *data = &data[40 + count * 12..];
+        // This also rejects positions that are not numbers.
+        ensure!(
+            vertices.iter().all(|p| p.len() < 100.),
+            "Invalid mesh transform"
+        );
+        let (color, light) = material.map_or(([0.; 3], [0.; 3]), |m| (m.color, m.light));
+        let (glow, bloom) = material.map_or((0., 0.), |m| (m.glow, m.bloom));
+        let attributes = color.iter().chain(&light).chain([&glow, &bloom]);
+        ensure!(
+            attributes.copied().all(f32::is_finite),
+            "Invalid material property"
+        );
+        let [r, g, b] = color;
+        let [x, y, z] = light;
         Ok(Self {
             vertices,
-            custom,
+            custom: material.map_or(true, |m| m.custom),
             color: [r, g, b, 1.],
             light: V(x, y, z).unit(),
             glow,
@@ -51,8 +55,7 @@ impl Surface {
         })
     }
     pub fn color(&self, hand: C, normal: V) -> C {
-        // 2 = unknown shader. Keep its hand color if there is no material.
-        let base = if self.custom != 0 { hand } else { self.color };
+        let base = if self.custom { hand } else { self.color };
         if self.light == V::ZERO || self.glow > 0. {
             return base;
         }

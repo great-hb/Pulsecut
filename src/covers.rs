@@ -271,7 +271,15 @@ fn decode(path: &Path) -> Option<Image> {
     } else {
         None
     };
-    unsafe { decode_wic(wide.as_ptr(), embedded.as_deref()) }
+    let limit = |w: u32, h: u32| {
+        let (side, w, h) = (IMAGE_SIDE as u64, w as u64, h as u64);
+        let long = w.max(h);
+        (
+            (w * side / long).max(1) as u32,
+            (h * side / long).max(1) as u32,
+        )
+    };
+    unsafe { decode_wic(wide.as_ptr(), embedded.as_deref(), limit) }.map(framed)
 }
 
 fn playlist_image(path: &Path) -> Option<Vec<u8>> {
@@ -303,7 +311,93 @@ fn playlist_image(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-unsafe fn decode_wic(filename: *const u16, embedded: Option<&[u8]>) -> Option<Image> {
+struct Pixels {
+    bgra: Vec<u8>,
+    width: usize,
+    height: usize,
+}
+
+/// A downloaded picture, cropped around its center to a square of BGRA pixels.
+/// The calling thread must have COM initialized.
+fn square(bytes: &[u8], side: usize) -> Option<Vec<u8>> {
+    let image = if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        webp(bytes)?
+    } else {
+        unsafe { decode_wic(std::ptr::null(), Some(bytes), |w, h| (w, h)) }?
+    };
+    let crop = image.width.min(image.height);
+    let (left, top) = ((image.width - crop) / 2, (image.height - crop) / 2);
+    // Average the source area under each pixel, weighted by its alpha.
+    let span = |i: usize| {
+        let start = i * crop / side;
+        start..((i + 1) * crop).div_ceil(side).max(start + 1)
+    };
+    let mut out = Vec::with_capacity(side * side * 4);
+    for y in 0..side {
+        for x in 0..side {
+            let (mut sum, mut alpha, mut count) = ([0u64; 3], 0u64, 0u64);
+            for row in span(y) {
+                for column in span(x) {
+                    let at = ((top + row) * image.width + left + column) * 4;
+                    let pixel = &image.bgra[at..at + 4];
+                    let a = pixel[3] as u64;
+                    for (s, &v) in sum.iter_mut().zip(pixel) {
+                        *s += v as u64 * a;
+                    }
+                    alpha += a;
+                    count += 1;
+                }
+            }
+            let weight = alpha.max(1);
+            out.extend(sum.map(|s| ((s + weight / 2) / weight) as u8));
+            out.push(((alpha + count / 2) / count) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Windows can only read WebP with an optional extension.
+fn webp(bytes: &[u8]) -> Option<Pixels> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (width, height) = decoder.dimensions();
+    if width as u64 * height as u64 > MAX_SOURCE_PIXELS {
+        return None;
+    }
+    let mut raw = vec![0; decoder.output_buffer_size()?];
+    decoder.read_image(&mut raw).ok()?;
+    let channels = if decoder.has_alpha() { 4 } else { 3 };
+    let bgra = raw.chunks_exact(channels).flat_map(|p| {
+        let alpha = p.get(3).copied().unwrap_or(255);
+        [p[2], p[1], p[0], alpha]
+    });
+    Some(Pixels {
+        bgra: bgra.collect(),
+        width: width as usize,
+        height: height as usize,
+    })
+}
+
+/// Turn downloads into square BGRA pictures, one after another. Pictures that
+/// cannot be read stay transparent.
+pub fn squares(downloads: &[Option<Vec<u8>>], side: usize) -> Vec<u8> {
+    let com_ready = unsafe { CoInitializeEx(std::ptr::null_mut(), 0) >= 0 };
+    let empty = || vec![0; side * side * 4];
+    let pictures = downloads.iter().flat_map(|bytes| {
+        let picture = bytes.as_ref().filter(|_| com_ready);
+        picture.and_then(|b| square(b, side)).unwrap_or_else(empty)
+    });
+    let pictures = pictures.collect();
+    if com_ready {
+        unsafe { CoUninitialize() };
+    }
+    pictures
+}
+
+unsafe fn decode_wic(
+    filename: *const u16,
+    embedded: Option<&[u8]>,
+    size: impl Fn(u32, u32) -> (u32, u32),
+) -> Option<Pixels> {
     let mut factory = std::ptr::null_mut();
     if CoCreateInstance(
         &CLSID_WIC_IMAGING_FACTORY,
@@ -410,17 +504,7 @@ unsafe fn decode_wic(filename: *const u16, embedded: Option<&[u8]>) -> Option<Im
         return None;
     }
 
-    let (target_w, target_h) = if source_w >= source_h {
-        (
-            IMAGE_SIDE as u32,
-            ((source_h as u64 * IMAGE_SIDE as u64 / source_w as u64).max(1)) as u32,
-        )
-    } else {
-        (
-            ((source_w as u64 * IMAGE_SIDE as u64 / source_h as u64).max(1)) as u32,
-            IMAGE_SIDE as u32,
-        )
-    };
+    let (target_w, target_h) = size(source_w, source_h);
     let mut scaler = std::ptr::null_mut();
     let create_scaler: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
         method(factory.0, 11);
@@ -449,13 +533,23 @@ unsafe fn decode_wic(filename: *const u16, embedded: Option<&[u8]>) -> Option<Im
     {
         return None;
     }
+    Some(Pixels {
+        bgra: scaled,
+        width: target_w as usize,
+        height: target_h as usize,
+    })
+}
 
+/// Center a cover on the background and find its average color.
+fn framed(image: Pixels) -> Image {
+    let (scaled, target_w, target_h) = (image.bgra, image.width, image.height);
+    let stride = target_w * 4;
     let mut output = vec![0; IMAGE_SIDE * IMAGE_SIDE * 4];
     for pixel in output.chunks_exact_mut(4) {
         pixel.copy_from_slice(&[24, 26, 34, 255]);
     }
-    let x = (IMAGE_SIDE - target_w as usize) / 2;
-    let y = (IMAGE_SIDE - target_h as usize) / 2;
+    let x = (IMAGE_SIDE - target_w) / 2;
+    let y = (IMAGE_SIDE - target_h) / 2;
     let mut sum = [0u64; 3];
     for pixel in scaled.chunks_exact(4) {
         let alpha = pixel[3] as u32;
@@ -474,17 +568,17 @@ unsafe fn decode_wic(filename: *const u16, embedded: Option<&[u8]>) -> Option<Im
         sum[2] as f32 / count,
         1.0,
     ];
-    for row in 0..target_h as usize {
-        let source_start = row * stride as usize;
+    for row in 0..target_h {
+        let source_start = row * stride;
         let dest_start = ((y + row) * IMAGE_SIDE + x) * 4;
-        let count = target_w as usize * 4;
+        let count = target_w * 4;
         output[dest_start..dest_start + count]
             .copy_from_slice(&scaled[source_start..source_start + count]);
     }
-    Some(Image {
+    Image {
         pixels: output,
         tint,
-    })
+    }
 }
 
 struct ComPtr(*mut c_void);

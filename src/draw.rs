@@ -919,7 +919,10 @@ impl Draw {
         self.model_trail = None;
         self.update_saber(style)?;
         let Some(path) = path else { return Ok(()) };
-        let (mesh, embedded) = read_model(path)?;
+        let crate::saber::Model {
+            sabers: mesh,
+            trail: embedded,
+        } = crate::saber::load(path)?;
         self.mesh = Some(mesh);
         self.model_trail = path
             .parent()
@@ -1539,35 +1542,4 @@ impl Drop for Draw {
             }
         }
     }
-}
-pub fn load_mesh(path: &Path) -> Result<[Vec<Surface>; 2]> {
-    Ok(read_model(path)?.0)
-}
-fn read_model(path: &Path) -> Result<([Vec<Surface>; 2], Option<(f32, f32)>)> {
-    let result = crate::process::binary(
-        crate::process::python()
-            .args(["-I", "-c", include_str!("../python/saber.py")])
-            .arg(path),
-    )?;
-
-    let mut data = &result[..];
-    let mut meshes = [vec![], vec![]];
-    for m in &mut meshes {
-        ensure!(data.len() >= 4, "truncated saber");
-        let n = u32::from_le_bytes(data[..4].try_into()?) as usize;
-        data = &data[4..];
-        ensure!(n > 0 && n <= data.len() / 76, "invalid saber surface count");
-        for _ in 0..n {
-            m.push(Surface::read(&mut data)?);
-        }
-    }
-    let trail = match data.len() {
-        0 => None,
-        8 => Some((
-            f32::from_le_bytes(data[..4].try_into()?),
-            f32::from_le_bytes(data[4..].try_into()?),
-        )),
-        _ => anyhow::bail!("unexpected trailing saber data"),
-    };
-    Ok((meshes, trail))
 }

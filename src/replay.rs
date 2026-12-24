@@ -25,6 +25,7 @@ pub enum Outcome {
     Unknown,
 }
 pub mod export;
+pub mod scoresaber;
 pub struct LocalRun {
     pub meta: Value,
     frames: Vec<Frame>,
@@ -516,7 +517,12 @@ impl Movie {
             .to_lowercase();
         match ext.as_str() {
             "bsor" => Self::bl(&fs::read(path)?),
-            "dat" | "ssreplay" | "replay" => Self::ss(&crate::hub::ss("read", path)?),
+            "dat" | "ssreplay" | "replay" => {
+                let file = scoresaber::File::open(path)?;
+                let titles = scoresaber::Titles::near(path.parent().unwrap_or(path));
+                let meta = titles.describe(&file, path);
+                Self::ss(file, meta)
+            }
             "pcut" => Self::local(&fs::read(path)?),
             _ => bail!("Choose a .pcut, .dat or .bsor replay"),
         }
@@ -666,78 +672,66 @@ impl Movie {
         movie.walls = events.walls.iter().map(|w| w.time).collect();
         Ok(movie)
     }
-    pub fn ss(bytes: &[u8]) -> Result<Self> {
-        let mut meta: Value = serde_json::from_slice(bytes)?;
-        ensure!(meta.is_object(), "Bad ScoreSaber data");
-        meta["leftHanded"] = (meta["left_handed"] == true).into();
-        let pauses: Vec<(f32, f32)> =
-            serde_json::from_value(meta["pauses"].take()).unwrap_or_default();
-        let mut pauses = pauses.into_iter().peekable();
-        let rows = meta["frames"].take();
-        let rows = rows.as_array().context("Missing ScoreSaber frames")?;
-        ensure!(rows.len() <= MAX_FRAMES, "Too many ScoreSaber frames");
-        let mut frames = Vec::with_capacity(rows.len());
-        for row in rows {
-            let nums = row
-                .as_array()
-                .filter(|n| n.len() == 22)
-                .context("Wrong ScoreSaber frame size")?;
-            let mut a = [0.; 22];
-            for (t, n) in a.iter_mut().zip(nums) {
-                *t = n.as_f64().context("Invalid coordinate")? as f32;
-            }
-            let mut pause = 0.;
-            while pauses.peek().is_some_and(|p| p.0 < a[0]) {
-                pause += pauses.next().unwrap().1;
-            }
-            frames.push(Frame {
-                t: a[0],
-                pause,
-                head: pose(&a[1..], true),
-                hands: [Some(pose(&a[8..], true)), Some(pose(&a[15..], true))],
-                ..Frame::default()
-            });
-        }
-        let heights = meta["heights"].take();
-        let scores = meta["scores"].take();
-        let schedule = meta["schedule"].take();
-        let cuts = meta["cuts"].take();
-        let walls = meta["walls"].take();
+    pub fn ss(file: scoresaber::File, mut meta: Value) -> Result<Self> {
+        meta["height"] = file.height.into();
+        meta["jump"] = file.jump.into();
+        meta["spawnValue"] = file.spawn.into();
+        meta["profile"] = file.profile.into();
+        ensure!(
+            file.frames.len() <= MAX_FRAMES,
+            "Too many ScoreSaber frames"
+        );
+        let mut pauses = file.pauses.into_iter().peekable();
+        let frames = file
+            .frames
+            .iter()
+            .map(|a| {
+                let mut pause = 0.;
+                while let Some(p) = pauses.next_if(|p| p.0 < a[0]) {
+                    pause += p.1;
+                }
+                Frame {
+                    t: a[0],
+                    pause,
+                    head: pose(&a[1..], true),
+                    hands: [Some(pose(&a[8..], true)), Some(pose(&a[15..], true))],
+                    ..Frame::default()
+                }
+            })
+            .collect();
         let mut movie = Self::make("ScoreSaber", meta, frames)?;
-        if !schedule.is_null() {
-            let items: Vec<(f32, i32, i32, i32, i32)> = serde_json::from_value(schedule)?;
-            movie.beats = items
-                .into_iter()
-                .map(|(beat_time, x, y, color, gameplay)| verify::Beat {
-                    beat_time,
-                    grid: [x, y],
-                    hand: color as usize,
-                    link: gameplay == 3,
-                    bomb: gameplay == 1 || !matches!(color, 0 | 1),
-                })
-                .collect();
-        }
-        movie.heights = serde_json::from_value(heights).unwrap_or_default();
+        movie.beats = file
+            .schedule
+            .iter()
+            .map(|n| verify::Beat {
+                beat_time: n.beat,
+                grid: n.grid,
+                hand: n.color as usize,
+                link: n.gameplay == 3,
+                bomb: n.gameplay == 1 || !matches!(n.color, 0 | 1),
+            })
+            .collect();
+        movie.cuts = file
+            .cuts
+            .iter()
+            .map(|c| bsor::Note {
+                time: c.time,
+                event: c.event - 1,
+                distance: c.distance,
+                before: c.before,
+                after: c.after,
+                beat_time: c.beat,
+                ..Default::default()
+            })
+            .collect();
+        movie.heights = file.heights;
         movie.heights.sort_by(|a, b| a.0.total_cmp(&b.0));
-        movie.scores = serde_json::from_value(scores).unwrap_or_default();
-        movie.walls = serde_json::from_value(walls).unwrap_or_default();
-        if !cuts.is_null() {
-            type Cut = (f32, i32, i32, f32, f32, f32, f32, i32);
-            for (time, _, event, distance, before, after, beat_time, _) in
-                serde_json::from_value::<Vec<Cut>>(cuts)?
-            {
-                ensure!((1..=4).contains(&event), "Invalid replay judgment");
-                movie.cuts.push(bsor::Note {
-                    time,
-                    event: event - 1,
-                    distance,
-                    before,
-                    after,
-                    beat_time,
-                    ..Default::default()
-                });
-            }
-        }
+        movie.walls = file.walls;
+        movie.scores = file
+            .scores
+            .iter()
+            .map(|&(time, score)| (time, score.max(0) as _))
+            .collect();
         movie.scores.sort_by(|a, b| a.0.total_cmp(&b.0));
         Ok(movie)
     }
@@ -968,9 +962,7 @@ pub fn list() -> Result<(Vec<Value>, String)> {
     let ss = home.join(r"ScoreSaber\Replays");
     let mut status = String::new();
     if ss.is_dir() {
-        match crate::hub::ss("list", &ss)
-            .and_then(|b| Ok(serde_json::from_slice::<Vec<Value>>(&b)?))
-        {
+        match scoresaber::list(&ss) {
             Ok(items) => {
                 for mut v in items {
                     v["source"] = "ScoreSaber".into();
@@ -1452,10 +1444,21 @@ mod tests {
     }
     #[test]
     fn score_saber_pose_is_converted_and_bad_frames_fail() {
-        let a = json!({"frames":[[0.1,1,2,3,0,0,0,1,1,2,3,0,0,0,1,1,2,3,0,0,0,1]],"scores":[[0.1,115]]});
-        let movie = Movie::ss(&serde_json::to_vec(&a).unwrap()).unwrap();
+        let row = [
+            0.1, 1., 2., 3., 0., 0., 0., 1., 1., 2., 3., 0., 0., 0., 1., 1., 2., 3., 0., 0., 0., 1.,
+        ];
+        let read = |frame| {
+            let file = scoresaber::File {
+                frames: vec![frame],
+                scores: vec![(0.1, 115)],
+                ..Default::default()
+            };
+            let meta = file.details();
+            Movie::ss(file, meta)
+        };
+        let movie = read(row).unwrap();
         assert_eq!(movie.frames[0].head.p, V(1., 2., -3.));
         assert_eq!(movie.saved(0.2), 115);
-        assert!(Movie::ss(br#"{"frames":[[4]]}"#).is_err());
+        assert!(read([4.; 22]).is_err());
     }
 }
