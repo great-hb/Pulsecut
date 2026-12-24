@@ -74,6 +74,7 @@ pub(crate) struct Preferences {
     pub last_chart: (String, usize),
     pub model: crate::saber_settings::Settings,
     pub trail_override: bool,
+    pub levels: Option<PathBuf>,
     pub saber_file: Option<PathBuf>,
     pub hsv_file: Option<PathBuf>,
 }
@@ -288,6 +289,7 @@ impl Preferences {
             njs_step: v["njsStep"].as_u64().unwrap_or(0).min(2) as usize,
             model: crate::saber_settings::Settings::from_value(&v["saberSettings"]),
             trail_override: v["trailOverride"] == true,
+            levels: v["songFolder"].as_str().map(PathBuf::from),
             saber_file: v["saberFile"].as_str().map(PathBuf::from),
             hsv_file: v["hsvFile"].as_str().map(PathBuf::from),
         }
@@ -304,7 +306,7 @@ impl Preferences {
             "noteSize":self.note_size,"jumpUnit":if self.jump_meters { "m" } else { "ms" },
             "reactionTimeMs":self.jump_value.filter(|_| !self.jump_meters),
             "jumpDistanceM":self.jump_value.filter(|_| self.jump_meters),"msaa":self.samples,"songSort":self.order.map(|v|SORTS[v.0]),"descending":self.order.map(|v|v.1),
-            "trailOverride":self.trail_override,"saberFile":self.saber_file,"hsvFile":self.hsv_file,"saberSettings":self.model.to_value()})
+            "trailOverride":self.trail_override,"songFolder":self.levels,"saberFile":self.saber_file,"hsvFile":self.hsv_file,"saberSettings":self.model.to_value()})
     }
     fn save(&mut self) -> Result<()> {
         if cfg!(test) {
@@ -473,7 +475,12 @@ impl App {
         }
         if !matches!(
             self.page,
-            Page::Library | Page::Options | Page::Hub | Page::Equipment(..) | Page::Controllers
+            Page::Library
+                | Page::Options
+                | Page::Hub
+                | Page::Equipment(..)
+                | Page::Songs
+                | Page::Controllers
         ) || self.replay_origin.is_some()
             || self.pending_movie.is_some()
             || self.start_pending
@@ -926,7 +933,7 @@ impl App {
         if practice {
             header(d, b, "Practice", "Back");
         } else {
-            settings_header(d, b, self.section == Section::Audio);
+            settings_header(d, b, (self.section != Section::Audio) as usize);
         }
         match self.section {
             Section::Hud => unreachable!("HUD has a world-space editor"),

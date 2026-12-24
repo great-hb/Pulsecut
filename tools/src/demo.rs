@@ -1,4 +1,4 @@
-//! The original First Light exercise. No downloaded music or charts.
+//! The original demo song. No downloaded music or charts.
 use anyhow::Result;
 use serde_json::json;
 use std::{f64::consts::TAU, fs, path::Path};
@@ -82,7 +82,7 @@ pub fn write(folder: &Path) -> Result<()> {
     }
     let info = json!({
         "_version": "2.1.0",
-        "_songName": "First Light",
+        "_songName": "Demo song",
         "_songSubName": "",
         "_songAuthorName": "Pulsecut",
         "_levelAuthorName": "Pulsecut",

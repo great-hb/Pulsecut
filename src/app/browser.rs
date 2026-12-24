@@ -5,12 +5,14 @@ mod options;
 pub(super) use options::{snap_beat, Preferences, Section, Setting};
 
 pub(super) mod discover;
+mod folders;
 mod library;
 mod panels;
 mod pause;
 mod ranking;
 mod recordings;
 mod scroll;
+pub(super) use folders::Folders;
 pub(super) use recordings::{has_replay, play_button, recording_path, Recordings};
 pub(super) use scroll::Scroll;
 mod sabers;
@@ -160,13 +162,24 @@ pub(super) fn header(d: &mut Draw, b: &mut Button<'_>, title: &str, back: &str) 
     b(d, 953., 15., 216., 53., back, false, Action::Back);
 }
 const SETTINGS_TAB_Y: f32 = 12.;
-fn settings_header(d: &mut Draw, b: &mut Button<'_>, audio: bool) {
+/// The settings pages share one header with a tab for each page.
+fn settings_header(d: &mut Draw, b: &mut Button<'_>, current: usize) {
     header(d, b, "", "Back");
-    for (x, title, active, action) in [
-        (398., "Audio", audio, Action::Options(Section::Audio)),
-        (605., "Display", !audio, Action::Options(Section::Display)),
+    for (x, title, tab, action) in [
+        (300., "Audio", 0, Action::Options(Section::Audio)),
+        (507., "Display", 1, Action::Options(Section::Display)),
+        (714., "Songs", 2, Action::SongFolders),
     ] {
-        b(d, x, SETTINGS_TAB_Y, 197., 58., title, active, action);
+        b(
+            d,
+            x,
+            SETTINGS_TAB_Y,
+            197.,
+            58.,
+            title,
+            tab == current,
+            action,
+        );
     }
 }
 pub(super) fn pill(d: &mut Draw, x: f32, y: f32, w: f32, h: f32, color: C, value: &str) {
@@ -365,6 +378,7 @@ pub(super) fn button(
         | Action::Score(ScoreAction::View(_))
         | Action::Adjust(Adjust::Page(_)) => y >= 0.,
         Action::Options(Section::Audio | Section::Display) => y >= 0.,
+        Action::SongFolders => y == SETTINGS_TAB_Y,
         Action::Mode(_) => true,
         _ => false,
     };
@@ -375,6 +389,7 @@ pub(super) fn button(
             | Action::Discover("choice", _)
             | Action::ChooseSort(_)
             | Action::ChooseFile(_)
+            | Action::ChooseFolder(_)
     );
     let bg = if primary {
         if over {
@@ -467,6 +482,8 @@ pub(super) fn button(
         Action::Options(Section::Audio) if y < 0. => Some(Icon::Sliders),
         Action::Options(Section::Audio) => Some(Icon::Music),
         Action::Options(Section::Display) => Some(Icon::Monitor),
+        Action::SongFolders => Some(Icon::List),
+        Action::BrowseFolder => Some(Icon::Search),
         Action::Options(Section::Practice) | Action::PracticeHere => Some(Icon::Practice),
         Action::Preview => Some(if active { Icon::Stop } else { Icon::Play }),
         Action::Back => Some(Icon::Left),

@@ -16,22 +16,20 @@ pub fn install() -> &'static Path {
         std::env::var_os("PULSECUT_GAME")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                let steam =
-                    PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_default())
-                        .join(r"Steam\steamapps\common\Beat Saber");
-                if steam.join("Beat Saber.exe").is_file() {
-                    steam
-                } else {
-                    std::env::current_exe()
-                        .unwrap_or_default()
-                        .with_file_name("Game")
-                }
+                games().into_iter().next().map_or_else(
+                    || {
+                        std::env::current_exe()
+                            .unwrap_or_default()
+                            .with_file_name("Game")
+                    },
+                    |(_, path)| path,
+                )
             })
     })
 }
 pub const SABERS: &str = "CustomSabers";
 pub fn default_levels() -> PathBuf {
-    let songs = install().join(r"Beat Saber_Data\CustomLevels");
+    let songs = install().join(LEVELS);
     if songs.is_dir() && fs::read_dir(&songs).is_ok_and(|mut files| files.next().is_some()) {
         songs
     } else {
@@ -139,10 +137,10 @@ pub fn index(root: &Path) -> Result<Vec<Song>> {
     songs.sort_by_cached_key(|s| s.title.to_lowercase());
     Ok(songs)
 }
-/// The levels folder. The default library also has the built-in songs.
+/// The levels folder. A game library also has the built-in songs.
 pub fn songs(root: &Path) -> Result<Vec<Song>> {
     let mut songs = index(root)?;
-    if root == default_levels() {
+    if root == default_levels() || root.ends_with(LEVELS) {
         match crate::ost::songs() {
             Ok(more) => songs.extend(more),
             Err(e) => eprintln!("Built-in songs are missing. {e:#}"),
@@ -150,6 +148,257 @@ pub fn songs(root: &Path) -> Result<Vec<Song>> {
         songs.sort_by_cached_key(|s| s.title.to_lowercase());
     }
     Ok(songs)
+}
+/// A folder of songs offered in Settings.
+#[derive(Debug, PartialEq)]
+pub struct Folder {
+    pub name: String,
+    pub path: PathBuf,
+}
+const LEVELS: &str = r"Beat Saber_Data\CustomLevels";
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn user_setting(key: &str, name: &str) -> Option<String> {
+    use winapi::um::winreg::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let mut text = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&text) as u32;
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            text.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    let end = text.iter().position(|&c| c == 0)?;
+    (code == 0).then(|| String::from_utf16_lossy(&text[..end]))
+}
+fn user_keys(key: &str) -> Vec<String> {
+    use winapi::um::{
+        winnt::KEY_READ,
+        winreg::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY_CURRENT_USER},
+    };
+    let mut names = vec![];
+    unsafe {
+        let mut open = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            wide(key).as_ptr(),
+            0,
+            KEY_READ,
+            &mut open,
+        ) != 0
+        {
+            return names;
+        }
+        let none = std::ptr::null_mut();
+        loop {
+            let mut name = [0u16; 256];
+            let mut size = 256;
+            let at = names.len() as u32;
+            let out = name.as_mut_ptr();
+            if RegEnumKeyExW(
+                open,
+                at,
+                out,
+                &mut size,
+                none,
+                none.cast(),
+                none,
+                none.cast(),
+            ) != 0
+            {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&name[..size as usize]));
+        }
+        RegCloseKey(open);
+    }
+    names
+}
+/// The library folders listed in Steam's libraryfolders.vdf.
+fn steam_libraries(vdf: &str) -> Vec<PathBuf> {
+    vdf.lines()
+        .filter_map(|line| {
+            let mut parts = line.split('"').skip(1);
+            (parts.next()? == "path").then_some(())?;
+            Some(parts.nth(1)?.replace(r"\\", r"\").into())
+        })
+        .collect()
+}
+/// Games installed through Steam, then through the Meta app.
+fn games() -> Vec<(&'static str, PathBuf)> {
+    let steam = user_setting(r"Software\Valve\Steam", "SteamPath")
+        .map(|path| PathBuf::from(path.replace('/', r"\")))
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_default()).join("Steam")
+        });
+    let list = fs::read_to_string(steam.join(r"steamapps\libraryfolders.vdf")).unwrap_or_default();
+    let mut found = vec![steam];
+    found.extend(steam_libraries(&list));
+    let mut games: Vec<_> = found
+        .into_iter()
+        .map(|path| ("Steam", path.join(r"steamapps\common\Beat Saber")))
+        .collect();
+    let meta = r"Software\Oculus VR, LLC\Oculus\Libraries";
+    for id in user_keys(meta) {
+        if let Some(path) = user_setting(&format!(r"{meta}\{id}"), "OriginalPath") {
+            let path = Path::new(&path).join(r"Software\hyperbolic-magnetism-beat-saber");
+            games.push(("Meta", path));
+        }
+    }
+    games.retain(|(_, path)| path.join("Beat Saber.exe").is_file());
+    games
+}
+/// The versions installed with BSManager, newest first.
+fn managed() -> Vec<PathBuf> {
+    let config = std::env::var_os("APPDATA")
+        .map(|dir| PathBuf::from(dir).join(r"bs-manager\config.json"))
+        .and_then(|file| fs::read_to_string(file).ok())
+        .unwrap_or_default();
+    let config: Value = serde_json::from_str(&config).unwrap_or_default();
+    let base = config["installation-folder"]
+        .as_str()
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .unwrap_or_default();
+    let mut found: Vec<_> = fs::read_dir(base.join(r"BSManager\BSInstances"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    found.sort_by_cached_key(|path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let parts = name.split(|c: char| !c.is_ascii_digit());
+        std::cmp::Reverse(parts.map(|n| n.parse().unwrap_or(0)).collect::<Vec<u32>>())
+    });
+    found
+}
+/// Song folders on this computer, including the current one.
+pub fn folders(current: &Path) -> Vec<Folder> {
+    let mut found = vec![];
+    if let Ok(exe) = std::env::current_exe() {
+        found.push(("Pulsecut songs".into(), exe.with_file_name("CustomLevels")));
+    }
+    for (store, path) in games() {
+        found.push((format!("Beat Saber from {store}"), path.join(LEVELS)));
+    }
+    for path in managed() {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        found.push((format!("Beat Saber {name}"), path.join(LEVELS)));
+    }
+    let game = install();
+    if game.join("Beat Saber.exe").is_file() {
+        found.push(("Beat Saber".into(), game.join(LEVELS)));
+    }
+    // Keep the current folder first, under its own name.
+    found.sort_by_key(|(_, path)| path != current);
+    let own = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.into());
+    let open = own(current);
+    let mut seen = vec![];
+    let mut list = vec![];
+    for (name, mut path) in found {
+        let real = own(&path);
+        let used = fs::read_dir(&path).is_ok_and(|mut files| files.next().is_some());
+        // Versions can share one folder through links.
+        if !used || seen.contains(&real) {
+            continue;
+        }
+        if real == open {
+            path = current.into();
+        }
+        seen.push(real);
+        list.push(Folder { name, path });
+    }
+    if !seen.contains(&open) {
+        let name = current.file_name().unwrap_or(current.as_os_str());
+        let name = name.to_string_lossy().into_owned();
+        let path = current.into();
+        list.insert(0, Folder { name, path });
+    }
+    list
+}
+/// The song folder meant by a chosen game folder, song folder or single song.
+pub fn levels_in(path: PathBuf) -> PathBuf {
+    for inner in [LEVELS, "CustomLevels"] {
+        let levels = path.join(inner);
+        if levels.is_dir() {
+            return levels;
+        }
+    }
+    match path.parent() {
+        Some(parent) if path.join("Info.dat").is_file() => parent.into(),
+        _ => path,
+    }
+}
+/// Ask for a folder with the Windows dialog. Blocks until it closes.
+pub fn pick_folder() -> Option<PathBuf> {
+    use std::{os::windows::ffi::OsStringExt, ptr::null_mut};
+    use winapi::{
+        shared::wtypesbase::CLSCTX_INPROC_SERVER,
+        um::{
+            combaseapi::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+            objbase::COINIT_APARTMENTTHREADED,
+            shobjidl::{IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS},
+            shobjidl_core::{FileOpenDialog, SIGDN_FILESYSPATH},
+        },
+        Class, Interface,
+    };
+    unsafe {
+        if CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) < 0 {
+            return None;
+        }
+        let mut dialog: *mut IFileOpenDialog = null_mut();
+        let made = CoCreateInstance(
+            &FileOpenDialog::uuidof(),
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IFileOpenDialog::uuidof(),
+            (&mut dialog as *mut *mut IFileOpenDialog).cast(),
+        );
+        let mut picked = None;
+        if made >= 0 && !dialog.is_null() {
+            let dialog = &*dialog;
+            let mut item = null_mut();
+            dialog.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+            dialog.SetTitle(wide("Choose a song folder").as_ptr());
+            if dialog.Show(null_mut()) >= 0 && dialog.GetResult(&mut item) >= 0 {
+                let mut name = null_mut();
+                if (*item).GetDisplayName(SIGDN_FILESYSPATH, &mut name) >= 0 {
+                    let size = (0..).take_while(|&i| *name.add(i) != 0).count();
+                    let text = std::slice::from_raw_parts(name, size);
+                    picked = Some(std::ffi::OsString::from_wide(text).into());
+                    CoTaskMemFree(name.cast());
+                }
+                (*item).Release();
+            }
+            dialog.Release();
+        }
+        CoUninitialize();
+        picked
+    }
+}
+#[test]
+fn finds_song_folders() -> Result<()> {
+    let vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\Steam Library\"\n\t\t\"label\"\t\t\"path\"\n";
+    assert_eq!(steam_libraries(vdf), [PathBuf::from(r"D:\Steam Library")]);
+    let dir = std::env::temp_dir().join(format!("pulsecut-folders-{}", std::process::id()));
+    let levels = dir.join(LEVELS);
+    let song = levels.join("one");
+    fs::create_dir_all(&song)?;
+    fs::write(song.join("Info.dat"), "{}")?;
+    for path in [&dir, &dir.join("Beat Saber_Data"), &levels, &song] {
+        assert_eq!(levels_in(path.clone()), levels);
+    }
+    let list = folders(&levels);
+    assert_eq!(list.iter().filter(|f| f.path == levels).count(), 1);
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 pub struct Picker {
     pub files: Vec<PathBuf>,

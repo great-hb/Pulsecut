@@ -127,7 +127,7 @@ fn build(root: &Path, target: &Path, out: &Path) -> Result<()> {
     }
     loader(target, out)?;
     let levels = out.join("CustomLevels");
-    demo::write(&levels.join("First Light"))?;
+    demo::write(&levels.join("Demo song"))?;
     run(Command::new(exe)
         .args(["--check", "--levels"])
         .arg(levels)
