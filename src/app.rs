@@ -1237,19 +1237,20 @@ impl App {
         if self.interactive && self.hits.is_none() {
             self.open_mixer();
         }
-        if let Some(m) = self.movie.as_ref() {
-            return self.seek_movie(m.start);
-        }
         if let Some(&i) = self.filter.get(self.sel) {
             let song = &self.songs[i];
+            let movie = self.movie.as_ref();
             self.draw.hud.begin(
                 &song.title,
                 &song.diffs[self.diff].label,
                 self.sort_data.hash(i),
                 &self.rows,
-                self.prefs.mods,
-                !self.training,
+                movie.map_or(self.prefs.mods, |m| m.mods),
+                movie.is_some() || !self.training,
             );
+        }
+        if let Some(m) = self.movie.as_ref() {
+            return self.seek_movie(m.start);
         }
         let mut mods = self.prefs.mods;
         let mut rate = mods.rate();
@@ -3230,9 +3231,14 @@ fn desktop_session() -> Result<()> {
     replay::verify_files(&file, &dir)?;
     assert_eq!(review["hash"].as_str().unwrap().len(), 40);
     let movie = Movie::load(&file)?;
+    a.draw.hud.title = "Another song     Standard Easy".into();
     a.queue_movie(movie)?;
     update(&mut a, &w);
     assert!(a.movie.is_some(), "{}", a.board_status());
+    // A replay shows its own song and difficulty.
+    let song = &a.songs[a.filter[a.sel]];
+    let shown = format!("{}     {}", song.title, song.diffs[a.diff].label);
+    assert_eq!(a.draw.hud.title, shown);
     assert!(a.capture.is_none());
     if a.watching() {
         a.finish()
