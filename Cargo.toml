@@ -16,7 +16,7 @@ lzma-rs = "0.3"
 flate2 = "1"
 zip = {version="2.4", default-features=false, features=["flate2","deflate-flate2"]}
 sha1 = "0.10"
-sha2 = "0.10"
+sha2 = "0.11"
 symphonia = {version="0.5.5", default-features=false, features=["ogg","vorbis","mp3","wav","pcm","adpcm","flac"]}
 winapi = {version="0.3", features=["winuser","wingdi","libloaderapi","gl-gl","mmreg","mmeapi","mmsystem","timeapi","mmdeviceapi","combaseapi","functiondiscoverykeys_devpkey","winbase","winreg","processthreadsapi","winhttp"]}
 
