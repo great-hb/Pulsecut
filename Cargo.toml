@@ -9,7 +9,7 @@ license = "GPL-2.0-only"
 
 [dependencies]
 anyhow = "1"
-serde_json = {version="1", features=["preserve_order"]}
+serde_json = {version="1", features=["preserve_order", "float_roundtrip"]}
 png = "0.17"
 image-webp = "0.2.4"
 lzma-rs = "0.3"
