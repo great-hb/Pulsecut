@@ -199,7 +199,7 @@ pub fn hsv_path() -> PathBuf {
 }
 pub fn check(root: &Path, saber: &Path, all: bool) -> Result<()> {
     if saber.is_file() {
-        let mesh = draw::load_mesh(saber)?;
+        let mesh = crate::saber::load(saber)?.sabers;
         println!(
             "Saber triangles {} / {}",
             mesh[0].iter().map(|m| m.vertices.len() / 3).sum::<usize>(),

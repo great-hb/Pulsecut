@@ -162,13 +162,9 @@ pub(super) fn load(
         .filter(|(_, (s, k))| k.hash.is_none() && !s.built_in && !paths.is_empty())
         .filter_map(|(i, (s, _))| Some((i, s.audio.parent()?)))
         .collect();
-    if !missing.is_empty() {
-        let folders: Vec<_> = missing.iter().map(|&(_, p)| p).collect();
-        if let Ok(ids) = crate::hub::playlist_hashes(&folders) {
-            for ((i, _), hash) in missing.into_iter().zip(ids) {
-                keys[i].hash = hash;
-            }
-        }
+    // A standalone levels folder may have no SongCore cache.
+    for (i, folder) in missing {
+        keys[i].hash = crate::online::song_hash(folder).ok();
     }
     let index = Index::new(songs, keys);
     let mut lists: Vec<_> = paths

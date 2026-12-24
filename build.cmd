@@ -1,4 +1,4 @@
 @echo off
 cd /d "%~dp0"
-python -B tools\build.py %*
+cargo run --locked --release --quiet --package tools -- package
 exit /b %errorlevel%

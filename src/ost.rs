@@ -1,5 +1,5 @@
-//! Songs that come with an installed copy of Beat Saber 1.47.0. The helper
-//! copies charts, covers and previews once. Full songs stay in the game.
+//! Songs that come with an installed copy of Beat Saber 1.47.0.
+//! Charts, covers and previews are copied once. Full songs stay in the game.
 use crate::{
     library::install,
     map::{self, lanes::NEWER, Song},
@@ -9,14 +9,13 @@ use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
     time::UNIX_EPOCH,
 };
 
-const HELPER: &str = include_str!("../python/ost.py");
-// Windows limits a command line to 32767 characters.
-const _: () = assert!(HELPER.len() < 30_000);
-/// Raise this when the files written by the helper change.
+mod import;
+mod vorbis;
+
+/// Raise this when the imported files change.
 const FORMAT: u32 = 2;
 /// Songs the base version does not have. Its other songs are the same in both,
 /// except for the two charts below.
@@ -93,13 +92,7 @@ pub fn songs() -> Result<Vec<Song>> {
     };
     if index()["stamp"] != stamp.as_str() {
         fs::create_dir_all(root.parent().context("No cache folder")?)?;
-        crate::process::binary(
-            crate::hub::script(HELPER)
-                .arg("import")
-                .arg(data.join("StreamingAssets"))
-                .arg(&root)
-                .arg(&stamp),
-        )?;
+        import::run(&data.join("StreamingAssets"), &root, &stamp)?;
     }
     let songs: Vec<_> = packs()
         .iter()
@@ -112,11 +105,11 @@ pub fn songs() -> Result<Vec<Song>> {
 pub fn is_song(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "ost")
 }
-/// Writes the full song to standard output as an Ogg stream.
-pub fn reader(path: &Path) -> Command {
-    let mut command = crate::hub::script(HELPER);
-    command.arg("audio").arg(path);
-    command
+/// The full song as an Ogg stream.
+pub fn audio(path: &Path) -> Result<Vec<u8>> {
+    let song: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let source = song["source"].as_str().context("Damaged song")?;
+    import::audio(Path::new(source))
 }
 #[cfg(test)]
 mod tests {

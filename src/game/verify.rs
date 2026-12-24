@@ -3,6 +3,7 @@ use super::{rated_components, Game, Kind, Mods, Score};
 use crate::{
     bsor::{self, Motion, Replay},
     library, map,
+    replay::scoresaber::File,
 };
 use anyhow::{ensure, Result};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -71,34 +72,32 @@ fn scoresaber_file(path: &Path) -> bool {
             .any(|e| x.eq_ignore_ascii_case(e))
     })
 }
-fn scoresaber_events(bytes: &[u8]) -> Result<Replay> {
-    type Event = (f32, i32, i32, f32, f32, f32, f32, i32);
-    let (version, score, fail_time, events, walls): (String, i32, f32, Vec<Event>, Vec<f32>) =
-        serde_json::from_slice(bytes)?;
+fn scoresaber_events(file: File) -> Result<Replay> {
+    let score = file.scores.last().map_or(-1, |s| s.1);
+    let events = file.cuts;
     ensure!(
         score >= 0 && !events.is_empty(),
         "Missing ScoreSaber judgments or invalid score"
     );
     let mut notes = Vec::with_capacity(events.len());
-    for (time, kind, event, distance, before, after, beat_time, hand) in events {
-        ensure!((1..=4).contains(&event), "Invalid ScoreSaber event");
+    for c in events {
         // ScoreSaber stores the game enum directly, BSOR packs it in the note ID.
-        let kind = match kind {
-            _ if event == 4 => 1,
-            1..=5 => kind,
+        let kind = match c.kind {
+            _ if c.event == 4 => 1,
+            kind @ 1..=5 => kind,
             6 | 7 => 6,
             8 => 5,
-            _ => anyhow::bail!("Unsupported ScoreSaber scoring type {kind}"),
+            _ => anyhow::bail!("Unsupported ScoreSaber scoring type {}", c.kind),
         };
         notes.push(bsor::Note {
-            time,
+            time: c.time,
             kind,
-            event: event - 1,
-            distance,
-            before,
-            after,
-            beat_time,
-            hand: hand.max(0) as usize,
+            event: c.event - 1,
+            distance: c.distance,
+            before: c.before,
+            after: c.after,
+            beat_time: c.beat,
+            hand: c.hand.max(0) as usize,
             ..Default::default()
         });
     }
@@ -119,11 +118,12 @@ fn scoresaber_events(bytes: &[u8]) -> Result<Replay> {
             .then_with(|| b.hand.cmp(&a.hand))
     });
     Ok(Replay {
-        version: format!("ScoreSaber format {version}"),
+        version: format!("ScoreSaber format {}", file.version),
         score,
-        fail_time,
+        fail_time: file.fail_time,
         notes,
-        walls: walls
+        walls: file
+            .walls
             .into_iter()
             .map(|time| bsor::Wall {
                 time,
@@ -135,7 +135,7 @@ fn scoresaber_events(bytes: &[u8]) -> Result<Replay> {
 }
 fn read_events(file: &Path) -> Result<Replay> {
     if scoresaber_file(file) {
-        scoresaber_events(&crate::hub::ss("judgments", file)?)
+        scoresaber_events(File::open(file)?)
     } else {
         bsor::read(file)
     }
@@ -647,15 +647,43 @@ pub fn motion(path: &Path, root: &Path, report: Option<&Path>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::bsor::{Note, Wall};
+    use crate::replay::scoresaber::Cut;
     #[test]
     fn scoresaber_events_recompute_without_a_chart_or_running_scores() {
-        let bytes=br#"["3.1.0",123,0,[[1.2,7,1,0,0,0,1,1],[1,1,1,0,1,1,1,0],[2,8,1,0,0,0,2,0],[3,0,4,0,0,0,3,-1],[4,4,1,0,1,1,4,1]],[1.5]]"#;
-        let r = scoresaber_events(bytes).unwrap();
+        let read = |score, rows: &[(f32, i32, i32, [f32; 3], f32, i32)], walls: &[f32]| {
+            scoresaber_events(File {
+                version: "3.1.0".into(),
+                scores: vec![(0., score)],
+                cuts: rows
+                    .iter()
+                    .map(|&(time, kind, event, rating, beat, hand)| Cut {
+                        time,
+                        kind,
+                        event,
+                        distance: rating[0],
+                        before: rating[1],
+                        after: rating[2],
+                        beat,
+                        hand,
+                    })
+                    .collect(),
+                walls: walls.to_vec(),
+                ..Default::default()
+            })
+        };
+        let rows = [
+            (1.2, 7, 1, [0.; 3], 1., 1),
+            (1., 1, 1, [0., 1., 1.], 1., 0),
+            (2., 8, 1, [0.; 3], 2., 0),
+            (3., 0, 4, [0.; 3], 3., -1),
+            (4., 4, 1, [0., 1., 1.], 4., 1),
+        ];
+        let r = read(123, &rows, &[1.5]).unwrap();
         assert_eq!(recompute(&r), 115 + 230 + 20 + 85);
-        let reversed = br#"["3",0,0,[[1,1,1,0,1,1,1,0],[1,1,1,0,0,0,1,1]],[]]"#;
-        assert_eq!(recompute(&scoresaber_events(reversed).unwrap()), 15 + 230);
-        assert!(scoresaber_events(br#"["3",0,0,[],[]]"#).is_err());
-        assert!(scoresaber_events(br#"["3",0,0,[[1,9,1,0,1,1,1,0]],[]]"#).is_err());
+        let reversed = [(1., 1, 1, [0., 1., 1.], 1., 0), (1., 1, 1, [0.; 3], 1., 1)];
+        assert_eq!(recompute(&read(0, &reversed, &[]).unwrap()), 15 + 230);
+        assert!(read(0, &[], &[]).is_err());
+        assert!(read(0, &[(1., 9, 1, [0., 1., 1.], 1., 0)], &[]).is_err());
     }
     #[test]
     fn clock_fit_requires_a_single_small_consistent_drift() {
