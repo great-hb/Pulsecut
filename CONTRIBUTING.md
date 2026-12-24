@@ -1,6 +1,6 @@
 # Working on Pulsecut
 
-Start with the [build instructions](README.md#build-from-source). Keep changes focused and give reviewers a way to reproduce the result with First Light or synthetic fixtures.
+Start with the [build instructions](README.md#build-from-source). Keep changes focused and give reviewers a way to reproduce the result with the demo song or synthetic fixtures.
 
 - Run `cargo fmt --all --check`, `cargo test --locked` and `.\build.cmd`. Use the desktop launcher in the extracted archive for a manual check.
 - For changes to input, stereo rendering or timing, describe the headset, runtime, refresh rate and measurement method. Distinguish desktop simulations from live sessions.

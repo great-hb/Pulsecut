@@ -15,7 +15,7 @@ type Op = &'static str;
 pub(in crate::app) struct Discover {
     pub(in crate::app) open: bool,
     pub(in crate::app) query: String,
-    root: PathBuf,
+    pub(in crate::app) root: PathBuf,
     mode: Op,
     page: usize,
     start: usize,
@@ -148,6 +148,9 @@ impl Discover {
         if !hashes.is_empty() {
             worker(json!({"op":"covers","root":self.root,"hashes":hashes,"icons":icons}));
         }
+    }
+    pub(in crate::app) fn busy(&self) -> bool {
+        self.writing() || self.pack.is_some()
     }
     fn writing(&self) -> bool {
         matches!(self.pending, Some(("download" | "playlist" | "pack", _)))

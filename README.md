@@ -2,13 +2,13 @@
 
 [![Windows build](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml/badge.svg)](https://github.com/great-hb/Pulsecut/actions/workflows/windows.yml)   [Download](https://github.com/great-hb/Pulsecut/releases/latest)   [Build from source](#build-from-source)   [Controls](#controls)   [Replay export](#local-replays)   [Gallery](#gallery)   [Credits](NOTICE.md)
 
-Pulsecut is a standalone Windows rhythm game built in Rust with OpenXR and OpenGL. Play custom charts with tracked controllers, practice a difficult pattern at reduced speed or watch a replay on the desktop. The package includes **First Light**, a 40-second track with Easy and Hard charts.
+Pulsecut is a standalone Windows rhythm game built in Rust with OpenXR and OpenGL. Play custom charts with tracked controllers, practice a difficult pattern at reduced speed or watch a replay on the desktop. The package includes **Demo song**, a 40-second track with Easy and Hard charts.
 
 ![Peak difficulty countdown, blue arcs and walls in Rift on Expert+](docs/replay.gif)
 
 **Rift** mapped by VoltageO (Expert+).
 
-![First Light in the Pulsecut song library, with setup controls on the left and the leaderboard on the right](docs/screenshots/browse.png)
+![Demo song in the Pulsecut song library, with setup controls on the left and the leaderboard on the right](docs/screenshots/browse.png)
 
 **Scores and recordings stay local.** Pulsecut can display public leaderboards and play replays without signing in. It does not submit scores.
 
@@ -25,9 +25,9 @@ Everything else is included in the ZIP.
 
 1. Download [**Pulsecut-windows-x64.zip**](https://github.com/great-hb/Pulsecut/releases/latest) and extract it to a writable folder.
 2. Launch **Pulsecut.exe** for VR or **Play Desktop.cmd** for keyboard and mouse.
-3. Select **First Light**, choose a difficulty and press **Play**.
+3. Select **Demo song**, choose a difficulty and press **Play**.
 
-If Pulsecut opens an existing song library, run `.\Pulsecut.exe --desktop --levels .\CustomLevels` to try the bundled charts.
+If you already have a Beat Saber library, Pulsecut opens it on the first launch. Open **Settings → Songs** to switch to another folder. The bundled charts are under **Pulsecut songs**.
 
 ### Development builds
 
@@ -45,19 +45,19 @@ cd Pulsecut
 .\build.cmd
 ```
 
-The first build requires internet access. The build script downloads and verifies the Khronos OpenXR loader and tests both **First Light** charts. Extract `target\Pulsecut-windows-x64.zip` to play.
+The first build requires internet access. The build script downloads and verifies the Khronos OpenXR loader and tests both **Demo song** charts. Extract `target\Pulsecut-windows-x64.zip` to play.
 
 See [Contributing](CONTRIBUTING.md) for tests and release instructions.
 
 ## Songs and practice
 
-- **Library** reads extracted song folders. Each should contain Info.dat, the chart data and audio. Pulsecut prefers a populated Steam Beat Saber custom library when detected. Override it with `--levels`.
+- **Library** reads extracted song folders. Each should contain Info.dat, the chart data and audio. **Settings → Songs** lists the libraries it finds from Steam, Meta and BSManager. Select **Browse** to open any other folder. Pulsecut remembers your choice.
 - **Discover** searches BeatSaver, recommends ranked charts by star target and play style, checks for updates and browses Hitbloq pools. Downloads go into the selected library.
 - **Play** supports Standard, One Saber, 90° and 360° charts, arcs, chains, variable jump speed and selected Mapping Extensions and Noodle Extensions features. Some custom effects and unusual chart mechanics differ from the original game.
 - **Practice** lets you choose a starting beat, adjust speed and try a section again from the pause menu. Use the lane preview to line up the start with the pattern.
 - **Optional local integration** reads supported profiles and replay folders from an existing installation. Set `$env:PULSECUT_GAME` to the folder containing Beat Saber.exe to override Steam detection. Set `$env:PULSECUT_OST` to an installed 1.47.0 game folder to read supported built-in packs. Cached indexes and previews live under `%LOCALAPPDATA%\Pulsecut`.
 
-To open a specific library or validate its charts without a headset, use these commands.
+To open a library for one launch or validate its charts without a headset, use these commands.
 
 ```powershell
 .\Pulsecut.exe --levels "C:\Maps\CustomLevels"
@@ -167,9 +167,9 @@ Score submission would be possible in principle with provider approval and a sep
 
 The saber in the screenshots is **BigThinSabre by BigKitten**, which is not bundled.
 
-### First Light on Hard
+### Demo song on Hard
 
-![Red and blue BigThinSabre blades beside a wall and approaching notes on First Light](docs/screenshots/play.png)
+![Red and blue BigThinSabre blades beside a wall and approaching notes on Demo song](docs/screenshots/play.png)
 
 ### Find a section and practice it
 

@@ -46,6 +46,7 @@ enum Page {
     Library,
     Options,
     Equipment(Equipment),
+    Songs,
     Controllers,
     Hub,
     Exit,
@@ -130,6 +131,9 @@ enum Action {
     Pause,
     Equipment(Equipment),
     ChooseFile(usize),
+    SongFolders,
+    ChooseFolder(usize),
+    BrowseFolder,
     Seek(i32),
     Smooth,
     Smoothing(u8),
@@ -257,6 +261,7 @@ pub struct App {
     saber: Picker,
     hsv: Picker,
     picker_list: browser::Scroll,
+    folders: browser::Folders,
     board: Board,
     rows: Vec<Value>,
     error: String,
@@ -305,6 +310,7 @@ impl App {
     fn list(&mut self) -> Option<&mut browser::Scroll> {
         match self.page {
             Page::Equipment(_) => Some(&mut self.picker_list),
+            Page::Songs => Some(&mut self.folders.scroll),
             Page::Hub if self.boards.in_detail() => Some(&mut self.boards.scroll),
             Page::Hub if self.hub.tab == hub::REPLAYS => Some(&mut self.recordings.scroll),
             _ => None,
@@ -317,8 +323,6 @@ impl App {
         }
     }
     pub fn new(root: PathBuf, saber: PathBuf, hsv: PathBuf, vr: bool) -> Result<Self> {
-        let discover = browser::discover::Discover::new(root.clone());
-        let recv = Self::scan_levels(root);
         let placement = library::placement();
         let (charts, jobs) = mpsc::channel::<ChartTask>();
         thread::spawn(move || {
@@ -338,6 +342,11 @@ impl App {
             }
         });
         let prefs = Preferences::load(vr);
+        let fixed = std::env::args_os().any(|arg| arg == "--levels");
+        let saved = prefs.levels.clone().filter(|p| !fixed && p.is_dir());
+        let root = saved.unwrap_or(root);
+        let discover = browser::discover::Discover::new(root.clone());
+        let recv = Self::scan_levels(root);
         // A folder starts on the built-in saber. A file selects that model.
         let sabers = if saber.is_dir() {
             saber.as_path()
@@ -447,6 +456,7 @@ impl App {
             capture: None,
             recordings: Default::default(),
             picker_list: Default::default(),
+            folders: Default::default(),
             last_recording: None,
             replay_origin: None,
             before_movie: None,
@@ -632,7 +642,9 @@ impl App {
     }
     fn tasks(&mut self) {
         self.discover_poll();
-        if let Some(result) = self.loading.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        self.folder_tasks();
+        let loading = self.loading.as_ref().filter(|_| !self.folder_waits());
+        if let Some(result) = loading.and_then(|rx| rx.try_recv().ok()) {
             self.loading = None;
             match result {
                 Ok((songs, data, board)) => {
@@ -641,8 +653,11 @@ impl App {
                         self.prefs.order.or(data.initial).unwrap_or((6, false));
                     self.sort_data = data;
                     self.songs = songs;
+                    self.practice.clear();
+                    self.folder_opened();
                     self.refilter()
                 }
+                Err(_) if self.folder_failed() => {}
                 Err(e) => self.error = format!("{e:#}"),
             }
         }
@@ -1806,6 +1821,9 @@ impl App {
                 self.page = Page::Equipment(kind);
                 self.picker_list.reveal(self.picker(kind).index / 2);
             }
+            SongFolders => self.show_folders(),
+            ChooseFolder(i) => self.choose_folder(i),
+            BrowseFolder => self.browse_folder(),
             ChooseFile(i) => {
                 if let Page::Equipment(kind) = self.page {
                     if i >= self.picker(kind).files.len() {
@@ -2271,7 +2289,7 @@ impl App {
                 Some(browser::Drawer::Sort) => browser::Library::over_sort(p),
                 _ => browser::Library::over_songs(p),
             },
-            Page::Equipment(_) | Page::Hub => in_list,
+            Page::Equipment(_) | Page::Songs | Page::Hub => in_list,
             _ => true,
         });
         let over_charts = self.page == Page::Library
@@ -2328,7 +2346,7 @@ impl App {
             if back {
                 action = Action::Back;
             }
-        } else if self.page == Page::Hub || matches!(self.page, Page::Equipment(_)) {
+        } else if matches!(self.page, Page::Hub | Page::Songs | Page::Equipment(_)) {
             let detail = self.page == Page::Hub && self.boards.in_detail();
             let mut dragging = false;
             if let Some(list) = self.list() {
@@ -2834,6 +2852,10 @@ impl App {
             }
             if let Page::Equipment(kind) = self.page {
                 self.equipment_menu(&mut button, kind);
+                return hover;
+            }
+            if self.page == Page::Songs {
+                self.folders_menu(&mut button);
                 return hover;
             }
             if self.page == Page::Options {
@@ -3714,6 +3736,29 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     }
     back(a);
     assert!(a.page == Page::Library);
+    // Open Songs, then load the current folder again from the list.
+    aim(a, 1, 615., -57., true);
+    aim(a, 1, 812., 41., true);
+    assert!(a.page == Page::Songs);
+    let until = Instant::now() + Duration::from_secs(20);
+    while a.folders.list.is_empty() {
+        assert!(Instant::now() < until, "Song folders timed out");
+        aim(a, 1, 1150., -55., false);
+        thread::sleep(Duration::from_millis(5));
+    }
+    a.desktop(w);
+    capture("song-folders")?;
+    let root = a.discover.root.clone();
+    assert_eq!(a.folders.list[0].path, root);
+    aim(a, 1, 500., 142., true);
+    assert_eq!(a.folders.opening, Some(root.clone()));
+    while a.folders.opening.is_some() || !a.ready() {
+        assert!(Instant::now() < until, "Song folder timed out");
+        aim(a, 1, 1150., -55., false);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(a.page == Page::Library && a.songs.len() == 1);
+    assert_eq!(a.prefs.levels, Some(root));
     aim(a, 1, 791., -58., true);
     aim(a, 1, 702., 509., true);
     assert!((a.prefs.view.floor - 0.11).abs() < 1e-5);

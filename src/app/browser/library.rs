@@ -331,6 +331,8 @@ impl App {
         if count == 0 {
             let hint = if self.loading.is_some() {
                 "Loading songs…"
+            } else if self.songs.is_empty() {
+                "No songs in this folder"
             } else if self.favorites_only {
                 "No favorites here"
             } else {
@@ -338,7 +340,9 @@ impl App {
             };
             mid(d, -54., 390., 30., 655., WHITE, hint);
             if self.loading.is_none() {
-                let (label, action) = if q {
+                let (label, action) = if self.songs.is_empty() {
+                    ("Choose song folder", Action::SongFolders)
+                } else if q {
                     ("Clear search", Action::ClearSearch)
                 } else if f.active() {
                     ("Clear filters", Action::Library(BrowseAction::ResetFilters))
