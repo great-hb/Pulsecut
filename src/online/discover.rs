@@ -180,7 +180,7 @@ fn unpack(root: &Path, hash: &str, title: &str, raw: &[u8]) -> Result<String> {
     let mut size = 0;
     for i in 0..zip.len() {
         let file = zip.by_index(i).ok().context(WRONG)?;
-        let name = file.name().to_owned();
+        let name = file.name().ok().context(WRONG)?.into_owned();
         if name.ends_with('/') {
             continue;
         }

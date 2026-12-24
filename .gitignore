@@ -9,6 +9,7 @@
 !/docs/
 !/Cargo.toml
 !/Cargo.lock
+!/rust-toolchain.toml
 !/LICENSE
 !/NOTICE.md
 !/README.md

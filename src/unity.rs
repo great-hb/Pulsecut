@@ -406,7 +406,7 @@ impl Asset {
         let class = |o: &Object| (o.key, self.types[o.kind].class);
         self.objects.iter().map(class)
     }
-    fn body(&self, key: i64) -> Result<(&Type, Reader)> {
+    fn body(&self, key: i64) -> Result<(&Type, Reader<'_>)> {
         let &place = self.places.get(&key).context("Game file is incomplete")?;
         let o = &self.objects[place];
         let body = self.data.get(o.start..).and_then(|rest| rest.get(..o.size));
