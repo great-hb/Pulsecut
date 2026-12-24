@@ -448,8 +448,9 @@ impl SortData {
             1 => ss,
             2 => bl,
             3 => ss || bl,
-            4 => k.details.uploaded != 0 && !ss && !bl,
-            5 => k.details.curated,
+            4 | 5 => k.details.qualified[rank - 4],
+            6 => k.details.uploaded != 0 && !ss && !bl,
+            7 => k.details.curated,
             _ => true,
         };
         valid

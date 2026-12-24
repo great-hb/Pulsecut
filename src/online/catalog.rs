@@ -396,8 +396,27 @@ fn query(blob: &[u8], r: &Value, root: &Path, owned: &Owned) -> Result<Value> {
         .filter(|x| !x.is_empty())
         .collect();
     let since = month(f(20));
-    let beatleader = matches!(f(3), 2 | 4) || (f(3) == 0 && f(9) > 0);
-    let stars = |c: &Chart| if beatleader { c.bl } else { c.ss };
+    let beatleader = matches!(f(3), 2 | 4) || (!matches!(f(3), 1 | 3) && f(9) > 0);
+    let either = f(3) == 5;
+    let status = match f(3) {
+        5 => 0b0011,
+        6 => 0b1100,
+        _ => bit(3),
+    };
+    // Charts ranked on only one of the two services show the stars they have.
+    let stars = |song: &Song, c: &Chart| {
+        let listed = |stars, bit| match either && song.states & bit == 0 {
+            true => 0.,
+            false => stars,
+        };
+        let (ss, bl) = (listed(c.ss, 1), listed(c.bl, 2));
+        let (first, other) = if beatleader { (bl, ss) } else { (ss, bl) };
+        if either && first == 0. {
+            other
+        } else {
+            first
+        }
+    };
     let within = |i: usize, value: f64, step: f64| {
         let limit = |n: u64| round(n as f64 * step, 2);
         (f(i) == 0 || value >= limit(f(i))) && (f(i + 1) == 0 || value <= limit(f(i + 1)))
@@ -413,7 +432,7 @@ fn query(blob: &[u8], r: &Value, root: &Path, owned: &Owned) -> Result<Value> {
         };
         let fits = has(1, owned.contains_key(&hash))
             && has(2, passed.contains(&hash))
-            && (f(3) == 0 || song.states & bit(3) != 0)
+            && (f(3) == 0 || song.states & status != 0)
             && (f(7) == 0 || song.flags & 1 != 0)
             && (f(8) == 0 || song.flags & 2 != 0)
             && within(10, song.length as f64, 15.)
@@ -447,16 +466,16 @@ fn query(blob: &[u8], r: &Value, root: &Path, owned: &Owned) -> Result<Value> {
                 (f(4) == 0 || c.mode == f(4) - 1)
                     && (f(5) == 0 || c.level == f(5) - 1)
                     && (f(6) == 0 || c.mods & bit(6) != 0)
-                    && (!matches!(f(3), 1 | 2) || stars(c) > 0.)
+                    && (!matches!(f(3), 1 | 2 | 5) || stars(song, c) > 0.)
                     && within(12, c.njs, 0.5)
                     && within(14, nps, 0.5)
-                    && within(16, stars(c), 0.2)
+                    && within(16, stars(song, c), 0.2)
             })
             .collect();
         if charts.is_empty() {
             continue;
         }
-        let rated = charts.iter().map(|c| stars(c));
+        let rated = charts.iter().map(|c| stars(song, c));
         // The song with the largest number comes first.
         let order = match f(0) {
             0 => song.uploaded as f64,
@@ -484,7 +503,7 @@ fn query(blob: &[u8], r: &Value, root: &Path, owned: &Owned) -> Result<Value> {
     let more = found.len() > start + PAGE;
     let page = found.into_iter().skip(start).take(PAGE);
     let rows: Vec<_> = page
-        .map(|(_, _, song, charts)| entry(song, charts, |_, c| stars(c), owned))
+        .map(|(_, _, song, charts)| entry(song, charts, |_, c| stars(song, c), owned))
         .collect();
     Ok(json!({"rows": rows, "more": more}))
 }
@@ -500,6 +519,32 @@ pub mod tests {
         blob.extend([0x5a, 5, 0x10, 2, 0x30, 0xe8, 7]);
         blob.extend([0x5a, 6, 0x30, 0xd0, 0x0f, 0x40, 0x8c, 5]);
         blob
+    }
+    #[test]
+    fn ranked_and_qualified_maps_can_come_from_either_service() {
+        let find = |states: u8, status: u64| {
+            // Give the second chart one BeatLeader star and the map a status.
+            let mut blob = blob();
+            let chart = blob.len() - 7;
+            (blob[25], blob[chart]) = (26, 8);
+            blob.extend([0x28, 100, 0x68, states]);
+            let mut r =
+                json!({"q": "", "page": 0, "advanced": vec![0; 22], "genres": {}, "uploader": ""});
+            r["advanced"][3] = json!(status);
+            query(&blob, &r, Path::new(""), &Owned::new()).unwrap()["rows"].clone()
+        };
+        let ranked = find(2, 5);
+        assert_eq!(ranked[0]["labels"].as_array().unwrap().len(), 1);
+        assert!(ranked[0]["lines"][0].as_str().unwrap().contains("1.00★"));
+        assert_eq!(find(2, 1), json!([]));
+        // ScoreSaber ranked this map, but the chart has only BeatLeader stars.
+        assert_eq!(find(1, 5), json!([]));
+        assert_eq!(find(8, 5), json!([]));
+        for states in [4, 8] {
+            assert_eq!(find(states, 6).as_array().unwrap().len(), 1);
+        }
+        assert_eq!(find(3, 6), json!([]));
+        assert_eq!(find(0, 0).as_array().unwrap().len(), 1);
     }
     #[test]
     fn one_chart_must_match_all_conditions() {

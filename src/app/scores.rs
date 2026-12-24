@@ -285,6 +285,13 @@ impl App {
     }
 }
 
+/// Shown while a profile picture loads and for players without one.
+fn no_avatar(d: &mut Draw, x: f32, y: f32, size: f32) {
+    browser::round(d, x, y, size, size, 5., 0.008, SURFACE);
+    let (cx, cy) = (x + size * 0.5, y + size * 0.5);
+    browser::Icon::User.draw(d, cx, cy, size * 0.62, MUTED);
+}
+
 impl Boards {
     // A provider page has ten scores. Keep the whole response, so moving
     // between the two larger sets in VR needs no additional request.
@@ -470,6 +477,8 @@ impl Boards {
     pub(super) fn avatar(&self, d: &mut Draw, index: usize, x: f32, y: f32, size: f32) {
         if self.avatars.get(index) == Some(&true) {
             d.image(1 + index, x, y, size, size);
+        } else {
+            no_avatar(d, x, y, size);
         }
     }
     pub(super) fn flag(&self, d: &mut Draw, index: usize, x: f32, y: f32) {

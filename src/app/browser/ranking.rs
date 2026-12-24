@@ -236,6 +236,14 @@ impl App {
                     if rank <= 3 { GOLD } else { MUTED },
                     &place,
                 );
+                // The picture sits between the place and the name.
+                let rw = if local {
+                    rw
+                } else {
+                    let at = x + 10. + rw;
+                    self.boards.avatar(d, i, at, y + 4., 31.);
+                    rw + 36.
+                };
                 let name = if local {
                     format!("{} combo", row["combo"])
                 } else {
