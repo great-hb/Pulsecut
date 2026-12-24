@@ -37,7 +37,7 @@ To verify a release, compare the output of `Get-FileHash .\Pulsecut-windows-x64.
 
 ## Build from source
 
-Install [Git](https://git-scm.com/download/win), [stable Rust](https://rustup.rs/) for x64 MSVC and Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK.
+Install [Git](https://git-scm.com/download/win), [Rust](https://rustup.rs/) for x64 MSVC and Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK.
 
 ```powershell
 git clone https://github.com/great-hb/Pulsecut.git
