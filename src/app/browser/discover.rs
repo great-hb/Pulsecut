@@ -345,7 +345,7 @@ impl App {
                 op = a.mode;
             }
             "go" => op = a.mode,
-            "scores" | "maps" | "ladder" => {
+            "maps" | "ladder" => {
                 a.history.push((
                     a.mode,
                     a.page,
@@ -356,9 +356,7 @@ impl App {
                     a.query.clone(),
                 ));
                 a.source = selected.clone();
-                if op != "scores" {
-                    a.pool = field(&selected, "pool").into();
-                }
+                a.pool = field(&selected, "pool").into();
             }
             "download" | "playlist" | "pack" => {}
             _ => {
@@ -372,14 +370,11 @@ impl App {
         }
         a.due = None;
         let [sort, rank, nps, provider, level, fresh, style] = a.filters;
-        let mut data = json!({"op":op,"q":a.query,"root":a.root,"page":page,"item":if op=="scores"{&a.source}else{&selected},
+        let mut data = json!({"op":op,"q":a.query,"root":a.root,"page":page,"item":selected,
 "pool":selected["pool"].as_str().unwrap_or(&a.pool),"seen":a.seen,
  "sort":sort,"rank":rank,"nps":nps,"provider":provider,"level":level,"fresh":fresh==1,"style":style});
         if op == "append" {
             data["op"] = json!(a.mode);
-            if a.mode == "scores" {
-                data["item"] = a.source.clone();
-            }
         }
         data["advanced"] = json!(a.advanced);
         data["genres"] = json!(a.genres);
@@ -509,7 +504,7 @@ impl App {
             }
         } else {
             let title = match a.mode {
-                "scores" | "maps" | "ladder" => field(&a.source, "name"),
+                "maps" | "ladder" => field(&a.source, "name"),
                 "pick" => "For you",
                 _ => "Available updates",
             };
@@ -525,7 +520,7 @@ impl App {
         }
         let kind = match a.mode {
             "pools" => "PLAYLISTS",
-            "ladder" | "scores" => "PLAYERS",
+            "ladder" => "PLAYERS",
             _ => "SONGS",
         };
         let count = match (a.rows.len(), a.more) {
@@ -629,7 +624,7 @@ impl App {
                 "search" if filtered && a.query.is_empty() => "No songs match these filters",
                 "search" if filtered => "No songs match this search and these filters",
                 "pools" => "No playlists match this search",
-                "scores" | "ladder" => "No players found",
+                "ladder" => "No players found",
                 _ => "No songs found",
             };
             mid(d, 125., 395., 27., 766., SOFT, message);
@@ -677,7 +672,6 @@ impl App {
         a.query.clear();
         a.history.clear();
         let from = match mode {
-            "scores" => Some("search"),
             "maps" | "ladder" => Some("pools"),
             _ => None,
         };

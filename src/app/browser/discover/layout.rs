@@ -57,7 +57,6 @@ pub(super) fn picker(
     w: f32,
 ) {
     let name = match (i, a.chosen(i)) {
-        (3, 0) => "Any leaderboard".into(),
         (5, 0) => "All difficulties".into(),
         (_, v) => filters::value(i, v),
     };
@@ -251,7 +250,6 @@ pub(super) fn columns(mode: Op) -> Option<[&'static str; 2]> {
     match mode {
         "search" | "updates" => Some(["TIME", "RATING"]),
         "pick" | "maps" => Some(["CHART", "STARS"]),
-        "scores" => Some(["SCORE", "ACCURACY"]),
         _ => None,
     }
 }
@@ -460,39 +458,15 @@ pub(super) fn detail(
             act(if has { "open" } else { "download" }, 0),
         );
 
-        if !pick {
-            // Installed songs already have a full Hitbloq board in the library.
-            if !has {
-                let w = if a.status.is_empty() && a.pack.is_none() {
-                    556.
-                } else {
-                    162.
-                };
-                b(
-                    d,
-                    1002.,
-                    784.,
-                    w,
-                    56.,
-                    if w > 200. {
-                        "Hitbloq scores"
-                    } else {
-                        "Hitbloq"
-                    },
-                    false,
-                    act("scores", 0),
-                );
-            }
-        }
+        if !pick {}
     }
     if a.pack.is_some() || !a.status.is_empty() {
-        let has_shortcut = x["h"].is_string() && !x["path"].is_string() && a.mode != "pick";
         mid(
             d,
-            if has_shortcut { 1176. } else { 1002. },
+            1002.,
             801.,
             20.,
-            if has_shortcut { 382. } else { 556. },
+            556.,
             MINT,
             if a.pack.is_some() {
                 "Downloading playlist…"

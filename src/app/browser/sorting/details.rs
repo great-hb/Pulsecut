@@ -10,6 +10,8 @@ pub(super) struct Details {
     pub votes: u32,
     pub notes: u32,
     pub curated: bool,
+    /// Qualified on ScoreSaber and on BeatLeader.
+    pub qualified: [bool; 2],
 }
 
 fn uint(bytes: &mut &[u8]) -> Option<u64> {
@@ -83,6 +85,7 @@ fn parse_song(mut song: &[u8]) -> Option<Details> {
             _ => {}
         }
     }
+    value.qualified = [4, 8].map(|bit| ranked & bit != 0);
     value.stars = (ranked & 1 != 0 && ranges[0][1] > 0).then_some(ranges[0]);
     value.bl_stars = (ranked & 2 != 0 && ranges[1][1] > 0).then_some(ranges[1]);
     Some(value)
@@ -132,6 +135,8 @@ pub(super) fn read(
 fn stars_require_scoresaber_ranking_and_ignore_beatleader_values() {
     let mut song = vec![32, 50, 90, 4, 32, 74, 40, 99, 90, 2, 32, 20, 104, 2];
     assert_eq!(parse_song(&song).unwrap().stars, None);
+    *song.last_mut().unwrap() = 8;
+    assert_eq!(parse_song(&song).unwrap().qualified, [false, true]);
     *song.last_mut().unwrap() = 3;
     let info = parse_song(&song).unwrap();
     assert_eq!(info.stars, Some([20, 74]));

@@ -502,7 +502,7 @@ pub(super) fn button(
         Action::Discover("reset", _) => Some(Icon::Reset),
         Action::Discover("download", _) => Some(Icon::Download),
         Action::Discover("open", _) => Some(Icon::List),
-        Action::Discover("scores" | "ladder", _) => Some(Icon::Trophy),
+        Action::Discover("ladder", _) => Some(Icon::Trophy),
         Action::ChooseSort(_) | Action::ChooseFile(_) if active => Some(Icon::Check),
         Action::Wing(Wing::Colors) => Some(Icon::Grid),
         Action::Options(Section::Hud) => Some(Icon::Edit),

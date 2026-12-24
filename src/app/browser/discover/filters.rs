@@ -80,7 +80,7 @@ pub(super) const LABELS: [&str; PICKS + 4] = [
     "Style",
 ];
 pub(super) const MAX: [usize; PICKS + 4] = [
-    6, 2, 2, 4, 8, 5, 5, 1, 1, 1, 80, 80, 80, 80, 60, 60, 125, 125, 100, 200, 107, 7, 1, 4, 1, 2,
+    6, 2, 2, 6, 8, 5, 5, 1, 1, 1, 80, 80, 80, 80, 60, 60, 125, 125, 100, 200, 107, 7, 1, 4, 1, 2,
 ];
 pub(super) fn value(i: usize, v: usize) -> String {
     let opts: &[&str] = match i {
@@ -88,11 +88,13 @@ pub(super) fn value(i: usize, v: usize) -> String {
         1 => &["All", "Hide saved", "Only saved"],
         2 => &["All", "Hide passed", "Only passed"],
         3 => &[
-            "Any",
+            "All maps",
             "SS ranked",
             "BL ranked",
             "SS qualified",
             "BL qualified",
+            "SS or BL ranked",
+            "SS or BL qualified",
         ],
         4 => &[
             "Any",
@@ -284,10 +286,10 @@ impl Discover {
                         return true;
                     }
                     self.advanced[k] = i;
-                    if k == 3 && i > 0 {
+                    if k == 3 && (1..=4).contains(&i) {
                         self.advanced[9] = (i - 1) % 2;
                     }
-                    if k == 9 {
+                    if k == 9 && self.advanced[3] <= 4 {
                         self.advanced[3] = 0;
                     }
                     self.delay();

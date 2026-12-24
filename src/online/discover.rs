@@ -453,51 +453,6 @@ fn ladder(r: &Value) -> Result<Value> {
     let rows: Vec<_> = rows.collect();
     Ok(json!({"more": !rows.is_empty(), "rows": rows}))
 }
-fn scores(r: &Value) -> Result<Value> {
-    let item = &r["item"];
-    let label = text(&item["label"]);
-    let (mode, level) = label.rsplit_once(' ').context("Invalid identifier")?;
-    let level = level.replace('+', "Plus");
-    let hash = digest(&item["h"])?;
-    let spec = format!("{}|_{level}_Solo{mode}", hash.to_uppercase());
-    let url = format!(
-        "{HB}api/leaderboard/{}/scores_extended/{}",
-        http::quote(&spec),
-        page(r)
-    );
-    let data = get(&url, 0)?;
-    let data = list(&data)?;
-    let mut most = None;
-    let mut names = HashMap::new();
-    if !data.is_empty() {
-        most = hitbloq::maximum(&hash, mode, &level);
-        names = hitbloq::names();
-    }
-    Ok(json!({"rows": players(data, most, &names), "more": !data.is_empty()}))
-}
-fn players(data: &[Value], most: Option<f64>, names: &HashMap<String, String>) -> Vec<Value> {
-    let rows = data.iter().map(|x| {
-        let user = if x["username"].is_null() {
-            &x["user"]
-        } else {
-            &x["username"]
-        };
-        let accuracy = finite(&hitbloq::accuracy(x, most));
-        let accuracy = accuracy.map_or("–".into(), |a| format!("{a:.2}%"));
-        let ratings = x["cr"].as_object().into_iter().flatten().map(|(pool, v)| {
-            let name = names.get(pool).unwrap_or(pool);
-            format!("{name}    {} CR", grouped(number(v), 2))
-        });
-        json!({
-            "name": text(user),
-            "sub": x["date_set"],
-            "rank": x["rank"],
-            "cells": [grouped(number(&x["score"]), 0), accuracy],
-            "lines": ratings.collect::<Vec<_>>(),
-        })
-    });
-    rows.collect()
-}
 fn page(r: &Value) -> u64 {
     r["page"].as_u64().unwrap_or(0)
 }
@@ -655,7 +610,6 @@ fn answer(r: &Value) -> Result<Value> {
         "covers" => return covers(r),
         "pools" => return pools(q),
         "ladder" => return ladder(r),
-        "scores" => return scores(r),
         "search" => return search(r, q, &root),
         _ => {}
     }
@@ -683,7 +637,6 @@ pub fn run(r: &Value) -> Value {
         Err(e) => e,
     };
     let message = match error.downcast_ref::<http::Status>() {
-        Some(http::Status(404)) if r["op"] == "scores" => "No Hitbloq scores for this chart".into(),
         Some(http::Status(404)) => "Nothing found".into(),
         Some(http::Status(429)) => "Too many requests. Try again shortly.".into(),
         Some(http::Status(code)) => format!("The service had a problem ({code}). Try again later."),
@@ -776,21 +729,6 @@ mod tests {
                 "Standard Hard   0.0 NPS   10 NJS   5.50★",
                 "Standard Expert+   6.5 NPS   20 NJS",
             ])
-        );
-    }
-    #[test]
-    fn players_keep_their_rank_apart_from_their_name() {
-        let score = json!({
-            "username": "#1 fan", "user": 7, "score": 441511, "accuracy": 4.42,
-            "rank": 3, "date_set": "2 days ago", "cr": {"ace": 1100.25},
-        });
-        let names = HashMap::from([("ace".into(), "Ace".into())]);
-        assert_eq!(
-            players(&[score], Some(443555.), &names),
-            [json!({
-                "name": "#1 fan", "sub": "2 days ago", "rank": 3,
-                "cells": ["441,511", "99.54%"], "lines": ["Ace    1,100.25 CR"],
-            })]
         );
     }
     #[test]

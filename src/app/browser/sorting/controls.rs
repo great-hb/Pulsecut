@@ -247,7 +247,16 @@ impl App {
             ),
             (
                 "Ranking",
-                &["Any", "SS", "BL", "Either", "Unranked", "Curated"],
+                &[
+                    "Any",
+                    "SS",
+                    "BL",
+                    "Either",
+                    "SS qualified",
+                    "BL qualified",
+                    "Unranked",
+                    "Curated",
+                ],
             ),
             ("Play history", &["Any", "Played", "Unplayed", "Not FC"]),
             ("Duration", &["Any", "< 2 min", "2–4 min", "4+ min"]),
@@ -261,12 +270,13 @@ impl App {
             let y = 174. + row as f32 * 63.;
             line(d, 684., y, 20., 560., MUTED, name);
             // Share the spare space after measuring names so Standard and No arrows fit.
-            let size = if row == 1 { 16. } else { 18. };
+            let measured = matches!(row, 1 | 2);
+            let size = if measured { 16. } else { 18. };
             let total: f32 = values.iter().map(|v| d.measure(v, size)).sum();
             let padding = (590. - total) / values.len() as f32;
             let mut x = 680.;
             for (col, &label) in values.iter().enumerate() {
-                let step = if row == 1 {
+                let step = if measured {
                     d.measure(label, size) + padding
                 } else {
                     590. / values.len() as f32

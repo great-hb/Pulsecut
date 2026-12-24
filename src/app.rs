@@ -3150,7 +3150,7 @@ fn desktop_session() -> Result<()> {
         }
         a.discover_action("panel", 1);
         a.discover_action("reset", 0);
-        for mode in ["scores", "pick", "pools", "maps", "ladder", "updates"] {
+        for mode in ["pick", "pools", "maps", "ladder", "updates"] {
             a.discover_action("panel", 0);
             a.discover_snapshot(mode);
             settle(&mut a, &w);
