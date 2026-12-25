@@ -1454,10 +1454,16 @@ mod tests {
     }
 }
 
+/// Held by tests that play sound. Windows can stop every stream for about a
+/// second while another test opens many of them.
+#[cfg(test)]
+pub(crate) static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 #[ignore = "uses the Windows default audio device with a silent PCM buffer"]
 fn windows_playback_and_pause() -> Result<()> {
     use std::{thread::sleep, time::Duration};
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let preview = Audio::preview(&vec![0; RATE as usize], 0., 0.25, &Settings::default())?;
     sleep(Duration::from_millis(870));
     assert!(preview.position_samples.load(Ordering::Acquire) > RATE as u64 / 2);

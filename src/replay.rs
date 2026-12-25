@@ -823,6 +823,8 @@ impl Movie {
             if f.pause > 0. {
                 g.resume(f.pause)
             }
+            // The game stands still in the update that ends a pause.
+            let dt = if f.pause > 0. { 0. } else { f.dt };
             if self.source == "Pulsecut" {
                 if let Some(tr) = &mut self.tracking {
                     while let Some(s) = self
@@ -834,10 +836,10 @@ impl Movie {
                         self.next_input += 1;
                     }
                     if f.head.p.1 > 0. {
-                        tr.update(c, f.t, f.dt, f.head.p.1, !self.mods.no_walls)
+                        tr.update(c, f.t, dt, f.head.p.1, !self.mods.no_walls)
                     }
                 }
-                g.tick_frame(c, f.t, f.hands, f.head.p, f.dt);
+                g.tick_frame(c, f.t, f.hands, f.head.p, dt);
             } else if self.source == "BeatLeader" {
                 g.evaluate_frame(c, f.t, f.hands, f.head.p, f.dt, f.measured);
             } else {
@@ -1343,7 +1345,8 @@ mod tests {
             (0., 0.01, 0.),
             (0., 0.01, 1.6),
             (0., 0.1, 1.2),
-            (0.01, 0.01, 1.6),
+            // The detector already ran for this update in the pause menu.
+            (0.01, 0., 1.6),
         ] {
             live.update(&mut chart, song, dt, eye, true);
         }
