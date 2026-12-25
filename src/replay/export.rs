@@ -542,7 +542,8 @@ fn put_i64(out: &mut Vec<u8>, value: i64) {
 }
 
 fn put_f32(out: &mut Vec<u8>, value: f32) {
-    out.extend_from_slice(&value.to_le_bytes());
+    // Flipping an axis turns 0 into -0. Adding 0 makes it a plain zero again.
+    out.extend_from_slice(&(value + 0.).to_le_bytes());
 }
 
 fn put_vector(out: &mut Vec<u8>, value: V) {
@@ -799,6 +800,14 @@ mod tests {
         if let Some(file) = std::env::var_os("PULSECUT_EXPORT_FIXTURE") {
             std::fs::write(file, &bytes).unwrap();
         }
+    }
+
+    #[test]
+    fn flipped_axes_write_plain_zeros() {
+        let mut bytes = vec![];
+        put_pose(&mut bytes, Pose::default());
+        let expected = [0_f32, 0., 0., 0., 0., 0., 1.].map(f32::to_le_bytes);
+        assert_eq!(bytes, expected.concat());
     }
 
     #[test]
