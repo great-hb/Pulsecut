@@ -121,7 +121,13 @@ impl Window {
             wc.hIcon = LoadIconW(wc.hInstance, 1usize as *const u16);
             wc.lpszClassName = name.as_ptr();
             wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-            ensure!(RegisterClassW(&wc) != 0, "RegisterClass failed");
+            // A second window in the same process finds the class registered.
+            const ALREADY_EXISTS: i32 = 1410;
+            ensure!(
+                RegisterClassW(&wc) != 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(ALREADY_EXISTS),
+                "RegisterClass failed"
+            );
             let hwnd = CreateWindowExW(
                 0,
                 name.as_ptr(),

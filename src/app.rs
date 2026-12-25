@@ -257,6 +257,8 @@ pub struct App {
     chart: Option<Chart>,
     placement: (Option<f32>, f32, bool),
     height_tracker: Option<crate::map::HeightTracker>,
+    /// Updates left before the song starts.
+    opening: u8,
     profile: Profile,
     saber: Picker,
     hsv: Picker,
@@ -305,6 +307,9 @@ pub struct App {
 }
 // Solo ResumeFromPause finishes one 60 Hz frame after the ring empties.
 const RESUME_SECONDS: f32 = 61. / 60.;
+/// Beat Saber spends a few updates at time zero before the song starts. On
+/// 1.44.1 there are usually five.
+const OPENING: u8 = 5;
 impl App {
     /// The scrolling list on pages outside the song browser.
     fn list(&mut self) -> Option<&mut browser::Scroll> {
@@ -417,6 +422,7 @@ impl App {
             chart_issue: "",
             placement,
             height_tracker: None,
+            opening: 0,
             profile: Profile::default(),
             saber,
             hsv,
@@ -1228,6 +1234,7 @@ impl App {
     /// Start a run. A position rebuilds the practice run there and leaves it paused.
     fn start_run(&mut self, held: Option<f32>) -> Result<()> {
         self.resume_at = None;
+        self.opening = 0;
         self.preview_audio = None;
         self.preview_pending = false;
         self.trails.clear();
@@ -1288,7 +1295,8 @@ impl App {
             Game::new(c, mods, start)
         };
         let audio_start = game.song_time();
-        let a = if held.is_some() {
+        self.opening = if self.training { 0 } else { OPENING };
+        let a = if held.is_some() || self.opening > 0 {
             Audio::hold_with_settings(data.clone(), audio_start, rate, &self.prefs.sound)?
         } else {
             Audio::play_with_settings(data.clone(), audio_start, rate, &self.prefs.sound)?
@@ -1302,7 +1310,12 @@ impl App {
         self.game = Some(game.with_visuals());
         self.game.as_mut().unwrap().rate = rate;
         if !self.training && self.record && !self.prefs.mods.auto {
-            self.game.as_mut().unwrap().record_replay();
+            let game = self.game.as_mut().unwrap();
+            game.record_replay();
+            // Beat Saber reports the starting height before its first change.
+            if let (Some(journal), Some(_)) = (&mut game.journal, &self.height_tracker) {
+                journal.height(audio_start, self.placement.1);
+            }
         }
         self.time = audio_start;
         self.capture = (!self.training && self.record && !self.prefs.mods.auto).then(|| {
@@ -1945,6 +1958,7 @@ impl App {
     }
     fn resume(&mut self, now: Instant) {
         self.resume_at = None;
+        self.opening = 0;
         self.page = Page::Playing;
         self.audio.as_mut().unwrap().pause(false);
         if let Some((at, start)) = self.paused_at.take() {
@@ -2053,6 +2067,7 @@ impl App {
         if vr {
             hands = self.controllers.blades(ctl.grips);
         }
+        let mut resumed = None;
         if let Some(until) = self.resume_at {
             let lost = vr
                 && self.movie.is_none()
@@ -2067,6 +2082,7 @@ impl App {
                 return;
             } else {
                 self.resume(now);
+                resumed = Some(dt);
                 dt = 0.;
             }
         }
@@ -2137,7 +2153,21 @@ impl App {
                     head = camera::turned(head, angle);
                     hands = hands.map(|h| h.map(|h| camera::turned(h, angle)));
                 }
-                let t = self.audio.as_mut().unwrap().time() + self.offset as f32 * 0.001;
+                let untracked = self.opening == OPENING && !self.prefs.mods.auto;
+                let audio = self.audio.as_mut().unwrap();
+                let t = if self.opening > 0 {
+                    self.opening -= 1;
+                    if self.opening == 0 {
+                        audio.pause(false);
+                    }
+                    0.
+                } else if resumed.is_some() {
+                    // Song time moves on in the update after this one.
+                    self.time
+                } else {
+                    let first = if self.training { f32::MIN } else { 0. };
+                    (audio.time() + self.offset as f32 * 0.001).max(first)
+                };
                 let skip = self
                     .chart
                     .as_ref()
@@ -2159,6 +2189,7 @@ impl App {
                             Ok(audio) => {
                                 self.audio = Some(audio);
                                 self.trails.clear();
+                                self.opening = 0;
                                 self.time = to;
                                 return;
                             }
@@ -2171,14 +2202,27 @@ impl App {
                 if !vr {
                     self.view = self.cam.sample(head, t, dt, self.smooth as f32);
                 }
+                // Beat Saber's first update comes before any tracking.
+                let (eyes, blades) = if untracked {
+                    self.detector_only(dt, 0.);
+                    let hand = |x| {
+                        Some(Pose {
+                            p: V(x, 0.2, 0.),
+                            ..Pose::default()
+                        })
+                    };
+                    (Pose::default(), [hand(-0.2), hand(0.2)])
+                } else {
+                    (head, hands)
+                };
                 let g = self.game.as_mut().unwrap();
                 let c = self.chart.as_mut().unwrap();
                 if let Some(tracker) = &mut self.height_tracker {
-                    if head.p.1 > 0. {
-                        tracker.update(c, t, dt, head.p.1, !self.prefs.mods.no_walls);
+                    if eyes.p.1 > 0. {
+                        tracker.update(c, t, dt, eyes.p.1, !self.prefs.mods.no_walls);
                     }
                 }
-                g.tick_frame(c, t, hands, head.p, dt);
+                g.tick_frame(c, t, blades, eyes.p, dt);
                 self.audio.as_ref().unwrap().set_in_wall(g.inside_wall);
                 let rumble = self.prefs.haptics && vr && !self.prefs.mods.auto;
                 self.feedback.events(g, self.hits.as_ref(), rumble);
@@ -2188,16 +2232,11 @@ impl App {
                         self.feedback.dispatch(xr);
                     }
                 }
-                if let Some(journal) = &mut g.journal {
-                    journal.height(
-                        t,
-                        self.height_tracker
-                            .as_ref()
-                            .map_or(self.placement.1, |h| h.current_height()),
-                    );
+                if let (Some(journal), Some(tracker)) = (&mut g.journal, &self.height_tracker) {
+                    journal.height(t, tracker.current_height());
                 }
                 if let Some(rec) = &mut self.capture {
-                    rec.push(t, dt, head, hands)
+                    rec.push(t, resumed.unwrap_or(dt), eyes, blades)
                 }
                 play(
                     &mut self.draw,
@@ -2213,7 +2252,8 @@ impl App {
                     self.trails
                         .draw_with(&mut self.draw, hands, t, g.rate, &self.prefs.model);
                 }
-                if g.failed() || t >= self.duration + 0.45 {
+                // Beat Saber ends a run 0.2 seconds before the song does.
+                if g.failed() || t >= self.duration - 0.2 {
                     self.finish();
                 }
                 return;
@@ -2685,14 +2725,6 @@ impl App {
             }
         }
         self.act(action);
-        if matches!(action, Action::Start)
-            && self.page == Page::Playing
-            && !self.training
-            && self.start == 0
-        {
-            // The scene's first detector pass precedes the tracked blades.
-            self.detector_only(dt, 0.);
-        }
     }
     pub fn spectating(&self) -> bool {
         self.prefs.mirror
@@ -2923,27 +2955,16 @@ impl App {
 #[ignore = "requires Windows OpenGL and a playback device"]
 fn desktop_session() -> Result<()> {
     use std::fs;
+    let _device = crate::audio::DEVICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("pulsecut-smoke-{}", std::process::id()));
     fs::create_dir(&dir)?;
-    fs::write(
-        dir.join("Info.dat"),
-        r#"{"_songName":"Silent","_beatsPerMinute":120,"_songFilename":"test.wav","_difficultyBeatmapSets":[{"_beatmapCharacteristicName":"Standard","_difficultyBeatmaps":[{"_difficulty":"Easy","_beatmapFilename":"map.dat"}]}]}"#,
-    )?;
-    fs::write(
-        dir.join("map.dat"),
+    silent_song(
+        &dir,
+        24_000,
         r#"{"colorNotes":[{"b":0.25,"x":1,"y":1,"c":0,"d":0}]}"#,
     )?;
-    // Half a second of silent 48 kHz stereo.
-    let size = 96_000u32;
-    let mut wav = Vec::from(*b"RIFF");
-    wav.extend((size + 36).to_le_bytes());
-    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
-    wav.extend(48_000u32.to_le_bytes());
-    wav.extend(192_000u32.to_le_bytes());
-    wav.extend(b"\x04\0\x10\0data");
-    wav.extend(size.to_le_bytes());
-    wav.resize(wav.len() + size as usize, 0);
-    fs::write(dir.join("test.wav"), wav)?;
     let mut w = Window::new(true)?;
     w.poll();
     let mut a = App::new(
@@ -3213,7 +3234,7 @@ fn desktop_session() -> Result<()> {
     a.prefs.mods.auto = false;
     a.recording_dir = dir.clone();
     a.start()?;
-    for _ in 0..4 {
+    for _ in 0..OPENING + 4 {
         update(&mut a, &w);
         thread::sleep(Duration::from_millis(8));
     }
@@ -3499,6 +3520,157 @@ fn desktop_session() -> Result<()> {
         if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
             w.snapshot(&PathBuf::from(dir).join(format!("{name}.png")))?;
         }
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+/// A silent song at 120 beats per minute with one difficulty.
+#[cfg(test)]
+fn silent_song(dir: &Path, frames: u32, map: &str) -> Result<()> {
+    use std::fs;
+    fs::write(
+        dir.join("Info.dat"),
+        r#"{"_songName":"Silent","_beatsPerMinute":120,"_songFilename":"test.wav","_difficultyBeatmapSets":[{"_beatmapCharacteristicName":"Standard","_difficultyBeatmaps":[{"_difficulty":"Easy","_beatmapFilename":"map.dat"}]}]}"#,
+    )?;
+    fs::write(dir.join("map.dat"), map)?;
+    // 48 kHz stereo.
+    let size = frames * 4;
+    let mut wav = Vec::from(*b"RIFF");
+    wav.extend((size + 36).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    wav.extend(48_000u32.to_le_bytes());
+    wav.extend(192_000u32.to_le_bytes());
+    wav.extend(b"\x04\0\x10\0data");
+    wav.extend(size.to_le_bytes());
+    wav.resize(wav.len() + size as usize, 0);
+    fs::write(dir.join("test.wav"), wav)?;
+    Ok(())
+}
+
+/// Swings through every note in VR until the results appear.
+#[cfg(test)]
+fn play_through(a: &mut App, w: &Window, pause: bool) -> Result<()> {
+    a.start()?;
+    let chart = a.chart.as_ref().unwrap();
+    let notes: Vec<_> = chart.notes.iter().map(|n| (n.t, n.p, n.hand)).collect();
+    let last = notes.last().unwrap().0;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut waited = 0;
+    while a.page != Page::Results {
+        // A frame passes between two updates, also after the start.
+        thread::sleep(Duration::from_millis(8));
+        let t = a.time;
+        let grips = [0, 1].map(|hand| {
+            let mut own = notes.iter().filter(|n| n.2 == hand);
+            let next = own.clone().find(|n| n.0 + 0.5 > t).or(own.next_back());
+            let (at, spot, _) = *next.unwrap();
+            // The last swing stops inside its note, which keeps its rating open.
+            let top = if at == last { 5. } else { 100. };
+            let half = (1000. * (t - at)).clamp(-100., top).to_radians() * 0.5;
+            Some(Pose {
+                q: [half.sin(), 0., 0., half.cos()],
+                p: V(spot.0, spot.1, 0.),
+            })
+        });
+        if a.page == Page::Paused {
+            waited += 1;
+            if waited == 10 {
+                a.act(Action::Pause);
+            }
+        }
+        let ctl = Control {
+            grips,
+            back: pause && waited == 0 && t > 0.9,
+            ..Control::default()
+        };
+        let head = Pose {
+            p: V(0., 1.55, 0.),
+            ..Pose::default()
+        };
+        a.update(w, [None; 2], head, ctl);
+        anyhow::ensure!(Instant::now() < deadline, "VR fixture timed out");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows OpenGL and a playback device"]
+fn recordings_start_pause_and_end_like_the_mods() -> Result<()> {
+    use std::fs;
+    let _device = crate::audio::DEVICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("pulsecut-run-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    silent_song(
+        &dir,
+        96_000,
+        r#"{"colorNotes":[{"b":1.2,"x":1,"y":1,"c":0,"d":0},{"b":2.4,"x":2,"y":1,"c":1,"d":0},{"b":3.2,"x":1,"y":1,"c":0,"d":0}]}"#,
+    )?;
+    let mut w = Window::new(true)?;
+    w.poll();
+    let mut a = App::new(
+        dir.clone(),
+        Some(dir.join("none.saber")),
+        Some(dir.join("none.json")),
+        true,
+    )?;
+    a.prefs.board = 0;
+    a.recording_dir = dir.clone();
+    a.board = Board::load(&a.songs, dir.join("fixture-scores.jsonl"), &dir);
+    a.controllers = Editor::new(dir.join("local-controls.json"));
+    a.controllers.draft.hands = [[0.; 7]; 2];
+    a.controllers.edit(controllers::Edit::Toggle)?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !a.ready() {
+        a.tasks();
+        anyhow::ensure!(Instant::now() < deadline, "VR fixture failed to load");
+        thread::sleep(Duration::from_millis(10));
+    }
+    // One paused run with automatic height, then one with a fixed height.
+    for paused in [true, false] {
+        a.placement = (None, 1.7, paused);
+        play_through(&mut a, &w, paused)?;
+        let file = a.last_recording.clone().context("Missing recording")?;
+        let data = fs::read(file.with_extension("bsor"))?;
+        let folder = std::env::var_os("PULSECUT_TEST_RECORDINGS").map(PathBuf::from);
+        if let Some(folder) = &folder {
+            fs::write(folder.join(format!("paused-{paused}.bsor")), &data)?;
+        }
+        let (replay, motion) = crate::bsor::from_bytes(&data)?;
+        let frames = &motion.frames;
+        let opening = frames.iter().filter(|f| f.time == 0.).count();
+        assert!((5..=7).contains(&opening), "{opening} updates at the start");
+        // The first update comes before any tracking.
+        assert_eq!(frames[0].head.p, V::ZERO);
+        let hands = frames[0].hands.map(|h| h.unwrap().p);
+        assert_eq!(hands, [V(-0.2, 0.2, 0.), V(0.2, 0.2, 0.)]);
+        assert_eq!(frames[1].head.p, V(0., 1.55, 0.));
+        // The run ends in the first update of the song's last 0.2 seconds.
+        let end = a.duration - 0.2;
+        let [.., before, last] = &frames[..] else {
+            anyhow::bail!("Recording too short")
+        };
+        assert!(before.time < end && last.time >= end);
+        // The last cut had no final rating yet.
+        assert_eq!(replay.notes.len(), 2);
+        assert!(replay.notes.iter().all(|n| n.event == 0));
+        assert_eq!(crate::game::verify::recompute(&replay), replay.score as u64);
+        if paused {
+            assert_eq!(motion.heights[0], (0., 1.7));
+            let heights = motion.heights.iter().filter(|h| h.0 == 0.).count();
+            assert_eq!(heights, opening + 1);
+            let [(at, _)] = motion.pauses[..] else {
+                anyhow::bail!("Expected one pause")
+            };
+            let stopped: Vec<_> = frames.iter().filter(|f| f.time == at).collect();
+            assert_eq!(stopped.len(), 2);
+            assert!(stopped[1].fps > 15, "{} fps", stopped[1].fps);
+        } else {
+            assert!(motion.heights.is_empty() && motion.pauses.is_empty());
+        }
+        a.act(Action::Back);
     }
     fs::remove_dir_all(dir)?;
     Ok(())
