@@ -58,8 +58,8 @@ fn main() -> Result<()> {
 
 fn run() -> Result<()> {
     let mut root = library::default_levels();
-    let mut saber = PathBuf::from(library::SABERS);
-    let mut profile = library::hsv_path();
+    let mut saber: Option<PathBuf> = None;
+    let mut profile: Option<PathBuf> = None;
     let (mut mode, mut check, mut scan, mut xr_check) = (None, false, false, false);
     let mut snapshot = None;
     let mut preview = None;
@@ -139,8 +139,8 @@ fn run() -> Result<()> {
             "--vr" => mode = Some(true),
             "--desktop" => mode = Some(false),
             "--levels" => root = value()?.into(),
-            "--saber" => saber = value()?.into(),
-            "--hsv" => profile = value()?.into(),
+            "--saber" => saber = Some(value()?.into()),
+            "--hsv" => profile = Some(value()?.into()),
             "--xr-check" => xr_check = true,
             "--benchmark" => bench = true,
             "--msaa" => {
@@ -213,11 +213,11 @@ fn run() -> Result<()> {
     let requested_board = page.is_some();
     let needs_chart = !matches!(page, Some(hub::REPLAYS));
     if check || scan {
-        if profile.exists() {
-            hsv::Profile::load(&profile)?;
+        if let Some(profile) = &profile {
+            hsv::Profile::load(profile)?;
             println!("Loaded HSV {}", profile.display());
         }
-        return library::check(&root, &saber, scan);
+        return library::check(&root, saber.as_deref(), scan);
     }
     let vr = mode.unwrap_or(!bench && snapshot.is_none() && !xr_check);
     if vr && std::env::args_os().len() == 1 {

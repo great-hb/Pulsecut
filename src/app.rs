@@ -322,7 +322,12 @@ impl App {
             Equipment::Hsv => &self.hsv,
         }
     }
-    pub fn new(root: PathBuf, saber: PathBuf, hsv: PathBuf, vr: bool) -> Result<Self> {
+    pub fn new(
+        root: PathBuf,
+        saber: Option<PathBuf>,
+        hsv: Option<PathBuf>,
+        vr: bool,
+    ) -> Result<Self> {
         let placement = library::placement();
         let (charts, jobs) = mpsc::channel::<ChartTask>();
         thread::spawn(move || {
@@ -347,27 +352,20 @@ impl App {
         let root = saved.unwrap_or(root);
         let discover = browser::discover::Discover::new(root.clone());
         let recv = Self::scan_levels(root);
-        // A folder starts on the built-in saber. A file selects that model.
-        let sabers = if saber.is_dir() {
-            saber.as_path()
-        } else {
-            saber.parent().unwrap_or(Path::new("."))
-        };
-        let mut saber = Picker::new(sabers, "saber", saber.clone());
-        let mut hsv = Picker::new(hsv.parent().unwrap_or(Path::new(".")), "json", hsv.clone());
-        for (picker, choice, flag) in [
-            (&mut saber, &prefs.saber_file, "--saber"),
-            (&mut hsv, &prefs.hsv_file, "--hsv"),
-        ] {
-            if let Some(i) = choice
-                .as_ref()
-                .and_then(|p| picker.files.iter().position(|f| f == p))
-            {
-                if !std::env::args_os().any(|arg| arg == flag) {
-                    picker.index = i;
-                }
-            }
-        }
+        let saber = Picker::open(
+            saber,
+            prefs.saber_folder.as_deref(),
+            library::SABERS,
+            "saber",
+            prefs.saber_file.as_deref(),
+        );
+        let hsv = Picker::open(
+            hsv,
+            prefs.hsv_folder.as_deref(),
+            library::PROFILES,
+            "json",
+            prefs.hsv_file.as_deref(),
+        );
         let mut a = Self {
             interactive: true,
             feedback: Default::default(),
@@ -2950,8 +2948,8 @@ fn desktop_session() -> Result<()> {
     w.poll();
     let mut a = App::new(
         dir.clone(),
-        dir.join("none.saber"),
-        dir.join("none.json"),
+        Some(dir.join("none.saber")),
+        Some(dir.join("none.json")),
         false,
     )?;
     a.prefs.board = 0;
@@ -3375,8 +3373,8 @@ fn desktop_session() -> Result<()> {
     // Use this window's existing WGL context to exercise real panel hit tests.
     let mut vr = App::new(
         dir.clone(),
-        dir.join("none.saber"),
-        dir.join("none.json"),
+        Some(dir.join("none.saber")),
+        Some(dir.join("none.json")),
         true,
     )?;
     vr.prefs.board = 0;

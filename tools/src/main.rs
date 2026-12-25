@@ -151,6 +151,10 @@ fn archive(staging: &Path) -> Result<Vec<u8>> {
     files(staging, &mut list)?;
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    // Ready for the player's own files.
+    for name in ["CustomSabers", "HitScoreVisualizer"] {
+        zip.add_directory(format!("Pulsecut/{name}"), options)?;
+    }
     for path in list {
         let name = path
             .strip_prefix(staging)?

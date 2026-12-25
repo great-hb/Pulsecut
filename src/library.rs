@@ -28,6 +28,23 @@ pub fn install() -> &'static Path {
     })
 }
 pub const SABERS: &str = "CustomSabers";
+pub const PROFILES: &str = "HitScoreVisualizer";
+fn home() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    exe.parent().unwrap_or(Path::new("")).to_owned()
+}
+/// Resolve a saved path beside the executable. An empty path means built-in.
+pub fn beside(path: &str) -> PathBuf {
+    if path.is_empty() {
+        PathBuf::new()
+    } else {
+        home().join(path)
+    }
+}
+/// Save paths beside the executable as relative ones, so the folder can move.
+pub fn portable(path: &Path) -> &Path {
+    path.strip_prefix(home()).unwrap_or(path)
+}
 pub fn default_levels() -> PathBuf {
     let songs = install().join(LEVELS);
     if songs.is_dir() && fs::read_dir(&songs).is_ok_and(|mut files| files.next().is_some()) {
@@ -405,6 +422,31 @@ pub struct Picker {
     pub index: usize,
 }
 impl Picker {
+    /// List a command line file or folder, the configured folder, or the
+    /// default one beside the executable, which is created when missing.
+    pub fn open(
+        given: Option<PathBuf>,
+        folder: Option<&Path>,
+        name: &str,
+        ext: &str,
+        saved: Option<&Path>,
+    ) -> Self {
+        if let Some(path) = given {
+            let dir = if path.is_dir() {
+                path.as_path()
+            } else {
+                path.parent().unwrap_or(Path::new("."))
+            };
+            return Self::new(dir, ext, path.clone());
+        }
+        let dir = folder.map_or_else(|| beside(name), Path::to_owned);
+        if folder.is_none() {
+            if let Err(e) = fs::create_dir_all(&dir) {
+                eprintln!("Could not create {}. {e}", dir.display());
+            }
+        }
+        Self::new(&dir, ext, saved.unwrap_or(Path::new("")).to_owned())
+    }
     pub fn new(dir: &Path, ext: &str, default: PathBuf) -> Self {
         let mut files: Vec<_> = fs::read_dir(dir)
             .into_iter()
@@ -439,15 +481,40 @@ impl Picker {
             .unwrap_or("Built-in")
     }
 }
-pub fn hsv_path() -> PathBuf {
-    let dir = install().join("UserData");
-    let config = fs::read_to_string(dir.join("HitScoreVisualizer.json")).unwrap_or_default();
-    let v: Value = serde_json::from_str(config.trim_start_matches('\u{feff}')).unwrap_or_default();
-    dir.join("HitScoreVisualizer")
-        .join(v["ConfigFilePath"].as_str().unwrap_or("Good HSV.json"))
+#[test]
+fn pickers_use_the_configured_folder_and_keep_saved_files() {
+    let dir = std::env::temp_dir().join(format!("pulsecut-picker-{}", std::process::id()));
+    let other = dir.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let (first, second) = (dir.join("a.json"), other.join("b.json"));
+    fs::write(&first, "{}").unwrap();
+    fs::write(&second, "{}").unwrap();
+    let open = |saved: Option<&Path>| Picker::open(None, Some(&dir), PROFILES, "json", saved);
+    let list = open(None);
+    assert_eq!(list.files, [PathBuf::new(), first.clone()]);
+    assert!(list.current().is_none());
+    assert_eq!(open(Some(&first)).current(), Some(first.as_path()));
+    // An earlier choice from another folder stays available.
+    assert_eq!(open(Some(&second)).current(), Some(second.as_path()));
+    assert!(open(Some(&dir.join("gone.json"))).current().is_none());
+    let given = Picker::open(
+        Some(second.clone()),
+        Some(&dir),
+        PROFILES,
+        "json",
+        Some(&first),
+    );
+    assert_eq!(given.files, [PathBuf::new(), second]);
+    fs::remove_dir_all(dir).unwrap();
+
+    // The default folder is created beside the executable.
+    let name = format!("picker-{}", std::process::id());
+    assert_eq!(Picker::open(None, None, &name, "json", None).files.len(), 1);
+    assert!(beside(&name).is_dir());
+    fs::remove_dir(beside(&name)).unwrap();
 }
-pub fn check(root: &Path, saber: &Path, all: bool) -> Result<()> {
-    if saber.is_file() {
+pub fn check(root: &Path, saber: Option<&Path>, all: bool) -> Result<()> {
+    if let Some(saber) = saber {
         let mesh = crate::saber::load(saber)?.sabers;
         println!(
             "Saber triangles {} / {}",

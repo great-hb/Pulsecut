@@ -55,7 +55,7 @@ See [Contributing](CONTRIBUTING.md) for tests and release instructions.
 - **Discover** searches BeatSaver, recommends ranked charts by star target and play style, checks for updates and browses Hitbloq pools. Downloads go into the selected library.
 - **Play** supports Standard, One Saber, 90° and 360° charts, arcs, chains, variable jump speed and selected Mapping Extensions and Noodle Extensions features. Some custom effects and unusual chart mechanics differ from the original game.
 - **Practice** lets you choose a starting beat, adjust speed and try a section again from the pause menu. Use the lane preview to line up the start with the pattern.
-- **Optional local integration** reads supported profiles and replay folders from an existing installation. Set `$env:PULSECUT_GAME` to the folder containing Beat Saber.exe to override Steam detection. Set `$env:PULSECUT_OST` to an installed 1.47.0 game folder to read supported built-in packs. Cached indexes and previews live under `%LOCALAPPDATA%\Pulsecut`.
+- **Optional local integration** reads player settings and replay folders from an existing installation. Set `$env:PULSECUT_GAME` to the folder containing Beat Saber.exe to override Steam detection. Set `$env:PULSECUT_OST` to an installed 1.47.0 game folder to read supported built-in packs. Cached indexes and previews live under `%LOCALAPPDATA%\Pulsecut`.
 
 To open a library for one launch or validate its charts without a headset, use these commands.
 
@@ -132,11 +132,25 @@ CPU time is added up over all threads, so it can exceed the 8.33 ms between fram
 
 </details>
 
-## Sabers
+## Sabers and hit score profiles
 
-The built-in saber uses a tapered blade and a metal grip. Put custom models in `CustomSabers` beside the executable. Choose one under **Sabers → Saber**. You can find other community models on [ModelSaber](https://modelsaber.com/Sabers/).
+The built-in saber uses a tapered blade and a metal grip. Pulsecut creates two folders beside the executable for your own files. Restart after adding files.
 
-For supported custom sabers, Pulsecut reads the trail length and width from the adjacent installation’s Saber Factory cache or the model itself. Use **Sabers → Trail** to adjust them. Reset restores the model defaults. Custom shaders and particle systems are omitted.
+| Files | Folder | Where to choose |
+| --- | --- | --- |
+| Sabers (`.saber`, `.whacker`) | `CustomSabers` | **Sabers → Saber** |
+| HitScoreVisualizer profiles (`.json`) | `HitScoreVisualizer` | **Player → Hit score profile** |
+
+To use other folders, close Pulsecut and set `saberFolder` or `hsvFolder` in `pulsecut-settings.json`, which is created when you first change a setting. Write each backslash twice.
+
+```json
+"saberFolder": "D:\\Beat Saber\\CustomSabers",
+"hsvFolder": "D:\\Beat Saber\\UserData\\HitScoreVisualizer"
+```
+
+You can find community sabers on [ModelSaber](https://modelsaber.com/Sabers/).
+
+For supported custom sabers, Pulsecut reads the trail length and width from the model, or from the Saber Factory cache when the models are in a Beat Saber installation. Use **Sabers → Trail** to adjust them. Reset restores the model defaults. Custom shaders and particle systems are omitted.
 
 ## Controls
 

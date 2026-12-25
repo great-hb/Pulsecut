@@ -77,6 +77,9 @@ pub(crate) struct Preferences {
     pub levels: Option<PathBuf>,
     pub saber_file: Option<PathBuf>,
     pub hsv_file: Option<PathBuf>,
+    /// Edited in the settings file. Unset uses the folders beside the executable.
+    pub saber_folder: Option<PathBuf>,
+    pub hsv_folder: Option<PathBuf>,
 }
 fn path() -> Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name("pulsecut-settings.json"))
@@ -228,6 +231,10 @@ impl Preferences {
             sound.hit_sound = hit;
         }
         let jump_meters = v["jumpUnit"] == "m";
+        let folder = |key: &str| {
+            let path = v[key].as_str().filter(|p| !p.trim().is_empty())?;
+            Some(crate::library::beside(path))
+        };
         Self {
             mods: modifiers(&v["gameplayModifiers"]),
             colors: colors::Colors::load(&v["colors"]),
@@ -290,11 +297,15 @@ impl Preferences {
             model: crate::saber_settings::Settings::from_value(&v["saberSettings"]),
             trail_override: v["trailOverride"] == true,
             levels: v["songFolder"].as_str().map(PathBuf::from),
-            saber_file: v["saberFile"].as_str().map(PathBuf::from),
-            hsv_file: v["hsvFile"].as_str().map(PathBuf::from),
+            saber_file: v["saberFile"].as_str().map(crate::library::beside),
+            hsv_file: v["hsvFile"].as_str().map(crate::library::beside),
+            saber_folder: folder("saberFolder"),
+            hsv_folder: folder("hsvFolder"),
         }
     }
     fn to_value(&mut self) -> Value {
+        let local =
+            |p: &Option<PathBuf>| p.as_deref().map(|p| crate::library::portable(p).to_owned());
         let s = &self.sound;
         self.outputs[self.output_key] = Value::String(route_label(s).to_owned());
         serde_json::json!({"music":s.volume,"hits":s.hit_volume,"sound":s.hit_sound.name(),"mirror":self.mirror,
@@ -306,7 +317,7 @@ impl Preferences {
             "noteSize":self.note_size,"jumpUnit":if self.jump_meters { "m" } else { "ms" },
             "reactionTimeMs":self.jump_value.filter(|_| !self.jump_meters),
             "jumpDistanceM":self.jump_value.filter(|_| self.jump_meters),"msaa":self.samples,"songSort":self.order.map(|v|SORTS[v.0]),"descending":self.order.map(|v|v.1),
-            "trailOverride":self.trail_override,"songFolder":self.levels,"saberFile":self.saber_file,"hsvFile":self.hsv_file,"saberSettings":self.model.to_value()})
+            "trailOverride":self.trail_override,"songFolder":self.levels,"saberFile":local(&self.saber_file),"hsvFile":local(&self.hsv_file),"saberFolder":local(&self.saber_folder),"hsvFolder":local(&self.hsv_folder),"saberSettings":self.model.to_value()})
     }
     fn save(&mut self) -> Result<()> {
         if cfg!(test) {
@@ -319,6 +330,23 @@ impl Preferences {
         fs::rename(tmp, file)?;
         Ok(())
     }
+}
+#[test]
+fn equipment_folders_survive_saving_and_paths_beside_the_game_stay_relative() {
+    let saved = serde_json::json!({
+        "saberFile": r"CustomSabers\A.saber", "hsvFile": "",
+        "saberFolder": r"D:\Sabers", "hsvFolder": " "
+    });
+    let mut p = Preferences::from_value(false, saved);
+    assert!(p.saber_file.as_ref().unwrap().is_absolute());
+    assert_eq!(p.saber_folder, Some(PathBuf::from(r"D:\Sabers")));
+    assert_eq!(p.hsv_file, Some(PathBuf::new()));
+    assert_eq!(p.hsv_folder, None);
+    let v = p.to_value();
+    assert_eq!(v["saberFile"], r"CustomSabers\A.saber");
+    assert_eq!(v["hsvFile"], "");
+    assert_eq!(v["saberFolder"], r"D:\Sabers");
+    assert!(v["hsvFolder"].is_null());
 }
 #[test]
 fn reaction_time_survives_restart_and_accounts_for_song_speed() {
