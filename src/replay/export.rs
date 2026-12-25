@@ -139,9 +139,6 @@ pub fn encode(
         bounded(frame.t, -MAX_TIME, MAX_TIME, "frame time")?;
         bounded(frame.dt, 0.0, 60.0, "frame delta time")?;
         bounded(frame.pause, 0.0, MAX_TIME, "frame pause")?;
-        if frame.dt > 0.0 {
-            ensure!(1.0 / frame.dt <= 10_000.0, "frame rate exceeds BSOR limits");
-        }
         validate_pose(frame.head, "head pose")?;
         for pose in frame.hands.into_iter().flatten() {
             validate_pose(pose, "hand pose")?;
@@ -802,6 +799,24 @@ mod tests {
         if let Some(file) = std::env::var_os("PULSECUT_EXPORT_FIXTURE") {
             std::fs::write(file, &bytes).unwrap();
         }
+    }
+
+    #[test]
+    fn keeps_frames_shorter_than_a_tenth_of_a_millisecond() {
+        // BeatLeader's recorder has no upper limit for the frame rate, so one
+        // very short frame must not stop the whole export.
+        let frames = [(1., 0.01), (1.00005, 0.00005), (1.01, 0.00995)].map(|(t, dt)| Frame {
+            t,
+            dt,
+            ..Frame::default()
+        });
+        let bytes = encode(&meta(), &frames, &[note(30_000_000, 2)], &[], &[]).unwrap();
+        let (_, motion) = bsor::from_bytes(&bytes).unwrap();
+        assert_eq!(motion.frames[1].fps, 20_000);
+        // Files without exact frame times play back with the recorded rate.
+        assert_eq!(motion.frames[1].elapsed(&mut 1., 1.), 1. / 20_000.);
+        let viewer = crate::replay::Movie::bl(&bytes).unwrap();
+        assert_eq!(viewer.frames[1].dt, frames[1].dt);
     }
 
     #[test]
