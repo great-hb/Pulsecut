@@ -54,7 +54,7 @@ impl Frame {
     pub fn elapsed(&self, previous: &mut f32, rate: f32) -> f32 {
         let elapsed = (self.time - *previous).max(0.) / rate;
         *previous = previous.max(self.time);
-        if elapsed > 0. && (1..=10000).contains(&self.fps) {
+        if elapsed > 0. && self.fps > 0 {
             1. / self.fps as f32
         } else {
             elapsed
