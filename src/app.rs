@@ -63,7 +63,18 @@ enum Track {
     Practice,
     Bpm,
     Njs,
+    Jump,
     Replay,
+}
+/// A slider held by the pointer.
+#[derive(Clone, Copy)]
+struct Slider {
+    track: Track,
+    page: Page,
+    x: f32,
+    width: f32,
+    /// It changed a setting that is not in the settings file yet.
+    unsaved: bool,
 }
 #[derive(Clone, Copy)]
 enum Action {
@@ -281,7 +292,7 @@ pub struct App {
     lanes: Option<lanes::Lanes>,
     lanes_frame: bool,
     skip_ready: bool,
-    slider: Option<Track>,
+    slider: Option<Slider>,
     offset: i32,
     cam: Camera,
     smooth: u8,
@@ -1506,6 +1517,7 @@ impl App {
                         self.apply_setting(Setting::PracticeRate(0, Some(fraction)))
                     }
                     self::Track::Njs => self.apply_setting(Setting::PracticeNjs(0, Some(fraction))),
+                    self::Track::Jump => self.apply_setting(Setting::JumpSlide(fraction)),
                     self::Track::Replay => {
                         if let Some(m) = &self.movie {
                             if let Err(e) = self.seek_movie(m.end() * fraction) {
@@ -2549,11 +2561,13 @@ impl App {
             };
         }
         let mut targets = [None; 2];
-        let hover = self.menu(pointer, points, &mut targets);
+        let rays = if vr { points } else { [Some(pointer), None] };
+        let hover = self.menu(pointer, rays, &mut targets);
         self.warm_hovered_song(hover);
         // Repeat only the original adjustment on the same hand.
         // Moving off the target or opening another panel cancels the hold.
         let hand = self.pointer_hand;
+        let slot = if vr { hand } else { 0 };
         let repeatable = matches!(
             hover,
             Action::Adjust(browser::Adjust::Value(..))
@@ -2566,7 +2580,7 @@ impl App {
                     Setting::Music(_)
                         | Setting::Hits(_)
                         | Setting::NoteSize(-1 | 1)
-                        | Setting::ReactionTime(-1 | 1)
+                        | Setting::JumpStep(_)
                         | Setting::Floor(-1 | 1)
                 )
         );
@@ -2577,31 +2591,35 @@ impl App {
             unsafe { GetForegroundWindow() == w.hwnd && GetAsyncKeyState(VK_LBUTTON) < 0 }
         };
         if clicked && !back {
-            self.slider = match hover {
+            self.release_slider();
+            if let (
                 Action::Track(
-                    k @ (Track::Practice | Track::Njs | Track::Bpm | Track::Catalog(_)),
+                    track @ (Track::Practice
+                    | Track::Njs
+                    | Track::Bpm
+                    | Track::Jump
+                    | Track::Catalog(_)),
                     _,
-                ) => Some(k),
-                _ => None,
-            };
-        } else if !held || back {
-            self.slider = None
-        } else if let Some(Track::Catalog(i)) = self.slider {
-            if self.discover.open && pointer.0 > -900. {
-                let (x, w) = if self.discover.quick_filters() {
-                    (-349., 364.)
-                } else if i <= 17 {
-                    (599., 205.)
-                } else {
-                    (1267., 205.)
-                };
-                action = Action::Track(Track::Catalog(i), ((pointer.0 - x) / w).clamp(0., 1.));
+                ),
+                Some([x, _, width, _]),
+            ) = (hover, targets[slot])
+            {
+                self.slider = Some(Slider {
+                    track,
+                    page: self.page,
+                    x,
+                    width,
+                    unsaved: false,
+                });
             }
-        } else if self.page != Page::Options {
-            self.slider = None
-        } else if let Some(k) = self.slider {
-            if pointer.0 > -900. {
-                action = Action::Track(k, ((pointer.0 - 65.) / 590.).clamp(0., 1.));
+        } else if !held || back {
+            self.release_slider();
+        } else if let Some(s) = self.slider {
+            let hidden = matches!(s.track, Track::Catalog(_)) && !self.discover.open;
+            if hidden || s.page != self.page {
+                self.release_slider();
+            } else if let Some((x, _)) = rays[slot] {
+                action = Action::Track(s.track, ((x - s.x) / s.width).clamp(0., 1.));
             }
         }
         if clicked && !back {
@@ -3467,7 +3485,7 @@ fn desktop_session() -> Result<()> {
         r#"{"colorNotes":[{"b":2.1,"x":1,"y":0,"c":0,"d":1},{"b":2.2,"x":2,"y":1,"c":1,"d":0},{"b":2.4,"x":3,"y":0,"c":1,"d":6},{"b":2.5,"x":0,"y":1,"c":0,"d":2}]}"#,
     )?;
     a.chart = Some(map::load(&a.songs[0], 0)?);
-    a.apply_setting(Setting::AccDot(0));
+    a.apply_setting(Setting::AccDotOn);
     let arrows = walls(&mut a, "acc-arrow-off")?;
     for points in [15, 14, 12] {
         a.apply_setting(Setting::AccDot(points));
@@ -3483,7 +3501,7 @@ fn desktop_session() -> Result<()> {
         walls(&mut a, name)?;
     }
     a.prefs.mods.vision = 0;
-    a.apply_setting(Setting::AccDot(0));
+    a.apply_setting(Setting::AccDotOn);
     // Name the reason a chart cannot be played on the song screen.
     a.game = None;
     a.page = Page::Library;
@@ -4029,17 +4047,22 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     assert!(!a.draw.arrow_glow);
     assert_eq!(a.draw.wall_color, [1.; 4]);
     assert!(a.draw.fill_walls && a.draw.scheme == Some(scheme));
-    aim(a, 1, -661., 570., true);
-    aim(a, 1, -661., 570., true);
-    aim(a, 1, -385., 570., true);
-    assert!(a.draw.accuracy_outline);
-    aim(a, 1, -385., 570., true);
-    assert!(!a.draw.accuracy_outline);
+    aim(a, 1, -738., 570., true);
     assert_eq!(a.draw.accuracy_dot, Some(crate::game::accuracy_radius(11)));
+    aim(a, 1, -284., 570., true);
+    assert!(a.draw.accuracy_outline);
+    aim(a, 1, -284., 570., true);
+    assert!(!a.draw.accuracy_outline);
     aim(a, 1, -1000., 85., false);
     left_panel(a, "colors")?;
-    aim(a, 1, -800., 570., true);
-    aim(a, 1, -800., 570., true);
+    // One press turns the dot off or on, and its score stays.
+    aim(a, 1, -980., 570., true);
+    assert!(a.draw.accuracy_dot.is_none());
+    aim(a, 1, -1000., 85., false);
+    left_panel(a, "colors-dot-off")?;
+    aim(a, 1, -980., 570., true);
+    assert_eq!(a.draw.accuracy_dot, Some(crate::game::accuracy_radius(11)));
+    aim(a, 1, -980., 570., true);
     assert!(a.draw.accuracy_dot.is_none());
     aim(a, 0, -550., 337., true);
     assert!((a.draw.wall_color[0] - 0.5).abs() < 0.01);
@@ -4051,51 +4074,72 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     aim(a, 0, -1009., 125., true);
     assert!(!a.draw.fill_walls && a.draw.wall_color == [1.; 4]);
     aim(a, 0, -817., 49., true);
-    aim(a, 1, -357., 357., true);
+    aim(a, 1, -357., 295., true);
     assert!((a.draw.note_scale - 1.05).abs() < 0.001);
-    aim(a, 0, -850., 380., false);
+    aim(a, 0, -850., 295., false);
     left_panel(a, "note-size")?;
-    aim(a, 1, -235., 356., true);
+    aim(a, 1, -235., 295., true);
     assert_eq!(a.draw.note_scale, 1.);
     let njs = a.chart.as_ref().unwrap().speed;
-    let initial =
-        (1000. * a.chart.as_ref().unwrap().wall_jump(njs) / a.prefs.mods.rate()).round() as i32;
-    aim(a, 1, -357., 525., true);
-    assert_eq!(a.prefs.jump_value, Some((initial + 5) as f32));
-    assert_eq!(a.chart.as_ref().unwrap().speed, njs);
-    let ms = a.prefs.jump_value.unwrap();
-    assert!(
-        (1000. * a.chart.as_ref().unwrap().wall_jump(njs) / a.prefs.mods.rate() - ms).abs() < 0.001
-    );
-    aim(a, 0, -850., 520., false);
-    left_panel(a, "jump-distance")?;
-    aim(a, 1, -235., 525., true);
-    assert!(a.prefs.jump_value.is_none());
-    aim(a, 1, -710., 525., true);
-    assert!(a.prefs.jump_meters && a.prefs.jump_value.is_none());
-    let distance = 2. * njs * a.chart.as_ref().unwrap().wall_jump(njs);
-    aim(a, 1, -357., 525., true);
-    assert!((a.prefs.jump_value.unwrap() - distance - 0.1).abs() < 0.001);
-    let half = a.chart.as_ref().unwrap().wall_jump(njs);
-    aim(a, 0, -850., 520., false);
-    left_panel(a, "jump-meters")?;
-    aim(a, 1, -795., 525., true);
+    let rate = a.prefs.mods.rate();
+    let ms = 1000. * a.chart.as_ref().unwrap().wall_jump(njs) / rate;
+    aim(a, 0, -1000., 85., false);
+    left_panel(a, "jump-auto")?;
+    // Selecting a number keeps it, and Auto turns off.
+    aim(a, 1, -390., 459., true);
     assert!(!a.prefs.jump_meters);
-    assert!((a.chart.as_ref().unwrap().wall_jump(njs) - half).abs() < 1e-5);
-    aim(a, 1, -235., 525., true);
-    aim(a, 1, -812., 454., true);
+    assert_eq!(a.prefs.jump_value, Some(ms.round()));
+    aim(a, 1, -391., 527., true);
+    let next = ((ms.round() / 5.).floor() + 1.) * 5.;
+    assert_eq!(a.prefs.jump_value, Some(next));
+    let drag = |a: &mut App, x, y, click| {
+        let mut ctl = Control::default();
+        ctl.select[1] = click;
+        ctl.held[1] = true;
+        ctl.grips = [point(a, 1150., -55.), point(a, x, y)];
+        a.update(w, [point(a, 10., -110.); 2], Pose::default(), ctl);
+    };
+    // The rays land a few pixels off, at most one step of the slider.
+    let near = |a: &App, ms: f32| {
+        let value = a.prefs.jump_value.unwrap();
+        value % 10. == 0. && (value - ms).abs() <= 10.
+    };
+    drag(a, -871., 527., true);
+    assert!(near(a, 450.));
+    // The slider follows the ray outside its own bounds until the trigger is released.
+    drag(a, -300., 600., false);
+    assert_eq!(a.prefs.jump_value, Some(1200.));
+    drag(a, -787., 480., false);
+    assert!(near(a, 600.));
+    assert!(a.slider.is_some_and(|s| s.unsaved));
+    aim(a, 1, -1000., 85., false);
+    assert!(a.slider.is_none());
+    left_panel(a, "jump-distance")?;
+    let half = a.prefs.jump_half(rate, njs, None).unwrap();
+    aim(a, 1, -871., 459., true);
+    assert!(a.prefs.jump_meters);
+    assert!((a.prefs.jump_half(rate, njs, None).unwrap() - half).abs() < 1e-5);
+    aim(a, 1, -1000., 85., false);
+    left_panel(a, "jump-meters")?;
+    aim(a, 1, -249., 527., true);
+    assert!(a.prefs.jump_value.is_none());
+    aim(a, 1, -249., 527., true);
+    assert!((a.prefs.jump_half(rate, njs, None).unwrap() - half).abs() < 1e-5);
+    aim(a, 1, -249., 527., true);
+    assert!(a.prefs.jump_value.is_none());
+    aim(a, 1, -812., 365., true);
     assert!(!a.prefs.haptics);
-    aim(a, 0, -812., 454., true);
+    aim(a, 0, -812., 365., true);
     assert!(a
         .feedback
         .take()
         .iter()
         .all(|p| p.is_some_and(|v| v.strength > 0.)));
-    aim(a, 0, -860., 241., true);
+    aim(a, 0, -860., 202., true);
     assert!(a.page == Page::Equipment(Equipment::Hsv));
     back(a);
     assert!(a.page == Page::Library);
-    aim(a, 0, -860., 143., true);
+    aim(a, 0, -860., 128., true);
     assert!(a.page == Page::Controllers);
     aim(a, 1, 12., 85., false);
     a.desktop(w);

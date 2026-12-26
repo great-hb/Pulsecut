@@ -72,9 +72,6 @@ impl Discover {
         self.open
             .then_some(if self.panel == 1 { 560. } else { 1140. })
     }
-    pub(in crate::app) fn quick_filters(&self) -> bool {
-        self.open && self.panel == 0
-    }
     fn position(&mut self, top: f32) {
         self.top = top.clamp(0., self.rows.len().saturating_sub(SIZE) as f32);
         if self.start != self.top.floor() as usize {

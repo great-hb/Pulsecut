@@ -34,7 +34,8 @@ pub(in crate::app) struct Colors {
     custom: [Option<Rgb>; 3],
     fill: bool,
     glow: bool,
-    /// Accuracy points covered by the dot, from 10 to 15. Zero keeps the normal dot.
+    acc_on: bool,
+    /// Accuracy points covered by the dot, from 10 to 15. Kept while the dot is off.
     acc_dot: u8,
     acc_outline: bool,
     pub(super) target: usize,
@@ -42,21 +43,26 @@ pub(in crate::app) struct Colors {
 
 impl Colors {
     pub(super) fn load(v: &Value) -> Self {
+        let points = |key: &str| {
+            v[key]
+                .as_u64()
+                .filter(|v| (10..=15).contains(v))
+                .map(|v| v as u8)
+        };
         Self {
             profile: crate::library::hand_colors(),
             custom: std::array::from_fn(|i| serde_json::from_value(v["rgb"][i].clone()).ok()),
             fill: v["fillWalls"] == true,
             glow: v["arrowGlow"] != false,
-            acc_dot: v["accDot"]
-                .as_u64()
-                .filter(|v| (10..=15).contains(v))
-                .unwrap_or(0) as u8,
+            acc_on: points("accDot").is_some(),
+            acc_dot: points("accDot").or(points("accDotScore")).unwrap_or(15),
             acc_outline: v["accDotOutline"] == true,
             target: 0,
         }
     }
     pub(super) fn value(&self) -> Value {
-        json!({"rgb": self.custom, "fillWalls": self.fill, "arrowGlow": self.glow, "accDot": self.acc_dot, "accDotOutline": self.acc_outline})
+        let dot = if self.acc_on { self.acc_dot } else { 0 };
+        json!({"rgb": self.custom, "fillWalls": self.fill, "arrowGlow": self.glow, "accDot": dot, "accDotScore": self.acc_dot, "accDotOutline": self.acc_outline})
     }
     fn defaults(&self) -> Palette {
         let hands = self
@@ -81,7 +87,9 @@ impl Colors {
         d.fill_walls = self.fill;
         d.arrow_glow = self.glow;
         d.accuracy_outline = self.acc_outline;
-        d.accuracy_dot = (self.acc_dot > 0).then(|| crate::game::accuracy_radius(self.acc_dot));
+        d.accuracy_dot = self
+            .acc_on
+            .then(|| crate::game::accuracy_radius(self.acc_dot));
     }
     pub(super) fn change(&mut self, change: Setting) {
         use Setting::*;
@@ -101,7 +109,11 @@ impl Colors {
             }
             FillWalls => self.fill ^= true,
             ArrowGlow => self.glow ^= true,
-            AccDot(points) => self.acc_dot = points,
+            AccDotOn => self.acc_on ^= true,
+            AccDot(points) => {
+                self.acc_on = true;
+                self.acc_dot = points;
+            }
             AccDotOutline => self.acc_outline ^= true,
             _ => unreachable!(),
         }
@@ -223,47 +235,32 @@ impl Colors {
             self.glow,
             Set(ArrowGlow),
         );
-        // Off, then 110 up to 115. The dot shrinks as the score goes up.
-        round(d, left, 546., 469., 48., 12., -0.009, SLAB);
-        line(d, left + 19., 557., 25., 240., WHITE, "Acc dot score");
-        let lower = match self.acc_dot {
-            0 | 10 => 0,
-            n => n - 1,
-        };
-        let higher = match self.acc_dot {
-            0 => 10,
-            n => (n + 1).min(15),
-        };
-        b(
-            d,
-            left + 270.,
-            546.,
-            60.,
-            48.,
-            "−",
-            false,
-            Set(AccDot(lower)),
-        );
-        let label = match self.acc_dot {
-            0 => "Off".to_string(),
-            n => (100 + n as u32).to_string(),
-        };
-        mid(d, left + 334., 557., 24., 71., WHITE, &label);
-        b(
-            d,
-            left + 409.,
-            546.,
-            60.,
-            48.,
-            "+",
-            false,
-            Set(AccDot(higher)),
-        );
         toggle(
             d,
             b,
-            [right, 546., 469., 48.],
-            "Acc dot outline",
+            [left, 546., 252., 48.],
+            "Acc dot",
+            self.acc_on,
+            Set(AccDotOn),
+        );
+        // The dot shrinks as the score goes up.
+        for points in 10..=15 {
+            b(
+                d,
+                left + 266. + (points - 10) as f32 * 70.,
+                546.,
+                64.,
+                48.,
+                &(100 + points as u32).to_string(),
+                self.acc_on && points == self.acc_dot,
+                Set(AccDot(points)),
+            );
+        }
+        toggle(
+            d,
+            b,
+            [left + 694., 546., 256., 48.],
+            "Dot outline",
             self.acc_outline,
             Set(AccDotOutline),
         );
@@ -281,15 +278,23 @@ impl Colors {
 }
 
 #[test]
-fn acc_dot_defaults_off_and_survives_restart() {
+fn acc_dot_defaults_off_and_keeps_its_score_while_off() {
+    let shown = |c: &Colors| (c.acc_on, c.acc_dot);
     let mut colors = Colors::load(&json!({}));
-    assert_eq!(colors.acc_dot, 0);
+    assert_eq!(shown(&colors), (false, 15));
     assert!(!colors.acc_outline);
     colors.change(Setting::AccDotOutline);
     colors.change(Setting::AccDot(14));
-    assert!(Colors::load(&colors.value()).acc_outline);
-    assert_eq!(Colors::load(&colors.value()).acc_dot, 14);
-    assert_eq!(Colors::load(&json!({"accDot": 900})).acc_dot, 0);
+    let mut colors = Colors::load(&colors.value());
+    assert!(colors.acc_outline);
+    assert_eq!(shown(&colors), (true, 14));
+    colors.change(Setting::AccDotOn);
+    assert_eq!(colors.value()["accDot"], 0);
+    let mut colors = Colors::load(&colors.value());
+    assert_eq!(shown(&colors), (false, 14));
+    colors.change(Setting::AccDotOn);
+    assert_eq!(shown(&colors), (true, 14));
+    assert_eq!(shown(&Colors::load(&json!({"accDot": 900}))), (false, 15));
 }
 #[test]
 fn arrow_glow_defaults_on_and_survives_restart() {

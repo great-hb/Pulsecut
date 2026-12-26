@@ -1077,20 +1077,20 @@ impl App {
                         Action::Equipment(Equipment::Hsv),
                     ),
                 ] {
-                    let y = 111. + i as f32 * 87.;
-                    b(d, left, y, LW, 74., "", false, a);
-                    line(d, left + 22., y + 19., 27., 395., WHITE, title);
+                    let y = 96. + i as f32 * 74.;
+                    b(d, left, y, LW, 64., "", false, a);
+                    line(d, left + 22., y + 17., 27., 395., WHITE, title);
                     let shown = fit(d, value, 24., 440.);
                     let w = d.measure(&shown, 24.);
-                    line(d, left + LW - w - 67., y + 21., 24., w + 4., GREEN, &shown);
-                    Icon::Right.draw(d, left + LW - 31., y + 37., 29., MUTED);
+                    line(d, left + LW - w - 67., y + 19., 24., w + 4., GREEN, &shown);
+                    Icon::Right.draw(d, left + LW - 31., y + 32., 29., MUTED);
                 }
-                rect(d, left, 297., LW, 2., 0., EDGE);
-                options::note_size_row(d, b, left, 332., LW, p.note_size);
+                rect(d, left, 251., LW, 2., 0., EDGE);
+                options::note_size_row(d, b, left, 268., LW, p.note_size);
                 toggle(
                     d,
                     b,
-                    [left, 405., 644., 73.],
+                    [left, 333., 644., 64.],
                     "Controller haptics",
                     p.haptics,
                     Action::Set(Setting::Haptics),
@@ -1098,9 +1098,9 @@ impl App {
                 b(
                     d,
                     left + 658.,
-                    405.,
+                    333.,
                     292.,
-                    73.,
+                    64.,
                     "Test",
                     false,
                     if p.haptics {
@@ -1109,7 +1109,11 @@ impl App {
                         Action::None
                     },
                 );
-                options::reaction_row(d, b, left, LW, self.chart.as_ref(), p);
+                rect(d, left, 414., LW, 2., 0., EDGE);
+                let song = self.filter.get(self.sel).map(|&i| &self.songs[i]);
+                let (profile, rate) = (self.placement.0, p.mods.rate());
+                let jump = song.and_then(|s| options::Jump::of(s, self.diff, profile, rate));
+                options::jump_rows(d, b, left, 431., jump, p);
                 rect(d, left, 573., LW, 2., 0., EDGE);
                 toggle(
                     d,
@@ -1121,7 +1125,6 @@ impl App {
                 );
                 let rules = format!("{} rules", crate::map::lanes::NEWER);
                 let area = [left + 321., 590., 308., 76.];
-                let song = self.filter.get(self.sel).map(|&i| &self.songs[i]);
                 if song.is_some_and(|s| s.needs_newer(self.diff)) {
                     locked_toggle(d, b, area, &rules);
                 } else {
