@@ -19,6 +19,7 @@ pub(crate) enum Setting {
     SwapHands,
     FillWalls,
     ArrowGlow,
+    AccDotOn,
     AccDot(u8),
     AccDotOutline,
     Output(i32),
@@ -38,13 +39,56 @@ pub(crate) enum Setting {
     MenuScale(u8),
     AntiAliasing(u8),
     NoteSize(i32),
-    ReactionTime(i32),
+    JumpStep(i32),
+    JumpSlide(f32),
     JumpMeters(bool),
+    JumpAuto,
     StartAt(i32),
     PracticeRate(i32, Option<f32>),
     PracticeNjs(i32, Option<f32>),
     PracticeReset,
     NjsStep,
+}
+/// Slider range in real milliseconds. The buttons reach further.
+const JUMP_SLIDER: [f32; 2] = [200., 1200.];
+/// The jump setting on one difficulty at the chosen song speed.
+#[derive(Clone, Copy)]
+pub(in crate::app) struct Jump {
+    /// Half jump in song seconds without a value of your own.
+    auto: f32,
+    speed: f32,
+    rate: f32,
+}
+impl Jump {
+    /// Needs only the song info, so the setting works before the notes have loaded.
+    pub(in crate::app) fn of(
+        song: &crate::map::Song,
+        index: usize,
+        profile: Option<f32>,
+        rate: f32,
+    ) -> Option<Self> {
+        let diff = song.diffs.get(index)?;
+        let auto = profile
+            .unwrap_or_else(|| crate::map::base_jump(diff.speed, diff.offset, song.bpm) as f32);
+        Some(Self {
+            auto,
+            speed: diff.speed,
+            rate,
+        })
+    }
+    /// Meters or real milliseconds in one song second of half jump.
+    fn unit(self, meters: bool) -> f32 {
+        if meters {
+            2. * self.speed
+        } else {
+            1000. / self.rate
+        }
+    }
+}
+/// The number shown for a jump, in tenths of a meter or whole milliseconds.
+fn tidy_jump(value: f32, meters: bool) -> f32 {
+    let scale = if meters { 10. } else { 1. };
+    (value * scale).round() / scale
 }
 pub(crate) struct Preferences {
     pub(in crate::app) colors: colors::Colors,
@@ -66,7 +110,10 @@ pub(crate) struct Preferences {
     pub menu_scale: u8,
     pub samples: u8,
     pub note_size: i32,
+    /// Fixed jump in the chosen unit. None follows the map.
     pub jump_value: Option<f32>,
+    /// The value to return to when Auto is turned off.
+    jump_last: Option<f32>,
     pub jump_meters: bool,
     pub favorites: BTreeSet<PathBuf>,
     pub board: usize,
@@ -168,22 +215,61 @@ impl Preferences {
             })
             .or(profile)
     }
-    fn displayed_jump(&self, c: &crate::map::Chart, meters: bool) -> f32 {
-        let half = self
-            .jump_half(self.mods.rate(), c.speed, None)
-            .unwrap_or_else(|| c.wall_jump(c.speed));
-        if meters {
-            2. * c.speed * half
-        } else {
-            1000. * half / self.mods.rate()
-        }
+    /// The current jump on this difficulty, in meters or real milliseconds.
+    fn shown_jump(&self, jump: Jump, meters: bool) -> f32 {
+        self.jump_half(jump.rate, jump.speed, None)
+            .unwrap_or(jump.auto)
+            * jump.unit(meters)
     }
-    fn jump_limits(&self, speed: f32) -> (f32, f32, f32) {
-        if self.jump_meters {
-            (0.2 * speed, 10. * speed, 0.1)
-        } else {
-            (100. / self.mods.rate(), 5000. / self.mods.rate(), 5.)
-        }
+    fn change_jump(&mut self, setting: Setting, jump: Jump) {
+        let limited = |value: f32, meters| {
+            let unit = jump.unit(meters);
+            value.clamp(0.1 * unit, 5. * unit)
+        };
+        let meters = self.jump_meters;
+        let value = match setting {
+            Setting::JumpAuto => {
+                if self.jump_value.is_some() {
+                    self.jump_last = self.jump_value.take();
+                    return;
+                }
+                self.jump_last
+                    .unwrap_or_else(|| tidy_jump(self.shown_jump(jump, meters), meters))
+            }
+            Setting::JumpMeters(meters) => {
+                let value = self.shown_jump(jump, meters);
+                let fixed = self.jump_value.is_some();
+                if fixed && meters == self.jump_meters {
+                    return;
+                }
+                self.jump_meters = meters;
+                // Converting without rounding brings back the same number later.
+                if fixed {
+                    value
+                } else {
+                    tidy_jump(value, meters)
+                }
+            }
+            Setting::JumpStep(step) => {
+                let (scale, size) = if meters { (10., 1) } else { (1., 5) };
+                let shown = (self.shown_jump(jump, meters) * scale).round() as i32;
+                let next = if step > 0 {
+                    shown.div_euclid(size) + 1
+                } else {
+                    (shown - 1).div_euclid(size)
+                };
+                limited((next * size) as f32 / scale, meters)
+            }
+            Setting::JumpSlide(position) => {
+                let size = if meters { 0.5 } else { 10. };
+                let ms = JUMP_SLIDER[0] + position * (JUMP_SLIDER[1] - JUMP_SLIDER[0]);
+                let value = ms / jump.unit(false) * jump.unit(meters);
+                limited((value / size).round() * size, meters)
+            }
+            _ => unreachable!(),
+        };
+        self.jump_value = Some(value);
+        self.jump_last = None;
     }
 
     pub(crate) fn load(vr: bool) -> Self {
@@ -231,6 +317,16 @@ impl Preferences {
             sound.hit_sound = hit;
         }
         let jump_meters = v["jumpUnit"] == "m";
+        let jump = |key: &str| {
+            v[key].as_f64().map(|x| x as f32).filter(|x| {
+                if jump_meters {
+                    x.is_finite() && *x > 0.
+                } else {
+                    // Converting the 0.1–5 song-second limits at SF and SS can extend the range.
+                    ((100.0_f32 / 1.5).floor()..=(5000.0_f32 / 0.85).ceil()).contains(x)
+                }
+            })
+        };
         let folder = |key: &str| {
             let path = v[key].as_str().filter(|p| !p.trim().is_empty())?;
             Some(crate::library::beside(path))
@@ -253,21 +349,12 @@ impl Preferences {
                 _ => 2,
             },
             jump_meters,
-            jump_value: v[if jump_meters {
+            jump_value: jump(if jump_meters {
                 "jumpDistanceM"
             } else {
                 "reactionTimeMs"
-            }]
-            .as_f64()
-            .map(|x| x as f32)
-            .filter(|x| {
-                if jump_meters {
-                    x.is_finite() && *x > 0.
-                } else {
-                    // Converting the 0.1–5 song-second limits at SF and SS can extend the range.
-                    ((100.0_f32 / 1.5).floor()..=(5000.0_f32 / 0.85).ceil()).contains(x)
-                }
             }),
+            jump_last: jump("jumpLast"),
             note_size: v["noteSize"].as_i64().unwrap_or(100).clamp(50, 150) as i32,
             menu_scale: match v["menuScale"].as_u64() {
                 Some(115) => 115,
@@ -316,7 +403,7 @@ impl Preferences {
             "outputs":self.outputs,"trails":self.trails,"haptics":self.haptics,"leftHanded":self.left_handed,"newerRules":self.newer,"previews":self.previews,"favorites":self.favorites,"board":self.board,"menuScale":self.menu_scale,
             "noteSize":self.note_size,"jumpUnit":if self.jump_meters { "m" } else { "ms" },
             "reactionTimeMs":self.jump_value.filter(|_| !self.jump_meters),
-            "jumpDistanceM":self.jump_value.filter(|_| self.jump_meters),"msaa":self.samples,"songSort":self.order.map(|v|SORTS[v.0]),"descending":self.order.map(|v|v.1),
+            "jumpDistanceM":self.jump_value.filter(|_| self.jump_meters),"jumpLast":self.jump_last,"msaa":self.samples,"songSort":self.order.map(|v|SORTS[v.0]),"descending":self.order.map(|v|v.1),
             "trailOverride":self.trail_override,"songFolder":self.levels,"saberFile":local(&self.saber_file),"hsvFile":local(&self.hsv_file),"saberFolder":local(&self.saber_folder),"hsvFolder":local(&self.hsv_folder),"saberSettings":self.model.to_value()})
     }
     fn save(&mut self) -> Result<()> {
@@ -371,6 +458,51 @@ fn meter_override_tracks_chart_speed_and_ignores_song_rate() {
     }
 }
 #[test]
+fn jump_changes_give_round_numbers_and_auto_returns_the_last_value() {
+    let jump = Jump {
+        auto: 0.6043,
+        speed: 18.,
+        rate: 1.,
+    };
+    let mut p = Preferences::from_value(false, Value::Null);
+    let near = |p: &Preferences, value: f32| (p.jump_value.unwrap() - value).abs() < 1e-3;
+    // Selecting a number keeps what it shows.
+    p.change_jump(Setting::JumpMeters(false), jump);
+    assert_eq!(p.jump_value, Some(604.));
+    p.change_jump(Setting::JumpStep(1), jump);
+    assert_eq!(p.jump_value, Some(605.));
+    // The other unit describes the same jump, there and back.
+    p.change_jump(Setting::JumpMeters(true), jump);
+    assert!(p.jump_meters && near(&p, 21.78));
+    p.change_jump(Setting::JumpMeters(false), jump);
+    assert!(!p.jump_meters && near(&p, 605.));
+    p.change_jump(Setting::JumpStep(-1), jump);
+    assert_eq!(p.jump_value, Some(600.));
+    p.change_jump(Setting::JumpSlide(0.4567), jump);
+    assert_eq!(p.jump_value, Some(660.));
+    p.change_jump(Setting::JumpMeters(true), jump);
+    p.change_jump(Setting::JumpStep(1), jump);
+    assert_eq!(p.jump_value, Some(23.9));
+    p.change_jump(Setting::JumpSlide(0.5), jump);
+    assert_eq!(p.jump_value, Some(25.));
+    // Auto remembers the value and its unit through a restart.
+    p.change_jump(Setting::JumpAuto, jump);
+    assert_eq!(p.jump_half(1., 18., None), None);
+    let mut p = Preferences::from_value(true, p.to_value());
+    assert_eq!(p.jump_value, None);
+    assert_eq!(p.shown_jump(jump, false).round(), 604.);
+    p.change_jump(Setting::JumpAuto, jump);
+    assert_eq!((p.jump_meters, p.jump_value), (true, Some(25.)));
+    // Buttons go past the slider and stop at the supported limits.
+    p.change_jump(Setting::JumpMeters(false), jump);
+    for (step, limit) in [(1, 5000.), (-1, 100.)] {
+        for _ in 0..1000 {
+            p.change_jump(Setting::JumpStep(step), jump);
+        }
+        assert_eq!(p.jump_value, Some(limit));
+    }
+}
+#[test]
 fn gameplay_modifiers_survive_a_relaunch_and_reset_without_autoplay() {
     let mut prefs = Preferences::from_value(
         true,
@@ -419,7 +551,18 @@ fn mirror_survives_relaunch_and_desktop_changes() {
     assert!(!Preferences::from_value(true, reopened.to_value()).mirror);
 }
 impl App {
+    /// Let go of a slider and save what it changed.
+    pub(in crate::app) fn release_slider(&mut self) {
+        if self.slider.take().is_some_and(|s| s.unsaved) {
+            self.save_prefs();
+        }
+    }
     pub(in crate::app) fn save_prefs(&mut self) {
+        // A held slider changes every frame, so its file is written on release.
+        if let Some(slider) = &mut self.slider {
+            slider.unsaved = true;
+            return;
+        }
         if let Err(e) = self.prefs.save() {
             self.error = format!("Could not save settings. {e}");
         }
@@ -478,7 +621,7 @@ impl App {
         self.preview_audio = None;
         self.preview_pending = false;
         self.preview_after = None;
-        self.slider = None;
+        self.release_slider();
         self.page = Page::Paused;
     }
     /// Start time, playback rate and note speed for the chosen practice settings.
@@ -569,8 +712,8 @@ impl App {
                 self.prefs.colors.target = index;
                 return;
             }
-            Preset(_) | Swatch(_) | Channel(..) | SwapHands | FillWalls | ArrowGlow | AccDot(_)
-            | AccDotOutline => {
+            Preset(_) | Swatch(_) | Channel(..) | SwapHands | FillWalls | ArrowGlow | AccDotOn
+            | AccDot(_) | AccDotOutline => {
                 let old = self.draw.scheme;
                 self.prefs.colors.change(setting);
                 self.prefs.colors.apply(&mut self.draw);
@@ -583,34 +726,14 @@ impl App {
                 self.save_prefs();
                 return;
             }
-            ReactionTime(_) | JumpMeters(_) => {
-                let Some(c) = &self.chart else { return };
-                let p = &mut self.prefs;
-                match setting {
-                    JumpMeters(meters) => {
-                        if meters == p.jump_meters {
-                            return;
-                        }
-                        p.jump_value = p.jump_value.map(|_| p.displayed_jump(c, meters));
-                        p.jump_meters = meters;
-                    }
-                    ReactionTime(0) => p.jump_value = None,
-                    ReactionTime(step) => {
-                        let (min, max, increment) = p.jump_limits(c.speed);
-                        let value = p.displayed_jump(c, p.jump_meters);
-                        let scale = if p.jump_meters { 1000. } else { 1. };
-                        let next = ((value + step as f32 * increment) * scale).round() / scale;
-                        p.jump_value = Some(next.clamp(min, max));
-                    }
-                    _ => unreachable!(),
+            JumpStep(_) | JumpSlide(_) | JumpMeters(_) | JumpAuto => {
+                let rate = self.prefs.mods.rate();
+                let song = self.filter.get(self.sel).map(|&i| &self.songs[i]);
+                let jump = song.and_then(|s| Jump::of(s, self.diff, self.placement.0, rate));
+                if let Some(jump) = jump {
+                    self.prefs.change_jump(setting, jump);
+                    self.save_prefs();
                 }
-                if let Some(c) = &mut self.chart {
-                    let half =
-                        self.prefs
-                            .jump_half(self.prefs.mods.rate(), c.speed, self.placement.0);
-                    c.place(half, |_| self.placement.1);
-                }
-                self.save_prefs();
                 return;
             }
             NoteSize(step) => {
@@ -767,94 +890,66 @@ impl App {
     }
 }
 
-pub(super) fn reaction_row(
+/// Both jump values and one slider. The highlighted value stays the same on every map.
+pub(super) fn jump_rows(
     d: &mut Draw,
     b: &mut Button<'_>,
     x: f32,
-    w: f32,
-    chart: Option<&crate::map::Chart>,
+    y: f32,
+    jump: Option<Jump>,
     prefs: &Preferences,
 ) {
-    let right = x + w;
-    let y = 499.;
-    let meters = prefs.jump_meters;
-    round(d, x, y, w, 55., 12., -0.009, SLAB);
-    line(
-        d,
-        x + 18.,
-        y + 11.,
-        23.,
-        240.,
-        WHITE,
-        if meters {
-            "Jump distance (JD)"
+    let fixed = prefs.jump_value.is_some();
+    let set = |setting| match jump {
+        Some(_) => Action::Set(setting),
+        None => Action::None,
+    };
+    for (x, title, meters) in [
+        (x, "Jump distance (JD)", true),
+        (x + 481., "Reaction time (JD)", false),
+    ] {
+        let active = fixed && prefs.jump_meters == meters;
+        let press = set(Setting::JumpMeters(meters));
+        b(d, x, y, 469., 57., "", active, press);
+        let tint = if active { WHITE } else { MUTED };
+        line(d, x + 19., y + 16., 23., 270., tint, title);
+        let Some(jump) = jump else { continue };
+        let value = tidy_jump(prefs.shown_jump(jump, meters), meters);
+        let label = if meters {
+            format!("{value:.1} m")
         } else {
-            "Reaction time (JD)"
-        },
-    );
-    let adjust = |step| Action::Set(Setting::ReactionTime(step));
-    let Some(c) = chart else {
-        line(d, right - 425., y + 11., 24., 320., MUTED, "Select a chart");
+            format!("{value:.0} ms")
+        };
+        let tint = if active { GREEN } else { WHITE };
+        let w = d.measure(&label, 27.);
+        line(d, x + 450. - w, y + 14., 27., w + 4., tint, &label);
+    }
+    let y = y + 68.;
+    let Some(jump) = jump else {
+        line(d, x + 19., y + 16., 23., 400., MUTED, "Select a song");
         return;
     };
-    for (offset, label, unit) in [(685., "ms", false), (600., "m", true)] {
-        b(
-            d,
-            right - offset,
-            y,
-            75.,
-            55.,
-            label,
-            meters == unit,
-            Action::Set(Setting::JumpMeters(unit)),
-        );
-    }
-    let value = prefs.displayed_jump(c, meters);
-    let (min, max, _) = prefs.jump_limits(c.speed);
-    let label = if meters {
-        let number = format!("{value:.3}");
-        format!("{} m", number.trim_end_matches('0').trim_end_matches('.'))
-    } else {
-        format!("{value:.0} ms")
+    let ms = prefs.shown_jump(jump, false);
+    let half = ms / jump.unit(false);
+    let step = |on, step| {
+        if on {
+            Action::Set(Setting::JumpStep(step))
+        } else {
+            Action::None
+        }
     };
-    b(
+    let position = (ms - JUMP_SLIDER[0]) / (JUMP_SLIDER[1] - JUMP_SLIDER[0]);
+    b(d, x, y, 70., 57., "−", false, step(half > 0.1001, -1));
+    let slide = Action::Track(Track::Jump, position);
+    b(d, x + 95., y, 560., 57., "", false, slide);
+    b(d, x + 680., y, 70., 57., "+", false, step(half < 4.999, 1));
+    toggle(
         d,
-        right - 515.,
-        y,
-        85.,
-        55.,
-        "−",
-        false,
-        if value > min + 0.0001 {
-            adjust(-1)
-        } else {
-            Action::None
-        },
-    );
-    mid(d, right - 425., y + 11., 27., 166., GREEN, &label);
-    b(
-        d,
-        right - 255.,
-        y,
-        85.,
-        55.,
-        "+",
-        false,
-        if value < max - 0.0001 {
-            adjust(1)
-        } else {
-            Action::None
-        },
-    );
-    b(
-        d,
-        right - 158.,
-        y,
-        158.,
-        55.,
+        b,
+        [x + 764., y, 186., 57.],
         "Auto",
-        prefs.jump_value.is_none(),
-        adjust(0),
+        !fixed,
+        Action::Set(Setting::JumpAuto),
     );
 }
 
