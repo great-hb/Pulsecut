@@ -244,6 +244,8 @@ pub struct App {
     peak: f32,
     keyboard: Option<Keyboard>,
     pointer_hand: usize,
+    /// Which hands point at something in the menu.
+    pointing: [bool; 2],
     held_control: Option<(usize, [f32; 4], Instant)>,
     menu_frame: bool,
     boards: scores::Boards,
@@ -410,6 +412,7 @@ impl App {
             peak: 0.,
             keyboard: None,
             pointer_hand: 1,
+            pointing: [false; 2],
             held_control: None,
             menu_frame: true,
             boards: Default::default(),
@@ -1200,6 +1203,8 @@ impl App {
         }
         if self.interactive {
             self.feedback.events(g, self.hits.as_ref(), false);
+            self.feedback
+                .beats(g, c, dt, self.audio.as_ref(), self.hits.as_ref());
         }
         self.time = t;
         let head = if m.fixed {
@@ -2238,6 +2243,8 @@ impl App {
                 self.audio.as_ref().unwrap().set_in_wall(g.inside_wall);
                 let rumble = self.prefs.haptics && vr && !self.prefs.mods.auto;
                 self.feedback.events(g, self.hits.as_ref(), rumble);
+                self.feedback
+                    .beats(g, c, dt, self.audio.as_ref(), self.hits.as_ref());
                 if rumble {
                     self.feedback.contact(g, c, c.blades(hands), t, dt);
                     if let Some(xr) = runtime {
@@ -2581,6 +2588,8 @@ impl App {
                         | Setting::Hits(_)
                         | Setting::NoteSize(-1 | 1)
                         | Setting::JumpStep(_)
+                        | Setting::HitOffset(_)
+                        | Setting::HitStart(_)
                         | Setting::Floor(-1 | 1)
                 )
         );
@@ -2638,8 +2647,20 @@ impl App {
             let mut rays = [(V::ZERO, V::ZERO, WHITE); 2];
             let mut count = 0;
             self.feedback.hover(targets, self.prefs.haptics);
+            // Beside the menu a line would only make the saber look longer. The
+            // keyboard hides the sabers, so there the lines always show.
+            self.pointing = std::array::from_fn(|i| {
+                keyboard_plane.is_some()
+                    || points[i].is_some_and(|p| {
+                        targets[i].is_some()
+                            || ctl.held[i] && self.pointing[i]
+                            || self.draw.covers(p, 18.)
+                    })
+            });
             for (i, hand) in hands.into_iter().enumerate() {
-                let Some(p) = hand else { continue };
+                let Some(p) = hand.filter(|_| self.pointing[i]) else {
+                    continue;
+                };
                 let color = self.draw.scheme.unwrap_or(HANDS)[i];
                 let end = points[i].map_or_else(
                     || p.point(V::FRONT * 1.3),
@@ -2681,6 +2702,9 @@ impl App {
                     );
                 }
             }
+        }
+        if let Some(hologram) = self.draw.hologram {
+            hologram.draw(&mut self.draw, &self.prefs.model, self.prefs.trails);
         }
         if self.keyboard.is_none()
             && self.reset_view.is_none()
@@ -3103,6 +3127,20 @@ fn desktop_session() -> Result<()> {
     update(&mut a, &w);
     if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
         w.snapshot(&PathBuf::from(dir).join("desktop-setup.png"))?;
+    }
+    for (x, wing) in [(532., browser::Wing::Sabers), (236., browser::Wing::Mods)] {
+        w.click = true;
+        w.mouse = (x, 50.);
+        update(&mut a, &w);
+        w.click = false;
+        update(&mut a, &w);
+        assert!(a.library.wing == wing);
+        assert_eq!(a.draw.hologram.is_some(), wing == browser::Wing::Sabers);
+        if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
+            if a.draw.hologram.is_some() {
+                w.snapshot(&PathBuf::from(dir).join("desktop-sabers.png"))?;
+            }
+        }
     }
     w.click = true;
     w.mouse = (905., 520.);
@@ -3908,11 +3946,28 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     capture("spatial-audio")?;
     assert!(a.prefs.haptics && a.prefs.trails && a.prefs.previews);
     assert_eq!(a.prefs.sound.route, audio::OutputRoute::Headset);
-    aim(a, 0, 671., 224., true);
-    aim(a, 1, 755., 312., true);
+    aim(a, 0, 671., 211., true);
+    aim(a, 1, 755., 286., true);
     assert_eq!((a.prefs.sound.volume, a.prefs.sound.hit_volume), (0.5, 0.7));
-    aim(a, 1, 1062., 400., true);
+    aim(a, 1, 1062., 361., true);
     assert_eq!(a.prefs.sound.hit_sound, audio::HitSound::ChromapperTick);
+    // Each timing has its own offset.
+    aim(a, 1, 1095., 436., true);
+    assert!(!a.prefs.sound.on_beat);
+    let offsets = |a: &App| (a.prefs.sound.hit_start, a.prefs.sound.hit_offset);
+    assert_eq!(offsets(a), (1, audio::HIT_OFFSET));
+    a.desktop(w);
+    capture("hit-start")?;
+    aim(a, 0, 785., 436., true);
+    assert_eq!(offsets(a), (0, audio::HIT_OFFSET));
+    aim(a, 1, 646., 436., true);
+    assert!(a.prefs.sound.on_beat);
+    aim(a, 1, 1095., 436., true);
+    assert_eq!(offsets(a), (0, 190));
+    aim(a, 0, 785., 436., true);
+    assert_eq!(offsets(a), (0, 185));
+    a.desktop(w);
+    capture("hit-timing")?;
     aim(a, 1, 605., 41., true);
     assert!(a.page == Page::Options && a.section == Section::Display);
     for (x, samples) in [(646., 2), (842., 4), (1038., 8), (450., 0)] {
@@ -4147,12 +4202,28 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     back(a);
     assert!(a.page == Page::Library);
     aim(a, 0, -625., 49., true);
-    aim(a, 1, -813., 640., true);
+    aim(a, 1, -880., 575., true);
     assert!(!a.prefs.trails);
-    aim(a, 0, -813., 640., true);
+    aim(a, 0, -880., 575., true);
     assert!(a.prefs.trails);
-    aim(a, 1, -850., 388., false);
+    aim(a, 1, -640., 388., false);
     left_panel(a, "trails")?;
+    assert!(a.draw.hologram.is_some() && a.pointing[1]);
+    // Beside the menu nothing makes the saber look longer.
+    aim(a, 1, -600., 790., false);
+    left_panel(a, "no-line")?;
+    assert!(!a.pointing[1]);
+    // A longer saber still fits its place.
+    let size = |a: &App| a.draw.hologram.unwrap().size;
+    let usual = size(a);
+    aim(a, 0, -767., 182., true);
+    aim(a, 1, -694., 241., true);
+    aim(a, 1, -694., 300., false);
+    left_panel(a, "saber-model")?;
+    assert!(a.prefs.model.saber.scale[2] > 1. && size(a) < usual);
+    aim(a, 1, -884., 241., true);
+    assert!((a.prefs.model.saber.scale[2] - 1.).abs() < 1e-5);
+    aim(a, 0, -993., 182., true);
     // A large collection should be reachable without cycling through every item.
     a.saber
         .files
@@ -4225,7 +4296,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     assert!(a.page == Page::Library);
     aim(a, 0, -625., 49., true);
     let old = a.prefs.model.trail.width;
-    aim(a, 1, -204., 300., true);
+    aim(a, 1, -694., 300., true);
     assert!(a.prefs.model.trail.width > old);
     let once = a.prefs.model.trail.width;
     let hold = |a: &mut App, x| {
@@ -4241,14 +4312,14 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
             },
         );
     };
-    hold(a, -204.);
+    hold(a, -694.);
     let twice = a.prefs.model.trail.width;
     assert!(twice > once);
-    hold(a, -669.);
+    hold(a, -884.);
     assert_eq!(a.prefs.model.trail.width, twice);
     assert!(a.held_control.is_none());
-    aim(a, 1, -669., 300., true);
-    aim(a, 1, -204., 543., true);
+    aim(a, 1, -884., 300., true);
+    aim(a, 1, -694., 511., true);
     assert_eq!(a.prefs.model.trail.offset, 0.005);
     assert_eq!(
         crate::saber_settings::Settings::from_value(&a.prefs.model.to_value())
@@ -4256,10 +4327,10 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
             .offset,
         0.005
     );
-    aim(a, 1, -204., 300., false);
+    aim(a, 1, -694., 300., false);
     a.desktop(w);
     capture("library-trail")?;
-    aim(a, 1, -570., 640., true);
+    aim(a, 1, -880., 641., true);
     assert_eq!(a.prefs.model.trail.width, old);
     assert_eq!(a.prefs.model.trail.offset, 0.);
     aim(a, 1, -940., 48., true);

@@ -764,7 +764,8 @@ impl Session {
         }
         for (j, p) in at.iter().enumerate() {
             if let Some((x, y)) = p {
-                browser::round(d, x - 5., y - 5., 10., 10., 5., 0.025, HANDS[j]);
+                let color = d.scheme.unwrap_or(HANDS)[j];
+                browser::round(d, x - 5., y - 5., 10., 10., 5., 0.025, color);
             }
         }
     }
@@ -809,7 +810,13 @@ impl App {
         };
         let mut targets = [None; 2];
         let mut hits = [None; 2];
-        let mut ends = rays.map(|r| r.map(|ray| ray.p + ray.v * 2.));
+        // A line shows where a hand points. While that hand moves something,
+        // the line also stays away from the panels and elements.
+        let mut ends: [Option<V>; 2] = std::array::from_fn(|j| {
+            let busy = session.drag.as_ref().is_some_and(|drag| drag.hand == j)
+                || session.rail.is_some_and(|(hand, _)| hand == j);
+            rays[j].filter(|_| busy).map(|ray| ray.p + ray.v * 2.)
+        });
         let mut blocked = [false; 2];
         for side in 0..2 {
             let panel = Panel::new(side as f32 * 2. - 1., vr);
@@ -872,7 +879,8 @@ impl App {
             self.feedback.hover(targets, self.prefs.haptics);
             for j in 0..2 {
                 if let (Some(r), Some(end)) = (rays[j], ends[j]) {
-                    d.bar(r.p + r.v * 0.85, end, 0.005, HANDS[j]);
+                    let color = d.scheme.unwrap_or(HANDS)[j];
+                    d.bar(r.p + r.v * 0.96, end, 0.005, color);
                 }
             }
         }
