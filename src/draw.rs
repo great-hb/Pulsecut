@@ -1,8 +1,8 @@
 //! One triangle batch for the scene and text. Only new glyphs need a GDI raster pass.
 pub(crate) mod msaa;
-use crate::math::{Pose, V};
+use crate::math::{bounds, corners, Pose, V};
 use crate::saber_material::Surface;
-use crate::scene::MenuSurface;
+use crate::scene::{hologram::Hologram, MenuSurface};
 use anyhow::{ensure, Result};
 use std::{
     collections::HashMap,
@@ -778,6 +778,9 @@ pub struct Draw {
     halo: [Option<(V, V, f32, C)>; 2],
     style: crate::saber_settings::SaberSettings,
     pub poses: [Option<Pose>; 2],
+    pub hologram: Option<Hologram>,
+    /// Opposite corners of the right saber's model, in its own frame.
+    extent: Option<[V; 2]>,
     // Geometry that rarely changes, keyed by its inputs. See `cached_solids`.
     cached: Vec<Option<(Vec<u32>, Vec<Vertex>)>>,
 }
@@ -830,6 +833,8 @@ impl Draw {
                 halo: [None; 2],
                 style: Default::default(),
                 poses: [None; 2],
+                hologram: None,
+                extent: None,
                 cached: Vec::new(),
             })
         }
@@ -845,6 +850,7 @@ impl Draw {
         self.additive.clear();
         self.letters.clear();
         self.poses = [None; 2];
+        self.hologram = None;
         self.idle_hand = None;
     }
     // Only the outgoing pause panel has been emitted at this point.
@@ -951,6 +957,7 @@ impl Draw {
     pub fn update_saber(&mut self, style: &crate::saber_settings::SaberSettings) -> Result<()> {
         self.style = style.clone();
         self.halo = [None; 2];
+        self.extent = None;
         if self.sabers != 0 {
             unsafe { glDeleteLists(self.sabers, 2) }
             self.sabers = 0;
@@ -958,6 +965,12 @@ impl Draw {
         let Some(mesh) = &self.mesh else {
             return Ok(());
         };
+        let points = mesh[1].iter().flat_map(|surface| &surface.vertices);
+        let extent = bounds(points.map(|v| {
+            let v = style.transform(*v);
+            V(v.0, v.1, -v.2)
+        }));
+        self.extent = (extent[0].0 <= extent[1].0).then_some(extent);
         unsafe {
             let first = glGenLists(2);
             ensure!(first != 0, "GPU list allocation failed");
@@ -994,6 +1007,17 @@ impl Draw {
             self.sabers = first;
         }
         Ok(())
+    }
+    /// Opposite corners of the right saber, in its own frame.
+    pub fn saber_box(&self) -> [V; 2] {
+        self.extent.unwrap_or_else(|| {
+            const RADIUS: f32 = 0.034;
+            let ends = [V(-RADIUS, -RADIUS, -0.18), V(RADIUS, RADIUS, 1.)];
+            bounds(corners(ends).map(|v| {
+                let v = self.style.transform(v);
+                V(v.0, v.1, -v.2)
+            }))
+        })
     }
     pub fn tri(&mut self, p: [V; 3], c: C) {
         self.solids.extend(p.map(|p| Vertex { p, c, uv: [0.; 2] }))
@@ -1044,8 +1068,23 @@ impl Draw {
             uv: [0.; 2],
         }));
     }
+    /// Whether the menu shows something within some canvas units of a point.
+    /// This needs the flat menu, before it is wrapped.
+    pub fn covers(&self, (x, y): (f32, f32), margin: f32) -> bool {
+        let p = crate::scene::panel(x, y, 0.);
+        let margin = margin * crate::scene::UNIT;
+        let near = |v: f32, [a, b, c]: [f32; 3]| {
+            a.min(b).min(c) - margin <= v && v <= a.max(b).max(c) + margin
+        };
+        self.solids.chunks_exact(3).any(|t| {
+            near(p.0, [t[0].p.0, t[1].p.0, t[2].p.0]) && near(p.1, [t[0].p.1, t[1].p.1, t[2].p.1])
+        })
+    }
     pub fn wrap_menu(&mut self, menu: MenuSurface, rays: &[(V, V, C)]) {
         self.menu = Some(menu);
+        if let Some(hologram) = &mut self.hologram {
+            hologram.place(menu);
+        }
         self.curved_text.clear();
         self.curved_solids.clear();
         for (i, tri) in self.solids.chunks_exact(3).enumerate() {
@@ -1269,59 +1308,71 @@ impl Draw {
     }
     pub fn blades(&mut self, poses: [Option<Pose>; 2]) {
         self.poses = poses;
-        if self.sabers == 0 {
-            if self.menu.is_some() {
-                std::mem::swap(&mut self.solids, &mut self.curved_solids);
-            }
-            for (i, pose) in poses.iter().enumerate() {
-                if let Some(p) = pose {
-                    // Low-poly anodized grip and a tapered, faceted light blade.
-                    let color = self.style.tint(i, self.scheme.unwrap_or(HANDS)[i]);
-                    let style = self.style.clone();
-                    let ring = |z: f32, r: f32| {
-                        std::array::from_fn::<_, 10, _>(|j| {
-                            let (sin, cos) = (j as f32 * std::f32::consts::TAU / 10.).sin_cos();
-                            let v = style.transform(V(r * cos, r * sin, z));
-                            p.point(V(v.0, v.1, -v.2))
-                        })
-                    };
-                    let steel = [0.39, 0.47, 0.57, 1.];
-                    let graphite = [0.082, 0.11, 0.15, 1.];
-                    let mut prev = ring(-0.18, 0.);
-                    for (z, r, tint) in [
-                        (-0.18, 0.017, steel),
-                        (-0.173, 0.021, steel),
-                        (-0.167, 0.021, color),
-                        (-0.16, 0.018, graphite),
-                        (-0.054, 0.018, graphite),
-                        (-0.046, 0.023, steel),
-                        (-0.038, 0.023, color),
-                        (-0.025, 0.021, graphite),
-                        (-0.016, 0.034, steel),
-                        (-0.011, 0.034, color),
-                        (-0.005, 0.022, graphite),
-                        (0., 0.012, steel),
-                        (0.975, 0.009, color),
-                        (1., 0., color),
-                    ] {
-                        let next = ring(z, r);
-                        for j in 0..10 {
-                            let k = (j + 1) % 10;
-                            let shade = [1., 0.92, 0.78, 0.65, 0.72, 0.9, 1., 0.85, 0.65, 0.8][j];
-                            let mut face = tint;
-                            for channel in &mut face[..3] {
-                                *channel *= shade;
-                            }
-                            self.quad([prev[j], prev[k], next[k], next[j]], face);
-                        }
-                        prev = next;
-                    }
-                }
-            }
-            if self.menu.is_some() {
-                std::mem::swap(&mut self.solids, &mut self.curved_solids);
+        for (hand, pose) in poses.into_iter().enumerate() {
+            if let Some(pose) = pose {
+                self.default_saber(hand, pose, 1.);
             }
         }
+    }
+    /// The saber drawn when no model is loaded. It has a low-poly anodized grip
+    /// and a tapered, faceted light blade.
+    pub fn default_saber(&mut self, hand: usize, pose: Pose, size: f32) {
+        if self.sabers != 0 {
+            return;
+        }
+        let curved = self.menu.is_some();
+        if curved {
+            std::mem::swap(&mut self.solids, &mut self.curved_solids);
+        }
+        let color = self.style.tint(hand, self.scheme.unwrap_or(HANDS)[hand]);
+        let style = self.style.clone();
+        let ring = |z: f32, r: f32| {
+            std::array::from_fn::<_, 10, _>(|j| {
+                let (sin, cos) = (j as f32 * std::f32::consts::TAU / 10.).sin_cos();
+                let v = style.transform(V(r * cos, r * sin, z));
+                pose.point(V(v.0, v.1, -v.2) * size)
+            })
+        };
+        let steel = [0.39, 0.47, 0.57, 1.];
+        let graphite = [0.082, 0.11, 0.15, 1.];
+        let mut prev = ring(-0.18, 0.);
+        for (z, r, tint) in [
+            (-0.18, 0.017, steel),
+            (-0.173, 0.021, steel),
+            (-0.167, 0.021, color),
+            (-0.16, 0.018, graphite),
+            (-0.054, 0.018, graphite),
+            (-0.046, 0.023, steel),
+            (-0.038, 0.023, color),
+            (-0.025, 0.021, graphite),
+            (-0.016, 0.034, steel),
+            (-0.011, 0.034, color),
+            (-0.005, 0.022, graphite),
+            (0., 0.012, steel),
+            (0.975, 0.009, color),
+            (1., 0., color),
+        ] {
+            let next = ring(z, r);
+            for j in 0..10 {
+                let k = (j + 1) % 10;
+                let shade = [1., 0.92, 0.78, 0.65, 0.72, 0.9, 1., 0.85, 0.65, 0.8][j];
+                let mut face = tint;
+                for channel in &mut face[..3] {
+                    *channel *= shade;
+                }
+                self.quad([prev[j], prev[k], next[k], next[j]], face);
+            }
+            prev = next;
+        }
+        if curved {
+            std::mem::swap(&mut self.solids, &mut self.curved_solids);
+        }
+    }
+    /// Hand, pose and size of every saber in the scene.
+    fn shown_sabers(&self) -> impl Iterator<Item = (usize, Pose, f32)> + '_ {
+        let held = self.poses.iter().enumerate();
+        held.filter_map(|(hand, pose)| Some((hand, (*pose)?, 1.)))
+            .chain(self.hologram.map(|h| (1, h.saber, h.size)))
     }
     // Tests render to whatever framebuffer happens to be bound.
     #[cfg(test)]
@@ -1403,13 +1454,15 @@ impl Draw {
             glBlendFunc(0x302, 0x303);
             glDisable(0xde1);
             if self.sabers != 0 && limit.is_none() {
-                for (i, pose) in self.poses.iter().enumerate() {
-                    if let Some(p) = pose {
-                        glPushMatrix();
-                        glMultMatrixf(p.matrix().as_ptr());
-                        glCallList(self.sabers + i as u32);
-                        glPopMatrix();
+                for (hand, pose, size) in self.shown_sabers() {
+                    let mut matrix = pose.matrix();
+                    for v in &mut matrix[..12] {
+                        *v *= size;
                     }
+                    glPushMatrix();
+                    glMultMatrixf(matrix.as_ptr());
+                    glCallList(self.sabers + hand as u32);
+                    glPopMatrix();
                 }
             }
             if limit.is_none() && !self.images.is_empty() {
@@ -1512,12 +1565,12 @@ impl Draw {
             if limit.is_none() && self.sabers != 0 {
                 glDepthMask(0);
                 glBlendFunc(1, 1);
-                for (pose, halo) in self.poses.iter().zip(self.halo) {
-                    let (Some(p), Some((a, b, r, c))) = (pose, halo) else {
+                for (hand, pose, size) in self.shown_sabers() {
+                    let Some((a, b, r, c)) = self.halo[hand] else {
                         continue;
                     };
-                    let (a, b) = (p.point(a), p.point(b));
-                    let side = (b - a).cross(eye.p - a).unit() * r;
+                    let (a, b) = (pose.point(a * size), pose.point(b * size));
+                    let side = (b - a).cross(eye.p - a).unit() * (r * size);
                     glBegin(8);
                     for (width, scale) in
                         [(-4., 0.), (-1.8, 0.08), (0., 0.72), (1.8, 0.08), (4., 0.)]

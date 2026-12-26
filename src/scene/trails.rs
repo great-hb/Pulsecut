@@ -66,17 +66,7 @@ impl Trails {
                     } else {
                         self.last_sample_time[hand] = Some(song_time);
                     }
-                    // Saber mesh coordinates use +Z forward; Draw flips Z when
-                    // displaying the mesh, so use the same conversion here.
-                    let flip_z = |p: V| V(p.0, p.1, -p.2);
-                    let tip = 1.0 + settings.trail.offset / settings.saber.scale[2];
-                    let local_base =
-                        settings
-                            .saber
-                            .transform(V(0., 0., tip - settings.trail.width));
-                    let local_tip = settings.saber.transform(V(0., 0., tip));
-                    let base = flip_z(local_base);
-                    let axis = flip_z(local_tip) - base;
+                    let (base, axis) = blade_line(settings);
                     self.head[hand] = Some(Node {
                         time: song_time,
                         base: pose.point(base),
@@ -169,6 +159,69 @@ impl Trails {
             );
         }
     }
+}
+
+/// The trail of one even swing, for a saber standing still in the menu.
+pub struct Still {
+    nodes: Vec<Node>,
+    duration: f32,
+}
+
+impl Still {
+    /// Radians per second. The usual trail then covers over a quarter turn.
+    const SPEED: f32 = 5.5;
+
+    pub fn new(settings: &Settings) -> Self {
+        let duration = duration(settings, 1.);
+        let interval = sample_interval(settings, 1.);
+        // A long trail ends just before it would reach the saber again.
+        let speed = Self::SPEED.min(6. / duration);
+        let (base, axis) = blade_line(settings);
+        let nodes = (0..=(duration / interval).round() as usize)
+            .rev()
+            .map(|i| {
+                let age = i as f32 * interval;
+                let (sin, cos) = (age * speed).sin_cos();
+                let turn = |v: V| V(v.0, v.1 * cos - v.2 * sin, v.1 * sin + v.2 * cos);
+                Node {
+                    time: -age,
+                    base: turn(base),
+                    axis: turn(axis),
+                }
+            })
+            .collect();
+        Self { nodes, duration }
+    }
+
+    /// Both edges of the trail, in the frame of the saber.
+    pub fn points(&self) -> impl Iterator<Item = V> + '_ {
+        self.nodes.iter().flat_map(|n| [n.base, n.base + n.axis])
+    }
+
+    pub fn draw(&self, d: &mut Draw, hand: usize, pose: Pose, size: f32, settings: &TrailSettings) {
+        let placed = |n: &Node| Node {
+            time: n.time,
+            base: pose.point(n.base * size),
+            axis: pose.dir(n.axis) * size,
+        };
+        let nodes: Vec<Node> = self.nodes.iter().map(placed).collect();
+        if let Some((head, nodes)) = nodes.split_last().filter(|(_, rest)| !rest.is_empty()) {
+            draw_hand(d, hand, nodes, *head, 0., self.duration, settings);
+        }
+    }
+}
+
+/// The lower end of the trail on the blade, and the way to its upper end.
+fn blade_line(settings: &Settings) -> (V, V) {
+    // Saber mesh coordinates use +Z forward. Draw flips Z when displaying the
+    // mesh, so use the same conversion here.
+    let at = |z: f32| {
+        let p = settings.saber.transform(V(0., 0., z));
+        V(p.0, p.1, -p.2)
+    };
+    let tip = 1.0 + settings.trail.offset / settings.saber.scale[2];
+    let base = at(tip - settings.trail.width);
+    (base, at(tip) - base)
 }
 
 fn duration(settings: &Settings, rate: f32) -> f32 {
@@ -347,5 +400,22 @@ fn draw_hand(
             d.glow_quad(points, colors, true);
         }
         colors0 = colors1;
+    }
+}
+
+#[test]
+fn still_trail_ends_at_the_blade_and_never_overlaps() {
+    let mut settings = Settings::default();
+    for (length, covered) in [(1., 3.5), (30., 105.), (100., 343.8)] {
+        settings.trail.length = length;
+        let still = Still::new(&settings);
+        let tip = |n: &Node| n.base + n.axis;
+        assert!((tip(still.nodes.last().unwrap()) - V::FRONT).len() < 1e-5);
+        let V(x, y, z) = tip(&still.nodes[0]);
+        let angle = y.atan2(-z).to_degrees().rem_euclid(360.);
+        assert!(
+            x.abs() < 1e-6 && (angle - covered).abs() < 0.1,
+            "{length} {angle}"
+        );
     }
 }

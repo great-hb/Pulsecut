@@ -390,6 +390,8 @@ pub struct Game {
     /// hit box length it had then, even if the speed changes later.
     wall_speeds: Vec<f32>,
     recording: Option<std::collections::VecDeque<(f32, Option<(usize, crate::bsor::Note)>)>>,
+    /// Whether a recording cuts each note well.
+    good_cuts: Option<Vec<bool>>,
     pending: Vec<(usize, u8, usize)>,
 }
 
@@ -464,6 +466,7 @@ impl Game {
             wall_transform: None,
             wall_speeds: Vec::new(),
             recording: None,
+            good_cuts: None,
             pending: Vec::with_capacity(32),
         }
     }
@@ -557,6 +560,11 @@ impl Game {
         cuts: &[crate::bsor::Note],
         walls: &[f32],
     ) {
+        let mut good = vec![false; self.done.len()];
+        for (&i, cut) in indices.iter().zip(cuts) {
+            good[i] = cut.event == 0;
+        }
+        self.good_cuts = Some(good);
         let mut queue: Vec<_> = walls.iter().map(|&t| (t, None)).collect();
         queue.extend(
             indices
@@ -566,6 +574,17 @@ impl Game {
         );
         queue.sort_by(|a, b| a.0.total_cmp(&b.0));
         self.recording = Some(queue.into());
+    }
+    /// Blade speed in metres per second, smoothed like the original's.
+    pub(crate) fn blade_speed(&self, hand: usize) -> f32 {
+        self.hands[hand].speed()
+    }
+    /// Whether a note gets a good cut, when that is known before it happens.
+    pub(crate) fn known_cut(&self, note: usize) -> Option<bool> {
+        if self.m.auto {
+            return Some(true);
+        }
+        self.good_cuts.as_ref().map(|good| good[note])
     }
     pub(crate) fn recording_finished(&self) -> bool {
         self.recording.as_ref().is_some_and(|q| q.is_empty())

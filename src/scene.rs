@@ -7,6 +7,7 @@ use crate::{
 };
 
 mod hits;
+pub mod hologram;
 pub(crate) mod hud;
 pub(crate) mod notes;
 pub mod trails;
@@ -112,6 +113,14 @@ impl MenuSurface {
             self.height + (p.1 - 1.5) * r / self.radius,
             Z_CENTER - r * c,
         )
+    }
+    /// Move something from the flat canvas to its place in the room.
+    pub fn place(self, pose: Pose) -> Pose {
+        let turn = (pose.p.0 / self.radius + self.turn).to_degrees();
+        Pose {
+            p: self.curved(pose.p),
+            ..crate::camera::turned(pose, turn)
+        }
     }
     /// How high something at this distance has to be to line up with canvas
     /// row y when seen from the eye height.

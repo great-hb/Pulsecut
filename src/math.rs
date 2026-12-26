@@ -48,6 +48,24 @@ impl V {
         V(self.0 * c - self.1 * s, self.1 * c + self.0 * s, self.2)
     }
 }
+/// All corners of a box between two opposite ones.
+pub fn corners([a, b]: [V; 2]) -> [V; 8] {
+    std::array::from_fn(|i| {
+        let pick = |bit: usize, a: f32, b: f32| if i & bit == 0 { a } else { b };
+        V(pick(1, a.0, b.0), pick(2, a.1, b.1), pick(4, a.2, b.2))
+    })
+}
+/// The smallest box around some points.
+pub fn bounds(points: impl IntoIterator<Item = V>) -> [V; 2] {
+    let far = f32::INFINITY;
+    let empty = [V(far, far, far), V(-far, -far, -far)];
+    points.into_iter().fold(empty, |[a, b], p| {
+        [
+            V(a.0.min(p.0), a.1.min(p.1), a.2.min(p.2)),
+            V(b.0.max(p.0), b.1.max(p.1), b.2.max(p.2)),
+        ]
+    })
+}
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Pose {

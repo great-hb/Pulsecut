@@ -27,6 +27,9 @@ pub(crate) enum Setting {
     Music(i32),
     Hits(i32),
     Sound(i32),
+    OnBeat(bool),
+    HitOffset(i32),
+    HitStart(i32),
     Test,
     Previews,
     LeftHanded,
@@ -316,6 +319,13 @@ impl Preferences {
         if let Some(&hit) = HitSound::all().iter().find(|x| v["sound"] == x.name()) {
             sound.hit_sound = hit;
         }
+        sound.on_beat = v["hitsOnBeat"] == true;
+        if let Some(ms) = v["hitOffset"].as_u64() {
+            sound.hit_offset = ms.min(audio::HIT_OFFSET_MAX as u64) as u32;
+        }
+        if let Some(ms) = v["hitStart"].as_u64() {
+            sound.hit_start = ms.min(audio::HIT_START_MAX as u64) as u32;
+        }
         let jump_meters = v["jumpUnit"] == "m";
         let jump = |key: &str| {
             v[key].as_f64().map(|x| x as f32).filter(|x| {
@@ -396,6 +406,7 @@ impl Preferences {
         let s = &self.sound;
         self.outputs[self.output_key] = Value::String(route_label(s).to_owned());
         serde_json::json!({"music":s.volume,"hits":s.hit_volume,"sound":s.hit_sound.name(),"mirror":self.mirror,
+            "hitsOnBeat":s.on_beat,"hitOffset":s.hit_offset,"hitStart":s.hit_start,
             "gameplayModifiers":saved_modifiers(self.mods),
             "hud":self.hud.value(),"colors":self.colors.value(),
             "lastChart":self.last_chart,"njsStep":self.njs_step,"intro":self.skip[0],"outro":self.skip[1],
@@ -529,6 +540,25 @@ fn gameplay_modifiers_survive_a_relaunch_and_reset_without_autoplay() {
             .labels(),
         Mods::default().labels()
     );
+}
+#[test]
+fn hit_timing_survives_relaunch() {
+    let mut prefs = Preferences::from_value(true, serde_json::json!({}));
+    assert!(!prefs.sound.on_beat);
+    assert_eq!((prefs.sound.hit_offset, prefs.sound.hit_start), (185, 0));
+    prefs.sound.on_beat = true;
+    prefs.sound.hit_offset = 200;
+    prefs.sound.hit_start = 5;
+    let reopened = Preferences::from_value(true, prefs.to_value());
+    assert!(reopened.sound.on_beat);
+    assert_eq!(
+        (reopened.sound.hit_offset, reopened.sound.hit_start),
+        (200, 5)
+    );
+    let edited = serde_json::json!({"hitOffset": 9000, "hitStart": 9000});
+    let edited = Preferences::from_value(true, edited).sound;
+    assert_eq!(edited.hit_offset, audio::HIT_OFFSET_MAX);
+    assert_eq!(edited.hit_start, audio::HIT_START_MAX);
 }
 #[test]
 fn mirror_survives_relaunch_and_desktop_changes() {
@@ -869,6 +899,15 @@ impl App {
                 let i = all.iter().position(|x| *x == s.hit_sound).unwrap_or(0);
                 s.hit_sound = all[(i as i32 + dir).rem_euclid(all.len() as i32) as usize];
             }
+            OnBeat(on) => s.on_beat = on,
+            HitOffset(dir) => {
+                let ms = s.hit_offset.saturating_add_signed(dir * 5);
+                s.hit_offset = ms.min(audio::HIT_OFFSET_MAX);
+            }
+            HitStart(dir) => {
+                let ms = s.hit_start.saturating_add_signed(dir);
+                s.hit_start = ms.min(audio::HIT_START_MAX);
+            }
             Test => {}
         }
         if matches!(setting, Output(_) | Refresh | Music(_)) && self.preview_audio.take().is_some()
@@ -880,7 +919,10 @@ impl App {
         }
         if let Some(mix) = &self.hits {
             mix.update_settings(&self.prefs.sound);
-            if matches!(setting, Test | Output(_) | Refresh | Hits(_) | Sound(_)) {
+            if matches!(
+                setting,
+                Test | Output(_) | Refresh | Hits(_) | Sound(_) | HitStart(_)
+            ) {
                 mix.hit();
             }
         }
@@ -1075,7 +1117,7 @@ impl App {
                 stepper(
                     d,
                     b,
-                    192.,
+                    179.,
                     "Music",
                     &format!("{:.0}%", s.volume * 100.),
                     Set(Music(-1)),
@@ -1085,7 +1127,7 @@ impl App {
                 stepper(
                     d,
                     b,
-                    280.,
+                    254.,
                     "Hit volume",
                     &format!("{:.0}%", s.hit_volume * 100.),
                     Set(Hits(-1)),
@@ -1095,17 +1137,38 @@ impl App {
                 stepper(
                     d,
                     b,
-                    368.,
+                    329.,
                     "Hit sound",
                     s.hit_sound.name(),
                     Set(Sound(-1)),
                     Set(Sound(1)),
                     None,
                 );
+                line(d, 68., 422., 24., 281., WHITE, "Hit timing");
+                for (x, name, on) in [(356., "On hit", false), (552., "On beat", true)] {
+                    b(
+                        d,
+                        x,
+                        404.,
+                        188.,
+                        64.,
+                        name,
+                        s.on_beat == on,
+                        Set(OnBeat(on)),
+                    );
+                }
+                let (offset, set): (_, fn(i32) -> Setting) = if s.on_beat {
+                    (format!("Offset {} ms", s.hit_offset), HitOffset)
+                } else {
+                    (format!("Start offset {} ms", s.hit_start), HitStart)
+                };
+                b(d, 748., 404., 74., 64., "−", false, Set(set(-1)));
+                mid(d, 834., 422., 23., 212., GREEN, &offset);
+                b(d, 1058., 404., 74., 64., "+", false, Set(set(1)));
                 stepper(
                     d,
                     b,
-                    456.,
+                    479.,
                     "Audio offset",
                     &format!("{} ms", signed(self.offset as f32, 0)),
                     Action::Offset(-5),

@@ -1,4 +1,8 @@
 use super::*;
+use crate::scene::hologram::Hologram;
+
+/// Darker than the panels, so that a trail stands out.
+const STAGE: C = [0.017, 0.028, 0.057, 1.];
 
 #[derive(Clone, Copy)]
 pub(in crate::app) enum Adjust {
@@ -70,6 +74,7 @@ impl App {
         self.save_prefs();
     }
     pub(super) fn saber_wing(&mut self, b: &mut Button<'_>, x: f32, w: f32) {
+        const CONTROLS: f32 = 440.;
         let d = &mut self.draw;
         let m = &self.prefs.model;
         let model = self.library.model_page;
@@ -77,20 +82,20 @@ impl App {
             d,
             x,
             91.,
-            w,
+            CONTROLS,
             55.,
             "",
             false,
             Action::Equipment(Equipment::Saber),
         );
-        line(d, x + 22., 103., 24., 145., MUTED, "Saber");
-        mid(d, x + 163., 102., 26., w - 236., WHITE, self.saber.name());
-        Icon::Right.draw(d, x + w - 32., 118., 29., GREEN);
+        line(d, x + 20., 105., 23., 80., MUTED, "Saber");
+        mid(d, x + 100., 104., 25., 295., WHITE, self.saber.name());
+        Icon::Right.draw(d, x + CONTROLS - 26., 118., 27., GREEN);
         b(
             d,
             x,
             155.,
-            469.,
+            214.,
             54.,
             "Trail",
             !model,
@@ -98,9 +103,9 @@ impl App {
         );
         b(
             d,
-            x + 481.,
+            x + 226.,
             155.,
-            469.,
+            214.,
             54.,
             "Model",
             model,
@@ -127,25 +132,25 @@ impl App {
             ]
         };
         for (k, (name, text)) in controls.into_iter().enumerate() {
-            let y = 217. + k as f32 * 60.;
-            line(d, x + 25., y + 11., 26., 330., WHITE, name);
+            let y = 217. + k as f32 * 54.;
+            line(d, x + 10., y + 11., 24., 170., WHITE, name);
             b(
                 d,
-                x + 385.,
+                x + 182.,
                 y,
-                112.,
-                54.,
+                68.,
+                48.,
                 "−",
                 false,
                 Action::Adjust(Adjust::Value(k, -1)),
             );
-            mid(d, x + 497., y + 11., 26., 341., GREEN, &text);
+            mid(d, x + 250., y + 12., 23., 122., GREEN, &text);
             b(
                 d,
-                x + 838.,
+                x + 372.,
                 y,
-                112.,
-                54.,
+                68.,
+                48.,
                 "+",
                 false,
                 Action::Adjust(Adjust::Value(k, 1)),
@@ -155,7 +160,7 @@ impl App {
             toggle(
                 d,
                 b,
-                [x, 608., 432., 62.],
+                [x, 549., CONTROLS, 52.],
                 "Saber trails",
                 self.prefs.trails,
                 Action::Set(Setting::Trails),
@@ -163,13 +168,17 @@ impl App {
         }
         b(
             d,
-            if model { x } else { x + 448. },
-            608.,
-            if model { w } else { w - 448. },
-            62.,
+            x,
+            613.,
+            CONTROLS,
+            57.,
             "Reset to model defaults",
             false,
             Action::Adjust(Adjust::Reset),
         );
+        let (left, w) = (x + CONTROLS + 20., w - CONTROLS - 20.);
+        round(d, left, 91., w, 579., 16., 0., HAIRLINE);
+        round(d, left + 2., 93., w - 4., 575., 14., 0.003, STAGE);
+        d.hologram = Some(Hologram::new(d, m, [left + 25., 121., w - 50., 449.]));
     }
 }
