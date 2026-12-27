@@ -63,7 +63,6 @@ impl Hologram {
         if trail {
             Still::new(model).draw(d, 1, self.saber, self.size, &model.trail);
         }
-        d.default_saber(1, self.saber, self.size);
     }
 
     /// A ring of light with a faint beam above it.
@@ -146,7 +145,6 @@ fn hologram_fills_its_area_and_leans_to_the_right() {
             assert!((0.8..1.).contains(&reach), "{scale} {x} {y} {reach}");
         }
     }
-    d.default_saber(1, usual.saber, usual.size);
     usual.draw(&mut d, &model, true);
     assert!(d.vertex_counts()[3] > 1000);
     drop(window);

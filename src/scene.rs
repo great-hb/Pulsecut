@@ -20,7 +20,7 @@ const Z_CENTER: f32 = -0.15;
 pub fn panel(x: f32, y: f32, z: f32) -> V {
     V((x - 600.) * UNIT, 1.5 + (350. - y) * UNIT, -2.35 + z)
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct MenuSurface {
     height: f32,
     radius: f32,
@@ -29,7 +29,7 @@ pub struct MenuSurface {
 }
 // The keyboard has its own tilted plane. Both rendering and picking use
 // this basis, independent of the curved menu's scale.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct KeyboardPlane(pub f32);
 impl KeyboardPlane {
     const UP: V = V(0., 0.8, -0.6);

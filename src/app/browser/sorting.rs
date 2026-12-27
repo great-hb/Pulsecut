@@ -260,63 +260,20 @@ impl SortData {
         }
         // Beat Saber 1.40.8 saves FC flags but no mistake counts in PlayerData.
         if let Some(dir) = &user_data {
-            for entry in fs::read_dir(dir.join("BeatLeader/Replays"))
+            let replays: Vec<_> = fs::read_dir(dir.join("BeatLeader/Replays"))
                 .into_iter()
                 .flatten()
                 .flatten()
-            {
-                let path = entry.path();
-                if path
-                    .extension()
-                    .is_none_or(|ext| !ext.eq_ignore_ascii_case("bsor"))
-                {
-                    continue;
+                .map(|entry| entry.path())
+                .collect();
+            for run in crate::library::spread(&replays, |path| finished_run(path)) {
+                if let Some(a) = run.acc {
+                    remember(&run.hash, run.label, a);
                 }
-                let Ok((header, m)) = crate::bsor::summary(&path) else {
-                    continue;
-                };
-                if header.fail_time > 0. || m.start > 0. || header.score <= 0 {
-                    continue;
-                }
-                let Ok(r) = crate::bsor::read(&path) else {
-                    continue;
-                };
-                let mut count = 0;
-                let mut mistakes = r.walls.len() as u64;
-                let mut bombs = 0;
-                let mut max = 0;
-                for note in &r.notes {
-                    if note.event == 3 {
-                        bombs += 1;
-                        continue;
-                    }
-                    if note.event != 0 {
-                        mistakes += 1
-                    }
-                    count += 1;
-                    max += match note.kind {
-                        4 => 85u64,
-                        5 => 20,
-                        _ => 115,
-                    } * match count {
-                        1 => 1,
-                        2..=5 => 2,
-                        6..=13 => 4,
-                        _ => 8,
-                    };
-                }
-                if max == 0 {
-                    continue;
-                }
-                let acc = (r.modifiers.trim().is_empty() && r.score as u64 <= max)
-                    .then_some(100. * r.score as f64 / max as f64);
-                if let Some(a) = acc {
-                    remember(&m.hash, m.label, a);
-                }
-                stats.entry(m.hash.to_ascii_lowercase()).or_default().add(
-                    acc,
-                    Some(mistakes),
-                    Some(mistakes + bombs == 0),
+                stats.entry(run.hash.to_ascii_lowercase()).or_default().add(
+                    run.acc,
+                    Some(run.mistakes),
+                    Some(run.full_combo),
                 );
             }
         }
@@ -344,19 +301,12 @@ impl SortData {
                 *count = count.saturating_add(record["playCount"].as_u64().unwrap_or(0) as u32);
             }
         }
+        let downloads = crate::library::spread(songs, |song| Some(download_date(song)));
         let mut keys: Vec<_> = songs
             .iter()
-            .map(|song| {
+            .zip(downloads)
+            .map(|(song, download)| {
                 let folder = folder_key(&song.audio).unwrap_or_default();
-                // Importing the built-in songs should not make them the newest.
-                let download = song
-                    .audio
-                    .parent()
-                    .filter(|_| !song.built_in)
-                    .and_then(|p| fs::metadata(p).ok())
-                    .and_then(|m| m.created().or_else(|_| m.modified()).ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|t| t.as_secs());
                 Key {
                     artist: song.artist.to_lowercase(),
                     title: song.title.trim().to_lowercase(),
@@ -724,6 +674,71 @@ impl App {
                 .sort_unstable_by(|&a, &b| data.compare(&self.songs, a, b, sort, desc));
         }
     }
+}
+
+/// What one saved BeatLeader replay adds to the song list.
+struct Run {
+    hash: String,
+    label: String,
+    acc: Option<f64>,
+    mistakes: u64,
+    full_combo: bool,
+}
+fn finished_run(path: &Path) -> Option<Run> {
+    if !path.extension()?.eq_ignore_ascii_case("bsor") {
+        return None;
+    }
+    let (header, m) = crate::bsor::summary(path).ok()?;
+    if header.fail_time > 0. || m.start > 0. || header.score <= 0 {
+        return None;
+    }
+    let r = crate::bsor::read(path).ok()?;
+    let mut count = 0;
+    let mut mistakes = r.walls.len() as u64;
+    let mut bombs = 0;
+    let mut max = 0;
+    for note in &r.notes {
+        if note.event == 3 {
+            bombs += 1;
+            continue;
+        }
+        if note.event != 0 {
+            mistakes += 1
+        }
+        count += 1;
+        max += match note.kind {
+            4 => 85u64,
+            5 => 20,
+            _ => 115,
+        } * match count {
+            1 => 1,
+            2..=5 => 2,
+            6..=13 => 4,
+            _ => 8,
+        };
+    }
+    if max == 0 {
+        return None;
+    }
+    let acc = (r.modifiers.trim().is_empty() && r.score as u64 <= max)
+        .then_some(100. * r.score as f64 / max as f64);
+    Some(Run {
+        hash: m.hash,
+        label: m.label,
+        acc,
+        mistakes,
+        full_combo: mistakes + bombs == 0,
+    })
+}
+
+fn download_date(song: &Song) -> Option<u64> {
+    // Importing the built-in songs should not make them the newest.
+    if song.built_in {
+        return None;
+    }
+    let data = fs::metadata(song.audio.parent()?).ok()?;
+    let date = data.created().or_else(|_| data.modified()).ok()?;
+    Some(date.duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
 fn folder_key(audio: &Path) -> Option<String> {

@@ -615,7 +615,11 @@ impl StereoBench {
 
     pub(crate) fn end_frame(&mut self) {
         if self.active {
-            unsafe { (self.end_query)(GL_TIME_ELAPSED) };
+            unsafe {
+                (self.end_query)(GL_TIME_ELAPSED);
+                // Nothing is presented here, so submit the frame explicitly.
+                super::glFlush();
+            }
             self.pending[self.next % QUERIES] = true;
             self.next += 1;
             self.active = false;

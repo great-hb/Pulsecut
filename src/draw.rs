@@ -9,6 +9,7 @@ use std::{
     mem::{size_of, zeroed},
     path::Path,
     ptr::{null, null_mut},
+    sync::LazyLock,
 };
 use winapi::{
     shared::{minwindef::*, ntdef::HANDLE, windef::*},
@@ -63,11 +64,6 @@ extern "system" {
         p: *const u8,
     );
     fn glAlphaFunc(f: u32, v: f32);
-    fn glGenLists(n: i32) -> u32;
-    fn glNewList(id: u32, m: u32);
-    fn glEndList();
-    fn glCallList(id: u32);
-    fn glDeleteLists(id: u32, n: i32);
     fn glBegin(t: u32);
     fn glEnd();
     fn glColor3f(r: f32, g: f32, b: f32);
@@ -92,6 +88,15 @@ pub fn shade(mut c: C, k: f32) -> C {
     }
     c
 }
+/// The cuts of a corner with radius 1, for every number of steps.
+static CUTS: LazyLock<[[(f32, f32); 15]; 15]> = LazyLock::new(|| {
+    std::array::from_fn(|steps| {
+        std::array::from_fn(|i| {
+            let turn = i as f32 / steps.max(1) as f32 * std::f32::consts::FRAC_PI_2;
+            (1. - turn.cos(), 1. - turn.sin())
+        })
+    })
+});
 /// Vertical cuts through a rounded rectangle, from left to right. Each has its
 /// distance from the left edge and its inset from the top and bottom edge.
 pub(crate) fn rounded(w: f32, r: f32) -> impl Iterator<Item = (f32, f32)> {
@@ -100,10 +105,8 @@ pub(crate) fn rounded(w: f32, r: f32) -> impl Iterator<Item = (f32, f32)> {
     } else {
         0
     };
-    let cut = move |i: usize| {
-        let turn = i as f32 / steps.max(1) as f32 * std::f32::consts::FRAC_PI_2;
-        (r * (1. - turn.cos()), r * (1. - turn.sin()))
-    };
+    let corner = &CUTS[steps];
+    let cut = move |i: usize| (r * corner[i].0, r * corner[i].1);
     let right = (0..=steps).rev().map(move |i| {
         let (x, inset) = cut(i);
         (w - x, inset)
@@ -338,6 +341,7 @@ impl std::ops::DerefMut for Stream {
 }
 const ARRAY_BUFFER: u32 = 0x8892;
 const STREAM_DRAW: u32 = 0x88E0;
+const STATIC_DRAW: u32 = 0x88E4;
 // One OpenGL buffer holding the five passes of `render_frame` back to back.
 // Both eyes and the desktop mirror draw from it, so each frame's vertices are
 // copied to the driver once instead of once per view.
@@ -346,70 +350,125 @@ struct VertexBuffer {
     data: unsafe extern "system" fn(u32, isize, *const std::ffi::c_void, u32),
     sub_data: unsafe extern "system" fn(u32, isize, isize, *const std::ffi::c_void),
     delete: unsafe extern "system" fn(i32, *const u32),
-    buffer: u32,
+    // The second and third keep the start of the wrapped menu's shapes and
+    // letters, the last one both sabers.
+    buffers: [u32; 4],
     capacity: usize,
     // Stream ids and versions of the passes the buffer holds.
     contents: Option<[(u8, u64); 5]>,
-    // First vertex of each pass.
+    // How many vertices the two menu buffers hold.
+    held: [usize; 2],
+    // How many of them each pass draws before its part of the first buffer.
+    still: [usize; 5],
+    // First vertex of each pass in the first buffer.
     first: [i32; 5],
 }
 impl VertexBuffer {
     unsafe fn new() -> Option<Self> {
         let gen: unsafe extern "system" fn(i32, *mut u32) =
             msaa::load_proc(&[b"glGenBuffers\0", b"glGenBuffersARB\0"])?;
-        let mut buffer = 0;
         let mut vb = Self {
             bind: msaa::load_proc(&[b"glBindBuffer\0", b"glBindBufferARB\0"])?,
             data: msaa::load_proc(&[b"glBufferData\0", b"glBufferDataARB\0"])?,
             sub_data: msaa::load_proc(&[b"glBufferSubData\0", b"glBufferSubDataARB\0"])?,
             delete: msaa::load_proc(&[b"glDeleteBuffers\0", b"glDeleteBuffersARB\0"])?,
-            buffer: 0,
+            buffers: [0; 4],
             capacity: 0,
             contents: None,
+            held: [0; 2],
+            still: [0; 5],
             first: [0; 5],
         };
-        gen(1, &mut buffer);
-        (buffer != 0).then(|| {
-            vb.buffer = buffer;
-            vb
-        })
+        gen(4, vb.buffers.as_mut_ptr());
+        (!vb.buffers.contains(&0)).then_some(vb)
     }
-    // Bind the buffer, refilling it unless it already holds these passes.
-    unsafe fn bind(&mut self, passes: [&Stream; 5]) {
-        (self.bind)(ARRAY_BUFFER, self.buffer);
+    // Refill the buffer unless it already holds these passes.
+    unsafe fn fill(&mut self, passes: [&Stream; 5], menu: Option<&[Wrapped; 2]>) {
         let contents = passes.map(|s| (s.id, s.version));
         if self.contents == Some(contents) {
             return;
         }
         let stride = size_of::<Vertex>();
-        let bytes = passes.iter().map(|s| s.len()).sum::<usize>() * stride;
+        self.still = [0; 5];
+        for (i, wrapped) in menu.into_iter().flatten().enumerate() {
+            let pass = [0, 4][i];
+            // Copy again once enough has settled that copying it every frame
+            // costs more.
+            let same = wrapped.unchanged();
+            self.held[i] = self.held[i].min(same);
+            if same > self.held[i] + 1024 {
+                self.held[i] = same;
+                (self.bind)(ARRAY_BUFFER, self.buffers[i + 1]);
+                (self.data)(
+                    ARRAY_BUFFER,
+                    (same * stride) as isize,
+                    passes[pass].as_ptr().cast(),
+                    STATIC_DRAW,
+                );
+            }
+            self.still[pass] = self.held[i];
+        }
+        let parts: [&[Vertex]; 5] = std::array::from_fn(|i| &passes[i][self.still[i]..]);
+        let bytes = parts.iter().map(|part| size_of_val(*part)).sum::<usize>();
         if bytes > self.capacity {
             self.capacity = bytes.next_power_of_two().max(1 << 16);
         }
         // Fresh storage each time. Views still queued on the GPU keep reading
         // the previous contents without stalling this upload.
+        (self.bind)(ARRAY_BUFFER, self.buffers[0]);
         (self.data)(ARRAY_BUFFER, self.capacity as isize, null(), STREAM_DRAW);
         let mut offset = 0;
-        for (first, pass) in self.first.iter_mut().zip(passes) {
+        for (first, part) in self.first.iter_mut().zip(parts) {
             *first = (offset / stride) as i32;
-            if !pass.is_empty() {
-                let n = pass.len() * stride;
+            if !part.is_empty() {
+                let n = size_of_val(part);
                 (self.sub_data)(
                     ARRAY_BUFFER,
                     offset as isize,
                     n as isize,
-                    pass.as_ptr().cast(),
+                    part.as_ptr().cast(),
                 );
                 offset += n;
             }
         }
         self.contents = Some(contents);
     }
+    unsafe fn hold_sabers(&self, vertices: &[Vertex]) {
+        (self.bind)(ARRAY_BUFFER, self.buffers[3]);
+        (self.data)(
+            ARRAY_BUFFER,
+            size_of_val(vertices) as isize,
+            vertices.as_ptr().cast(),
+            STATIC_DRAW,
+        );
+        (self.bind)(ARRAY_BUFFER, 0);
+    }
+    // Read vertices from one of the buffers.
+    unsafe fn read(&self, buffer: usize) {
+        (self.bind)(ARRAY_BUFFER, self.buffers[buffer]);
+        point_at(null());
+    }
+    unsafe fn draw(&self, pass: usize, count: usize) {
+        let still = self.still[pass];
+        if still > 0 {
+            self.read(if pass == 0 { 1 } else { 2 });
+            glDrawArrays(4, 0, still as i32);
+            self.read(0);
+        }
+        glDrawArrays(4, self.first[pass], (count - still) as i32);
+    }
 }
 impl Drop for VertexBuffer {
     fn drop(&mut self) {
-        unsafe { (self.delete)(1, &self.buffer) }
+        unsafe { (self.delete)(4, self.buffers.as_ptr()) }
     }
+}
+// An address in client memory, or an offset into the bound buffer.
+unsafe fn point_at(vertices: *const u8) {
+    let stride = size_of::<Vertex>() as i32;
+    glVertexPointer(3, 0x1406, stride, vertices);
+    glColorPointer(4, 0x1406, stride, vertices.wrapping_add(12));
+    glTexCoordPointer(2, 0x1406, stride, vertices.wrapping_add(28));
 }
 /// The part of a convex shape on one side of a horizontal edge.
 fn cut(shape: &[Vertex], edge: f32, side: f32) -> Vec<Vertex> {
@@ -480,6 +539,166 @@ fn bend(mut tri: [Vertex; 3], menu: MenuSurface, out: &mut Vec<Vertex>) {
             let next = [edge(l, r, x), edge(a, b, x)];
             out.extend([prev[0], prev[1], next[0], next[0], prev[1], next[1]]);
             prev = next;
+        }
+    }
+}
+/// Shapes or letters of the menu as they were wrapped last time. Little of the
+/// menu changes from one frame to the next, so only that part is wrapped again.
+#[derive(Default)]
+struct Wrapped {
+    /// The flat triangles.
+    flat: Vec<Vertex>,
+    /// Where the wrapped vertices of each flat triangle end.
+    ends: Vec<usize>,
+    /// What the current update adds to `ends`.
+    added: Vec<usize>,
+    /// The wrapped vertices the current update replaces.
+    old: Vec<Vertex>,
+    /// How many wrapped vertices stayed the same since the last upload.
+    same: std::cell::Cell<usize>,
+}
+impl Wrapped {
+    /// Where the wrapped vertices of a flat triangle start.
+    fn start(&self, triangle: usize) -> usize {
+        triangle.checked_sub(1).map_or(0, |i| self.ends[i])
+    }
+    /// How many vertices from the start an upload may skip.
+    fn unchanged(&self) -> usize {
+        self.same
+            .replace(usize::MAX)
+            .min(self.start(self.ends.len()))
+    }
+    /// Replace what `wrapped` holds by the triangles of `flat`. `wrap` places
+    /// one triangle. It treats triangles from `keyboard` on differently.
+    fn update(
+        &mut self,
+        flat: &mut Vec<Vertex>,
+        wrapped: &mut Vec<Vertex>,
+        keyboard: usize,
+        wrap: impl Fn(bool, [Vertex; 3], &mut Vec<Vertex>),
+    ) {
+        let triangles = |v: &[Vertex], first: usize, count: usize| -> *const [u8] {
+            let part = &v[first * 3..][..count * 3];
+            std::ptr::slice_from_raw_parts(part.as_ptr().cast(), size_of_val(part))
+        };
+        // Nine floats without padding, so equal bytes mean equal vertices.
+        const { assert!(size_of::<Vertex>() == 9 * size_of::<f32>()) }
+        let equal = |a: usize, b: usize, count: usize| unsafe {
+            *triangles(flat, a, count) == *triangles(&self.flat, b, count)
+        };
+        let (count, before) = (flat.len() / 3, self.ends.len());
+        // The start that did not change stays where it is.
+        let mut kept = 0;
+        for block in [32, 1] {
+            while kept + block <= count.min(before) && equal(kept, kept, block) {
+                kept += block;
+            }
+        }
+        let start = self.start(kept);
+        self.same.set(self.same.get().min(start));
+        self.old.clear();
+        self.old
+            .extend_from_slice(&wrapped[start..self.start(before)]);
+        wrapped.truncate(start);
+        for i in kept..count {
+            // Rows that appear or disappear move the triangles after them.
+            // Those still have the same distance from the end.
+            let last = [i, (i + before).wrapping_sub(count)]
+                .into_iter()
+                .find(|&j| {
+                    (kept..before).contains(&j)
+                        && (j < keyboard) == (i < keyboard)
+                        && equal(i, j, 1)
+                });
+            match last {
+                Some(j) => wrapped
+                    .extend_from_slice(&self.old[self.start(j) - start..self.ends[j] - start]),
+                None => {
+                    let triangle = std::array::from_fn(|k| flat[i * 3 + k]);
+                    wrap(i >= keyboard, triangle, wrapped)
+                }
+            }
+            self.added.push(wrapped.len());
+        }
+        self.ends.truncate(kept);
+        self.ends.append(&mut self.added);
+        std::mem::swap(flat, &mut self.flat);
+        flat.clear();
+    }
+}
+#[test]
+fn a_changed_menu_wraps_like_a_new_one() {
+    let menu = MenuSurface::new(1.275, 100, true);
+    let plane = crate::scene::KeyboardPlane(1.275);
+    let wrap = |keyboard, triangle: [Vertex; 3], out: &mut Vec<Vertex>| {
+        if keyboard {
+            out.extend(triangle.map(|v| Vertex {
+                p: plane.world(v.p),
+                ..v
+            }));
+        } else {
+            bend(triangle, menu, out);
+        }
+    };
+    let shape = |x: f32, width: f32| {
+        [(x, 0.), (x + width, 0.), (x, 0.3)].map(|(x, y)| Vertex {
+            p: V(x, 1.5 + y, -2.35),
+            c: [x, width, 0., 1.],
+            uv: [0.; 2],
+        })
+    };
+    let bits = |v: &[Vertex]| -> Vec<[u32; 9]> {
+        v.iter()
+            .map(|v| {
+                let [r, g, b, a] = v.c;
+                [v.p.0, v.p.1, v.p.2, r, g, b, a, v.uv[0], v.uv[1]].map(f32::to_bits)
+            })
+            .collect()
+    };
+    let row = |i: usize| shape(i as f32 * 0.01 - 1., 0.05 + (i % 7) as f32 * 0.1);
+    let all: Vec<_> = (0..200).map(row).collect();
+    let mut changed = all.clone();
+    changed[70] = shape(0.4, 0.9);
+    changed[199] = shape(0.5, 0.2);
+    let mut longer = changed.clone();
+    longer.splice(90..90, (0..5).map(|i| shape(-0.7, 0.2 + i as f32 * 0.1)));
+    let mut shorter = longer.clone();
+    shorter.drain(40..60);
+    // Two equal triangles on both sides of the first key.
+    let mut twins = shorter.clone();
+    twins[150] = twins[149];
+    let mut fewer = twins.clone();
+    fewer.pop();
+    let steps = [
+        (&all, 0, 0),
+        (&all, 200, 200),
+        (&changed, 200, 70),
+        (&longer, 200, 90),
+        (&shorter, 200, 40),
+        (&twins, 200, 150),
+        (&fewer, 200, 184),
+    ];
+    for keyboard in [150, usize::MAX] {
+        let (mut kept, mut wrapped) = (Wrapped::default(), vec![]);
+        for (i, (rows, _, same)) in steps.into_iter().enumerate() {
+            let mut fresh = vec![];
+            let mut start = 0;
+            for (j, &triangle) in rows.iter().enumerate() {
+                if j == same {
+                    start = fresh.len();
+                }
+                wrap(j >= keyboard, triangle, &mut fresh);
+            }
+            if same == rows.len() {
+                start = fresh.len();
+            }
+            let mut flat = rows.concat();
+            kept.update(&mut flat, &mut wrapped, keyboard, wrap);
+            assert!(bits(&wrapped) == bits(&fresh), "step {i}");
+            assert_eq!(kept.unchanged(), start, "step {i}");
+            assert!(flat.is_empty());
+            // Rays and sabers follow the menu until the next update.
+            wrapped.extend(shape(0., 0.1));
         }
     }
 }
@@ -821,6 +1040,12 @@ pub struct Draw {
     keyboard: Option<(usize, usize, crate::scene::KeyboardPlane)>,
     curved_solids: Stream,
     curved_text: Stream,
+    // How the two streams above were made, and for which surfaces.
+    wrapped: [Wrapped; 2],
+    wrapped_for: Option<(
+        MenuSurface,
+        Option<(usize, usize, crate::scene::KeyboardPlane)>,
+    )>,
     images: Vec<Picture>,
     textures: Vec<(u32, i32, i32)>,
     solids: Stream,
@@ -834,7 +1059,10 @@ pub struct Draw {
     vertex_buffer: std::cell::RefCell<Option<VertexBuffer>>,
     font: Font,
     pub model_trail: Option<(f32, f32)>,
-    sabers: u32,
+    // Left and right saber. Empty while the vertex buffer holds them.
+    sabers: Vec<Vertex>,
+    // Where each saber starts, and the end of the right one.
+    saber_parts: [usize; 3],
     mesh: Option<[Vec<Surface>; 2]>,
     pub scheme: Option<[C; 2]>,
     pub wall_color: C,
@@ -882,6 +1110,8 @@ impl Draw {
                 keyboard: None,
                 curved_solids: Stream::new(0, 0),
                 curved_text: Stream::new(1, 0),
+                wrapped: Default::default(),
+                wrapped_for: None,
                 images: Vec::new(),
                 textures: Vec::new(),
                 solids: Stream::new(2, 32000),
@@ -894,7 +1124,8 @@ impl Draw {
                 vertex_buffer: VertexBuffer::new().into(),
                 font,
                 model_trail: None,
-                sabers: 0,
+                sabers: Vec::new(),
+                saber_parts: [0; 3],
                 mesh: None,
                 scheme: None,
                 wall_color: [1.; 4],
@@ -1019,7 +1250,7 @@ impl Draw {
     ) -> Result<()> {
         self.mesh = None;
         self.model_trail = None;
-        self.update_saber(style)?;
+        self.update_saber(style);
         let Some(path) = path else { return Ok(()) };
         let crate::saber::Model {
             sabers: mesh,
@@ -1042,61 +1273,62 @@ impl Draw {
                     .then_some((length, width))
             })
             .or(embedded);
-        self.update_saber(style)
+        self.update_saber(style);
+        Ok(())
     }
-    pub fn update_saber(&mut self, style: &crate::saber_settings::SaberSettings) -> Result<()> {
+    pub fn update_saber(&mut self, style: &crate::saber_settings::SaberSettings) {
         self.style = style.clone();
         self.halo = [None; 2];
         self.extent = None;
-        if self.sabers != 0 {
-            unsafe { glDeleteLists(self.sabers, 2) }
-            self.sabers = 0;
+        if let Some(mesh) = &self.mesh {
+            let points = mesh[1].iter().flat_map(|surface| &surface.vertices);
+            let extent = bounds(points.map(|v| {
+                let v = style.transform(*v);
+                V(v.0, v.1, -v.2)
+            }));
+            self.extent = (extent[0].0 <= extent[1].0).then_some(extent);
         }
-        let Some(mesh) = &self.mesh else {
-            return Ok(());
-        };
-        let points = mesh[1].iter().flat_map(|surface| &surface.vertices);
-        let extent = bounds(points.map(|v| {
-            let v = style.transform(*v);
-            V(v.0, v.1, -v.2)
-        }));
-        self.extent = (extent[0].0 <= extent[1].0).then_some(extent);
-        unsafe {
-            let first = glGenLists(2);
-            ensure!(first != 0, "GPU list allocation failed");
-            for (hand, surfaces) in mesh.iter().enumerate() {
-                let tint = style.tint(hand, self.scheme.unwrap_or(HANDS)[hand]);
-                glNewList(first + hand as u32, 0x1300);
-                glBegin(4);
-                for surface in surfaces {
-                    if let Some((a, b, r)) = surface.blade() {
-                        let endpoint = |z| {
-                            let v = style.transform(V(0., 0., z));
-                            V(v.0, v.1, -v.2)
-                        };
-                        self.halo[hand] = Some((
-                            endpoint(a),
-                            endpoint(b),
-                            r * style.scale[0],
-                            shade(surface.color(tint, V::ZERO), surface.halo()),
-                        ));
-                    }
-                    for face in surface.vertices.chunks_exact(3) {
-                        let normal = (face[1] - face[0]).cross(face[2] - face[0]).unit();
-                        let c = surface.color(tint, normal);
-                        glColor3f(c[0], c[1], c[2]);
-                        for v in face {
-                            let v = style.transform(*v);
-                            glVertex3f(v.0, v.1, -v.2)
-                        }
-                    }
-                }
-                glEnd();
-                glEndList();
+        let mut vertices = Vec::new();
+        for hand in 0..2 {
+            let tint = style.tint(hand, self.scheme.unwrap_or(HANDS)[hand]);
+            if self.mesh.is_none() {
+                default_saber(style, tint, &mut vertices);
             }
-            self.sabers = first;
+            for surface in self.mesh.iter().flat_map(|mesh| &mesh[hand]) {
+                if let Some((a, b, r)) = surface.blade() {
+                    let endpoint = |z| {
+                        let v = style.transform(V(0., 0., z));
+                        V(v.0, v.1, -v.2)
+                    };
+                    self.halo[hand] = Some((
+                        endpoint(a),
+                        endpoint(b),
+                        r * style.scale[0],
+                        shade(surface.color(tint, V::ZERO), surface.halo()),
+                    ));
+                }
+                for face in surface.vertices.chunks_exact(3) {
+                    let normal = (face[1] - face[0]).cross(face[2] - face[0]).unit();
+                    let [r, g, b, _] = surface.color(tint, normal);
+                    vertices.extend(face.iter().map(|v| {
+                        let v = style.transform(*v);
+                        Vertex {
+                            p: V(v.0, v.1, -v.2),
+                            c: [r, g, b, 1.],
+                            uv: [0.; 2],
+                        }
+                    }));
+                }
+            }
+            self.saber_parts[hand + 1] = vertices.len();
         }
-        Ok(())
+        // Display lists would do as well, but while one exists NVIDIA's driver
+        // takes milliseconds for every new picture.
+        if let Some(vb) = self.vertex_buffer.get_mut() {
+            unsafe { vb.hold_sabers(&vertices) }
+            vertices = Vec::new();
+        }
+        self.sabers = vertices;
     }
     /// Opposite corners of the right saber, in its own frame.
     pub fn saber_box(&self) -> [V; 2] {
@@ -1175,26 +1407,37 @@ impl Draw {
         if let Some(hologram) = &mut self.hologram {
             hologram.place(menu);
         }
-        self.curved_text.clear();
-        self.curved_solids.clear();
-        for (i, tri) in self.solids.chunks_exact(3).enumerate() {
-            if let Some((_, _, plane)) = self.keyboard.filter(|(start, _, _)| i * 3 >= *start) {
-                self.curved_solids.extend(tri.iter().map(|v| Vertex {
-                    p: plane.world(v.p),
-                    ..*v
-                }));
-            } else {
-                bend([tri[0], tri[1], tri[2]], menu, &mut self.curved_solids);
-            }
+        let keys = self.keyboard;
+        if self.wrapped_for.replace((menu, keys)) != Some((menu, keys)) {
+            self.wrapped = Default::default();
         }
-        self.curved_text
-            .extend(self.letters.iter().enumerate().map(|(i, v)| Vertex {
-                p: match self.keyboard {
-                    Some((_, n, plane)) if i >= n => plane.world(v.p),
+        let first = keys.map_or([usize::MAX; 2], |(solids, letters, _)| {
+            [solids / 3, letters / 3]
+        });
+        // Letters are small enough to stay flat.
+        let place = |key: bool, triangle: [Vertex; 3], out: &mut Vec<Vertex>| {
+            out.extend(triangle.map(|v| Vertex {
+                p: match keys {
+                    Some((_, _, plane)) if key => plane.world(v.p),
                     _ => menu.curved(v.p),
                 },
-                ..*v
-            }));
+                ..v
+            }))
+        };
+        let [solids, letters] = &mut self.wrapped;
+        solids.update(
+            &mut self.solids,
+            &mut self.curved_solids,
+            first[0],
+            |key, triangle, out| {
+                if key {
+                    place(key, triangle, out)
+                } else {
+                    bend(triangle, menu, out)
+                }
+            },
+        );
+        letters.update(&mut self.letters, &mut self.curved_text, first[1], place);
         // Rays and the standing guide stay in tracking space.
         std::mem::swap(&mut self.solids, &mut self.curved_solids);
         crate::scene::feet(self);
@@ -1398,65 +1641,6 @@ impl Draw {
     }
     pub fn blades(&mut self, poses: [Option<Pose>; 2]) {
         self.poses = poses;
-        for (hand, pose) in poses.into_iter().enumerate() {
-            if let Some(pose) = pose {
-                self.default_saber(hand, pose, 1.);
-            }
-        }
-    }
-    /// The saber drawn when no model is loaded. It has a low-poly anodized grip
-    /// and a tapered, faceted light blade.
-    pub fn default_saber(&mut self, hand: usize, pose: Pose, size: f32) {
-        if self.sabers != 0 {
-            return;
-        }
-        let curved = self.menu.is_some();
-        if curved {
-            std::mem::swap(&mut self.solids, &mut self.curved_solids);
-        }
-        let color = self.style.tint(hand, self.scheme.unwrap_or(HANDS)[hand]);
-        let style = self.style.clone();
-        let ring = |z: f32, r: f32| {
-            std::array::from_fn::<_, 10, _>(|j| {
-                let (sin, cos) = (j as f32 * std::f32::consts::TAU / 10.).sin_cos();
-                let v = style.transform(V(r * cos, r * sin, z));
-                pose.point(V(v.0, v.1, -v.2) * size)
-            })
-        };
-        let steel = [0.39, 0.47, 0.57, 1.];
-        let graphite = [0.082, 0.11, 0.15, 1.];
-        let mut prev = ring(-0.18, 0.);
-        for (z, r, tint) in [
-            (-0.18, 0.017, steel),
-            (-0.173, 0.021, steel),
-            (-0.167, 0.021, color),
-            (-0.16, 0.018, graphite),
-            (-0.054, 0.018, graphite),
-            (-0.046, 0.023, steel),
-            (-0.038, 0.023, color),
-            (-0.025, 0.021, graphite),
-            (-0.016, 0.034, steel),
-            (-0.011, 0.034, color),
-            (-0.005, 0.022, graphite),
-            (0., 0.012, steel),
-            (0.975, 0.009, color),
-            (1., 0., color),
-        ] {
-            let next = ring(z, r);
-            for j in 0..10 {
-                let k = (j + 1) % 10;
-                let shade = [1., 0.92, 0.78, 0.65, 0.72, 0.9, 1., 0.85, 0.65, 0.8][j];
-                let mut face = tint;
-                for channel in &mut face[..3] {
-                    *channel *= shade;
-                }
-                self.quad([prev[j], prev[k], next[k], next[j]], face);
-            }
-            prev = next;
-        }
-        if curved {
-            std::mem::swap(&mut self.solids, &mut self.curved_solids);
-        }
     }
     /// Hand, pose and size of every saber in the scene.
     fn shown_sabers(&self) -> impl Iterator<Item = (usize, Pose, f32)> + '_ {
@@ -1478,7 +1662,7 @@ impl Draw {
         h: i32,
         destination: msaa::Destination,
     ) {
-        self.render_frame(eye, Projection::Perspective(fov), w, h, None, destination)
+        self.render_frame(eye, Projection::Perspective(fov), w, h, destination)
     }
     // The spectator and flat menu draw to the window.
     pub fn spectator(&self, eye: Pose, fov: [f32; 4], w: i32, h: i32) {
@@ -1487,7 +1671,6 @@ impl Draw {
             Projection::Perspective(fov),
             w,
             h,
-            None,
             msaa::Destination::Window,
         )
     }
@@ -1501,7 +1684,6 @@ impl Draw {
             Projection::FlatMenu(half_height),
             w,
             h,
-            None,
             msaa::Destination::Window,
         )
     }
@@ -1511,7 +1693,6 @@ impl Draw {
         projection: Projection,
         w: i32,
         h: i32,
-        limit: Option<[usize; 2]>,
         destination: msaa::Destination,
     ) {
         let menu = self.menu;
@@ -1543,19 +1724,26 @@ impl Draw {
             glEnable(0xbe2);
             glBlendFunc(0x302, 0x303);
             glDisable(0xde1);
-            if self.sabers != 0 && limit.is_none() {
-                for (hand, pose, size) in self.shown_sabers() {
-                    let mut matrix = pose.matrix();
-                    for v in &mut matrix[..12] {
-                        *v *= size;
-                    }
-                    glPushMatrix();
-                    glMultMatrixf(matrix.as_ptr());
-                    glCallList(self.sabers + hand as u32);
-                    glPopMatrix();
-                }
+            glEnableClientState(0x8074);
+            glEnableClientState(0x8076);
+            let mut vertex_buffer = self.vertex_buffer.borrow_mut();
+            if let Some(vb) = vertex_buffer.as_ref() {
+                vb.read(3);
+            } else {
+                point_at(self.sabers.as_ptr().cast());
             }
-            if limit.is_none() && !self.images.is_empty() {
+            for (hand, pose, size) in self.shown_sabers() {
+                let mut matrix = pose.matrix();
+                for v in &mut matrix[..12] {
+                    *v *= size;
+                }
+                let [from, to] = [0, 1].map(|end| self.saber_parts[hand + end] as i32);
+                glPushMatrix();
+                glMultMatrixf(matrix.as_ptr());
+                glDrawArrays(4, from, to - from);
+                glPopMatrix();
+            }
+            if !self.images.is_empty() {
                 glEnable(0xde1);
                 glColor3f(1., 1., 1.);
                 for picture in &self.images {
@@ -1594,33 +1782,23 @@ impl Draw {
                 }
                 glDisable(0xde1);
             }
-            glEnableClientState(0x8074);
-            glEnableClientState(0x8076);
             let (solid, text) = if menu.is_some() {
                 (&self.curved_solids, &self.curved_text)
             } else {
                 (&self.solids, &self.letters)
             };
             let passes = [solid, &self.dots, &self.wall_faces, &self.additive, text];
-            let stride = size_of::<Vertex>() as i32;
-            let mut vertex_buffer = self.vertex_buffer.borrow_mut();
-            // With a buffer bound, pointers are offsets into it and each pass
-            // starts at its own first vertex.
-            let first = vertex_buffer.as_mut().map(|vb| {
-                vb.bind(passes);
-                glVertexPointer(3, 0x1406, stride, null());
-                glColorPointer(4, 0x1406, stride, 12 as *const u8);
-                glTexCoordPointer(2, 0x1406, stride, 28 as *const u8);
-                vb.first
-            });
+            if let Some(vb) = vertex_buffer.as_mut() {
+                vb.fill(passes, menu.map(|_| &self.wrapped));
+                vb.read(0);
+            }
             for (i, buf) in passes.into_iter().enumerate() {
-                if i == 1 && limit.is_none() {
+                if i == 1 {
                     self.notes.draw(eye.p);
                 }
-                if buf.is_empty() || (limit.is_some() && matches!(i, 1..=3)) {
+                if buf.is_empty() {
                     continue;
                 }
-                let mut count = buf.len();
                 if (1..=3).contains(&i) {
                     glDepthMask(0);
                     if i == 2 {
@@ -1629,8 +1807,6 @@ impl Draw {
                     } else {
                         glBlendFunc(1, if i == 1 { 0x303 } else { 1 });
                     }
-                } else if let Some(n) = limit {
-                    count = n[(i == 4) as usize];
                 }
                 if i == 4 {
                     glEnable(0xde1);
@@ -1639,14 +1815,11 @@ impl Draw {
                     glEnable(0xbc0);
                     glAlphaFunc(0x204, 0.03);
                 }
-                if let Some(first) = first {
-                    glDrawArrays(4, first[i], count as i32);
+                if let Some(vb) = vertex_buffer.as_ref() {
+                    vb.draw(i, buf.len());
                 } else {
-                    let ptr = buf.as_ptr().cast::<u8>();
-                    glVertexPointer(3, 0x1406, stride, ptr);
-                    glColorPointer(4, 0x1406, stride, ptr.add(12));
-                    glTexCoordPointer(2, 0x1406, stride, ptr.add(28));
-                    glDrawArrays(4, 0, count as i32);
+                    point_at(buf.as_ptr().cast());
+                    glDrawArrays(4, 0, buf.len() as i32);
                 }
                 if i == 2 {
                     glDisable(0xb44);
@@ -1667,7 +1840,7 @@ impl Draw {
             glDisable(0xde1);
             // A small additive fringe across the blade in this eye's view.
             // Depth-test it against the grip, rings and nearer scene geometry.
-            if limit.is_none() && self.sabers != 0 {
+            if self.halo.iter().any(Option::is_some) {
                 glDepthMask(0);
                 glBlendFunc(1, 1);
                 for (hand, pose, size) in self.shown_sabers() {
@@ -1691,19 +1864,60 @@ impl Draw {
                 glDepthMask(1);
             }
             self.msaa.borrow_mut().finish();
-            glFlush();
         }
     }
 }
 impl Drop for Draw {
     fn drop(&mut self) {
-        if self.sabers != 0 {
-            unsafe { glDeleteLists(self.sabers, 2) }
-        }
         for (texture, _, _) in &self.textures {
             unsafe {
                 glDeleteTextures(1, texture);
             }
         }
+    }
+}
+/// The saber drawn when no model is loaded. It has a low-poly anodized grip
+/// and a tapered, faceted light blade.
+fn default_saber(style: &crate::saber_settings::SaberSettings, color: C, out: &mut Vec<Vertex>) {
+    let ring = |z: f32, r: f32| {
+        std::array::from_fn::<_, 10, _>(|j| {
+            let (sin, cos) = (j as f32 * std::f32::consts::TAU / 10.).sin_cos();
+            let v = style.transform(V(r * cos, r * sin, z));
+            V(v.0, v.1, -v.2)
+        })
+    };
+    let steel = [0.39, 0.47, 0.57, 1.];
+    let graphite = [0.082, 0.11, 0.15, 1.];
+    let mut prev = ring(-0.18, 0.);
+    for (z, r, tint) in [
+        (-0.18, 0.017, steel),
+        (-0.173, 0.021, steel),
+        (-0.167, 0.021, color),
+        (-0.16, 0.018, graphite),
+        (-0.054, 0.018, graphite),
+        (-0.046, 0.023, steel),
+        (-0.038, 0.023, color),
+        (-0.025, 0.021, graphite),
+        (-0.016, 0.034, steel),
+        (-0.011, 0.034, color),
+        (-0.005, 0.022, graphite),
+        (0., 0.012, steel),
+        (0.975, 0.009, color),
+        (1., 0., color),
+    ] {
+        let next = ring(z, r);
+        for j in 0..10 {
+            let k = (j + 1) % 10;
+            let shade = [1., 0.92, 0.78, 0.65, 0.72, 0.9, 1., 0.85, 0.65, 0.8][j];
+            let [r, g, b] = [0, 1, 2].map(|i| tint[i] * shade);
+            out.extend(
+                [prev[j], prev[k], next[k], prev[j], next[k], next[j]].map(|p| Vertex {
+                    p,
+                    c: [r, g, b, 1.],
+                    uv: [0.; 2],
+                }),
+            );
+        }
+        prev = next;
     }
 }

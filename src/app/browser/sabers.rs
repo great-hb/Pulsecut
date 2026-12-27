@@ -67,9 +67,7 @@ impl App {
         }
         self.trails.clear();
         if self.library.model_page || matches!(change, Adjust::Reset) {
-            if let Err(e) = self.draw.update_saber(&model.saber) {
-                self.error = e.to_string();
-            }
+            self.draw.update_saber(&model.saber);
         }
         self.save_prefs();
     }

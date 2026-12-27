@@ -120,6 +120,19 @@ pub fn placement() -> (Option<f32>, f32, bool) {
     let height = s["playerHeight"].as_f64().unwrap_or(1.8) as f32;
     (fixed, height, s["automaticPlayerHeight"] == true)
 }
+/// Work through a list on a few threads. The results keep the order of the list.
+pub fn spread<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> Option<R> + Sync) -> Vec<R> {
+    std::thread::scope(|s| {
+        let workers: Vec<_> = items
+            .chunks(items.len().div_ceil(6).max(1))
+            .map(|chunk| s.spawn(|| chunk.iter().filter_map(&work).collect::<Vec<_>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    })
+}
 pub fn index(root: &Path) -> Result<Vec<Song>> {
     if root.join("Info.dat").is_file() {
         return Ok(vec![map::song(root)?]);
@@ -129,23 +142,7 @@ pub fn index(root: &Path) -> Result<Vec<Song>> {
         .flatten()
         .map(|e| e.path())
         .collect();
-    let mut songs = std::thread::scope(|s| {
-        let workers: Vec<_> = paths
-            .chunks(paths.len().div_ceil(6).max(1))
-            .map(|chunk| {
-                s.spawn(|| {
-                    chunk
-                        .iter()
-                        .filter_map(|p| map::song(p).ok())
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().unwrap())
-            .collect::<Vec<_>>()
-    });
+    let mut songs = spread(&paths, |p| map::song(p).ok());
     ensure!(
         !songs.is_empty(),
         "No readable levels under {}",
