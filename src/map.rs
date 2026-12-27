@@ -762,49 +762,47 @@ fn speed_events(m: &J, tempo: &Tempo) -> Vec<SpeedChange> {
     }
     out
 }
-// SongChartVisualizer samples every 25th note, with a rolling final window.
+/// Notes per second over the chart, for the graph in the HUD.
 #[derive(PartialEq, Default)]
 pub struct DensityGraph {
-    pub points: Vec<(f32, f32)>, // section end and normalized height
-    pub peak: usize,
+    /// Time and height from the first note to the last. The busiest window reaches 5 / 6.
+    pub points: Vec<(f32, f32)>,
+    /// When the busiest window begins.
+    pub peak: f32,
     pub key: u32,
 }
 impl DensityGraph {
+    /// Count the notes in windows of equal length, about four seconds each.
     pub fn new(times: &[f32]) -> Self {
-        let Some(&first) = times.first() else {
+        let (Some(&first), Some(&last)) = (times.first(), times.last()) else {
             return Self::default();
         };
+        let length = last - first;
+        if !length.is_finite() || length <= 0. {
+            return Self::default();
+        }
+        let windows = (length / 4.).ceil().clamp(8., 150.) as usize;
+        let step = length / windows as f32;
+        let mut notes = vec![0u32; windows];
+        for time in times {
+            notes[(((time - first) / step) as usize).min(windows - 1)] += 1;
+        }
+        let most = notes.iter().copied().max().unwrap_or(1);
+        let busiest = notes.iter().position(|&n| n == most).unwrap_or(0);
         let mut points = vec![(first, 0.)];
-        let mut start = first;
-        let mut count = 0;
-        let mut peak = 0;
-        for (i, &end) in times.iter().enumerate() {
-            count += 1;
-            if i == 0 || (i % 25 != 0 && i + 1 != times.len()) {
-                continue;
-            }
-            let rate = if count < 25 && i >= 25 {
-                25. / (end - times[i - 25])
-            } else {
-                count as f32 / (end - start)
-            };
-            if rate.is_finite() && end > start {
-                if rate > points[peak].1 {
-                    peak = points.len();
-                }
-                points.push((end, rate));
-            }
-            count = 0;
-            start = end;
+        points.extend(notes.iter().enumerate().map(|(i, &n)| {
+            let middle = first + (i as f32 + 0.5) * step;
+            (middle, n as f32 / (1.2 * most as f32))
+        }));
+        points.push((last, 0.));
+        let key = points.iter().fold(0x811c9dc5u32, |key, point| {
+            (key ^ point.1.to_bits()).wrapping_mul(0x01000193)
+        });
+        Self {
+            points,
+            peak: first + busiest as f32 * step,
+            key,
         }
-        let max = points[peak].1 * 1.2;
-        points.push((f32::INFINITY, 0.));
-        let mut key = 0x811c9dc5u32;
-        for (_, y) in &mut points {
-            *y /= max.max(f32::EPSILON);
-            key = (key ^ y.to_bits()).wrapping_mul(0x01000193);
-        }
-        Self { points, peak, key }
     }
 }
 #[derive(PartialEq)]
@@ -2500,6 +2498,28 @@ mod tests {
         assert_eq!(modern.diffs[1].environment, "Second");
     }
 
+    #[test]
+    fn density_graph_counts_notes_in_equal_windows() {
+        // Eight notes per second from 21 to 25, two per second before and after.
+        let mut times: Vec<f32> = (0..=80).map(|i| 1. + i as f32 / 2.).collect();
+        times.extend((0..24).map(|i| 21.1 + i as f32 / 6.2));
+        times.sort_by(f32::total_cmp);
+        let graph = DensityGraph::new(&times);
+        assert_eq!(graph.points.len(), 12);
+        assert_eq!((graph.points[0], graph.points[11]), ((1., 0.), (41., 0.)));
+        assert!((graph.peak - 21.).abs() < 0.001);
+        for (i, point) in graph.points[1..11].iter().enumerate() {
+            let notes = [8., 32., 9.][usize::from(i == 5) + 2 * usize::from(i == 9)];
+            assert!((point.0 - (3. + 4. * i as f32)).abs() < 0.001);
+            assert!((point.1 - notes / 32. / 1.2).abs() < 0.001, "{i}");
+        }
+        // Nothing to draw without two different times.
+        assert!(DensityGraph::new(&[]).points.is_empty());
+        assert!(DensityGraph::new(&[3., 3.]).points.is_empty());
+        assert_eq!(DensityGraph::new(&[3., 4.]).points.len(), 10);
+        let long: Vec<f32> = (0..9000).map(|i| i as f32).collect();
+        assert_eq!(DensityGraph::new(&long).points.len(), 152);
+    }
     #[test]
     fn noodle_difficulty_uses_linear_apex_for_notes_and_arc_endpoints() {
         let info = v2_info("Expert.dat").replace(r#""_difficulty":"Expert""#,

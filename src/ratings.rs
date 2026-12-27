@@ -1,7 +1,7 @@
 //! Map ratings and performance points for the HUD.
 //!
 //! The formulas are ported from NotCounters, Copyright (c) 2026 NotNic, under
-//! the MIT license in assets/NotCounters-LICENSE.txt.
+//! the MIT license in licenses/MIT.txt.
 use crate::{game::Mods, http};
 use serde_json::Value;
 

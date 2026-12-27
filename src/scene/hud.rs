@@ -586,10 +586,9 @@ fn graph(
     color: C,
     gameplay: bool,
 ) {
-    let n = g.points.len();
-    if n < 3 {
+    let [first, .., last] = g.points[..] else {
         return;
-    }
+    };
     let center = V(it.x, it.y, -it.depth);
     let k = it.scale;
     let (s, c) = it.angle.to_radians().sin_cos();
@@ -597,11 +596,9 @@ fn graph(
     let right = V(c, s, 0.) * k;
     let vertical = V(-s * up, c * up, -pitch) * k;
     let normal = V(-s * pitch, c * pitch, up) * k;
-    // 970 x 500 prefab container, scaled by 0.1 on a 0.02 m BSML screen.
-    let pos = |i: usize| {
-        center
-            + right * (1.94 * ((i + 1) as f32 / (n + 1) as f32 - 0.5))
-            + vertical * (g.points[i].1 - 0.5)
+    let pos = |(t, height): (f32, f32)| {
+        let along = (t - first.0) / (last.0 - first.0);
+        center + right * (1.85 * (along - 0.5)) + vertical * (height - 0.5)
     };
     let key = [
         it.x.to_bits(),
@@ -611,7 +608,7 @@ fn graph(
         it.angle.to_bits(),
         it.color as u32,
         d.hud.background as u32,
-        n as u32,
+        g.points.len() as u32,
         g.key,
         gameplay as u32,
     ];
@@ -628,8 +625,8 @@ fn graph(
                 [0., 0., 1., 0.05],
             );
         }
-        for i in 1..n {
-            let (a, b) = (pos(i - 1), pos(i));
+        for line in g.points.windows(2) {
+            let (a, b) = (pos(line[0]), pos(line[1]));
             // Retain a legible stroke in the zoomed-out editor.
             let edge = normal.cross(b - a).unit() * (if gameplay { 0.002 } else { 0.005 } * k);
             d.quad(
@@ -638,11 +635,10 @@ fn graph(
             );
         }
     });
-    let i = g.points.partition_point(|p| p.0 < time).min(n - 1);
-    let start = if i == 0 { 0. } else { g.points[i - 1].0 };
-    let end = g.points[i].0;
-    let f = ((time - start) / (end - start).max(0.0001)).clamp(0., 1.);
-    let dot = pos(i).mix(pos((i + 1).min(n - 1)), f) + normal * 0.001;
+    let now = time.clamp(first.0, last.0);
+    let next = g.points.partition_point(|p| p.0 < now).max(1);
+    let (a, b) = (g.points[next - 1], g.points[next]);
+    let dot = pos(a).mix(pos(b), (now - a.0) / (b.0 - a.0)) + normal * 0.001;
     let rim = |j: usize| {
         let (y, x) = (std::f32::consts::TAU * j as f32 / 24.).sin_cos();
         dot + (right * x + vertical * y) * 0.011
@@ -650,15 +646,13 @@ fn graph(
     for j in 0..24 {
         d.tri([dot, rim(j), rim(j + 1)], [0., 1., 0., 1.]);
     }
-    if gameplay && d.hud.warning && i + 1 == g.peak {
-        let countdown = format!("{:.1}", end - time);
-        let alpha = (5. * f).min(1.);
+    // Count down the last seconds before the busiest part.
+    let left = g.peak - time;
+    if gameplay && d.hud.warning && (0.0..5.).contains(&left) {
+        let countdown = format!("{left:.1}");
+        let alpha = (2. * (5. - left)).min(1.);
         let h = 0.16;
-        let parts = [
-            "You're about to reach the peak difficulty in ",
-            &countdown,
-            " seconds!",
-        ];
+        let parts = ["Peak difficulty in ", &countdown, " seconds"];
         let widths = parts.map(|p| d.measure(p, h));
         let mut x = -0.5 * widths.iter().sum::<f32>();
         for (j, part) in parts.iter().enumerate() {

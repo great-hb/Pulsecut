@@ -5,6 +5,7 @@
 !/.gitattributes
 !/src/
 !/assets/
+!/licenses/
 !/tools/
 !/docs/
 !/Cargo.toml
