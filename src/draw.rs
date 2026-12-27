@@ -39,6 +39,7 @@ extern "system" {
     fn glTexCoord2f(u: f32, v: f32);
     pub(crate) fn glBindTexture(t: u32, name: u32);
     pub(crate) fn glTexParameteri(t: u32, k: u32, v: i32);
+    fn glTexParameterf(t: u32, k: u32, v: f32);
     pub(crate) fn glTexImage2D(
         t: u32,
         l: i32,
@@ -90,6 +91,34 @@ pub fn shade(mut c: C, k: f32) -> C {
         *v *= k;
     }
     c
+}
+/// Vertical cuts through a rounded rectangle, from left to right. Each has its
+/// distance from the left edge and its inset from the top and bottom edge.
+pub(crate) fn rounded(w: f32, r: f32) -> impl Iterator<Item = (f32, f32)> {
+    let steps = if r > 0. {
+        (2.1 * r.sqrt()).ceil().clamp(2., 14.) as usize
+    } else {
+        0
+    };
+    let cut = move |i: usize| {
+        let turn = i as f32 / steps.max(1) as f32 * std::f32::consts::FRAC_PI_2;
+        (r * (1. - turn.cos()), r * (1. - turn.sin()))
+    };
+    let right = (0..=steps).rev().map(move |i| {
+        let (x, inset) = cut(i);
+        (w - x, inset)
+    });
+    (0..=steps).map(cut).chain(right)
+}
+#[test]
+fn rounded_cuts_run_across_the_whole_shape() {
+    for (w, r) in [(20., 10.), (58., 7.8), (300., 0.)] {
+        let cuts: Vec<_> = rounded(w, r).collect();
+        assert_eq!(cuts[0], (0., r));
+        assert_eq!(cuts[cuts.len() - 1], (w, r));
+        assert!(cuts.windows(2).all(|p| p[0].0 <= p[1].0 + 1e-4));
+        assert!(cuts.iter().any(|&(x, inset)| x <= r + 1e-4 && inset < 1e-4));
+    }
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -454,6 +483,16 @@ fn bend(mut tri: [Vertex; 3], menu: MenuSurface, out: &mut Vec<Vertex>) {
         }
     }
 }
+/// A picture in the menu with round corners.
+struct Picture {
+    texture: u32,
+    /// The whole picture, clockwise from its top left corner.
+    quad: [V; 4],
+    /// The rows in view, from 0 at the top to 1 at the bottom.
+    part: [f32; 2],
+    size: [f32; 2],
+    radius: f32,
+}
 #[derive(Clone, Copy)]
 struct Glyph {
     u: f32,
@@ -468,6 +507,22 @@ const TEX: i32 = 2048;
 const TEX_HEIGHT: i32 = 4096;
 const LARGE: i32 = 3;
 const SURFACE: i32 = CELL * LARGE;
+// The atlas also holds every glyph at half and quarter size. Small text loses
+// thin strokes without them.
+const SMALLER: i32 = 2;
+/// Scale a square picture down to `side` pixels, half its size.
+fn halved(pixels: &[u8], side: usize) -> Vec<u8> {
+    let mut small = Vec::with_capacity(side * side);
+    for rows in pixels.chunks_exact(side * 4) {
+        let (upper, lower) = rows.split_at(side * 2);
+        let pairs = upper.chunks_exact(2).zip(lower.chunks_exact(2));
+        small.extend(pairs.map(|(a, b)| {
+            let sum: u32 = a.iter().chain(b).map(|&p| p as u32).sum();
+            ((sum + 2) / 4) as u8
+        }));
+    }
+    small
+}
 struct Font {
     dc: HDC,
     bits: *const u8,
@@ -580,19 +635,25 @@ impl Font {
         let mut tex = 0;
         glGenTextures(1, &mut tex);
         glBindTexture(0xde1, tex);
-        glTexParameteri(0xde1, 0x2801, 0x2601);
+        glTexParameteri(0xde1, 0x2801, 0x2703); // GL_LINEAR_MIPMAP_LINEAR
+        glTexParameterf(0xde1, 0x8501, -0.5); // GL_TEXTURE_LOD_BIAS, sharper
+        glTexParameteri(0xde1, 0x813d, SMALLER); // GL_TEXTURE_MAX_LEVEL
         glTexParameteri(0xde1, 0x2800, 0x2601);
-        glTexImage2D(
-            0xde1,
-            0,
-            0x1906,
-            TEX,
-            TEX_HEIGHT,
-            0,
-            0x1906,
-            0x1401,
-            vec![0; (TEX * TEX_HEIGHT) as usize].as_ptr(),
-        );
+        for level in 0..=SMALLER {
+            let (w, h) = (TEX >> level, TEX_HEIGHT >> level);
+            let empty = vec![0; (w * h) as usize];
+            glTexImage2D(
+                0xde1,
+                level,
+                0x1906,
+                w,
+                h,
+                0,
+                0x1906,
+                0x1401,
+                empty.as_ptr(),
+            );
+        }
         Ok(Self {
             dc,
             bits: bits.cast(),
@@ -675,13 +736,29 @@ impl Font {
         }
         GdiFlush();
         let pixels = std::slice::from_raw_parts(self.bits, (SURFACE * SURFACE * 4) as usize);
-        let alpha: Vec<u8> = pixels
+        let mut alpha: Vec<u8> = pixels
             .chunks_exact(SURFACE as usize * 4)
             .take(cell as usize)
             .flat_map(|row| row.chunks_exact(4).take(cell as usize).map(|p| p[1]))
             .collect();
         glBindTexture(0xde1, self.tex);
         glTexSubImage2D(0xde1, 0, x, y, cell, cell, 0x1906, 0x1401, alpha.as_ptr());
+        for level in 1..=SMALLER {
+            let side = cell >> level;
+            alpha = halved(&alpha, side as usize);
+            let (x, y) = (x >> level, y >> level);
+            glTexSubImage2D(
+                0xde1,
+                level,
+                x,
+                y,
+                side,
+                side,
+                0x1906,
+                0x1401,
+                alpha.as_ptr(),
+            );
+        }
         sz.cx
     }
     // The glyph to draw. Large text keeps the normal advance, so its layout
@@ -744,7 +821,7 @@ pub struct Draw {
     keyboard: Option<(usize, usize, crate::scene::KeyboardPlane)>,
     curved_solids: Stream,
     curved_text: Stream,
-    images: Vec<(u32, [V; 4], [f32; 2])>,
+    images: Vec<Picture>,
     textures: Vec<(u32, i32, i32)>,
     solids: Stream,
     wall_faces: Stream,
@@ -859,10 +936,8 @@ impl Draw {
         for v in self.solids.iter_mut().chain(self.letters.iter_mut()) {
             move_point(&mut v.p);
         }
-        for (_, quad, _) in &mut self.images {
-            for p in quad {
-                move_point(p);
-            }
+        for picture in &mut self.images {
+            picture.quad.iter_mut().for_each(move_point);
         }
     }
     pub fn begin_keyboard(&mut self, plane: crate::scene::KeyboardPlane) {
@@ -892,8 +967,14 @@ impl Draw {
             }
             glBindTexture(0xde1, *tex);
             if (*tw, *th) != (w, h) {
-                glTexParameteri(0xde1, 0x2801, 0x2601);
+                // Smaller copies stop a large picture from flickering in a small
+                // place. Clamping keeps the opposite edge out of the border.
+                glTexParameteri(0xde1, 0x8191, 1); // GL_GENERATE_MIPMAP
+                glTexParameteri(0xde1, 0x2801, 0x2703); // GL_LINEAR_MIPMAP_LINEAR
+                glTexParameterf(0xde1, 0x8501, -0.5); // GL_TEXTURE_LOD_BIAS, sharper
                 glTexParameteri(0xde1, 0x2800, 0x2601);
+                glTexParameteri(0xde1, 0x2802, 0x812f); // GL_CLAMP_TO_EDGE
+                glTexParameteri(0xde1, 0x2803, 0x812f);
                 glTexImage2D(0xde1, 0, 0x1908, w, h, 0, 0x80e1, 0x1401, bgra.as_ptr());
                 *tw = w;
                 *th = h;
@@ -902,23 +983,32 @@ impl Draw {
             }
         }
     }
-    pub fn image(&mut self, slot: usize, x: f32, y: f32, w: f32, h: f32) {
-        self.image_slice(slot, x, y, w, h, [0., 1.]);
+    pub fn image(&mut self, slot: usize, area: [f32; 4], radius: f32) {
+        self.image_slice(slot, area, [0., 1.], radius);
     }
-    pub fn image_slice(&mut self, slot: usize, x: f32, y: f32, w: f32, h: f32, uv: [f32; 2]) {
+    /// Draw some rows of a picture, from 0 at its top to 1 at its bottom.
+    pub fn image_slice(
+        &mut self,
+        slot: usize,
+        [x, y, w, h]: [f32; 4],
+        part: [f32; 2],
+        radius: f32,
+    ) {
         use crate::scene::panel;
-        if let Some(&(tex, _, _)) = self.textures.get(slot) {
-            if tex != 0 {
-                self.images.push((
-                    tex,
-                    [
-                        panel(x, y + uv[0] * h, 0.013),
-                        panel(x + w, y + uv[0] * h, 0.013),
-                        panel(x + w, y + uv[1] * h, 0.013),
-                        panel(x, y + uv[1] * h, 0.013),
+        if let Some(&(texture, _, _)) = self.textures.get(slot) {
+            if texture != 0 {
+                self.images.push(Picture {
+                    texture,
+                    quad: [
+                        panel(x, y, 0.013),
+                        panel(x + w, y, 0.013),
+                        panel(x + w, y + h, 0.013),
+                        panel(x, y + h, 0.013),
                     ],
-                    uv,
-                ));
+                    part,
+                    size: [w, h],
+                    radius,
+                });
             }
         }
     }
@@ -1468,22 +1558,37 @@ impl Draw {
             if limit.is_none() && !self.images.is_empty() {
                 glEnable(0xde1);
                 glColor3f(1., 1., 1.);
-                for (tex, quad, uv) in &self.images {
-                    glBindTexture(0xde1, *tex);
-                    let segments = if menu.is_some() {
-                        ((quad[1].0 - quad[0].0).abs() / 0.082).ceil().max(1.) as usize
-                    } else {
-                        1
-                    };
+                for picture in &self.images {
+                    let quad = picture.quad;
+                    let [w, h] = picture.size;
+                    let [top, bottom] = picture.part;
+                    let wide = (quad[1].0 - quad[0].0).abs();
+                    let mut last = None;
+                    glBindTexture(0xde1, picture.texture);
                     glBegin(8); // GL_QUAD_STRIP
-                    for step in 0..=segments {
-                        let u = step as f32 / segments as f32;
-                        for (i, j, t) in [(0, 1, uv[0]), (3, 2, uv[1])] {
-                            let v = quad[i].mix(quad[j], u);
-                            let v = menu.map_or(v, |s| s.curved(v));
-                            glTexCoord2f(u, t);
-                            glVertex3f(v.0, v.1, v.2);
+                    for (x, inset) in rounded(w, picture.radius) {
+                        let [high, low] =
+                            [inset / h, 1. - inset / h].map(|t| t.max(top).min(bottom));
+                        let next = [x / w, high, low];
+                        let from: [f32; 3] = last.unwrap_or(next);
+                        // The curved menu needs short pieces.
+                        let pieces = if menu.is_some() {
+                            ((next[0] - from[0]) * wide / 0.082).ceil().max(1.) as usize
+                        } else {
+                            1
+                        };
+                        for step in 1..=pieces {
+                            let k = step as f32 / pieces as f32;
+                            let [u, high, low] =
+                                std::array::from_fn(|i| from[i] + (next[i] - from[i]) * k);
+                            for t in [high, low] {
+                                let v = quad[0].mix(quad[1], u).mix(quad[3].mix(quad[2], u), t);
+                                let v = menu.map_or(v, |s| s.curved(v));
+                                glTexCoord2f(u, t);
+                                glVertex3f(v.0, v.1, v.2);
+                            }
                         }
+                        last = Some(next);
                     }
                     glEnd();
                 }

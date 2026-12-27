@@ -17,7 +17,7 @@ impl App {
         let y = if movie.is_some() { 19. } else { 68. };
         // Keep the primary controls in one row, within reach of either pointer.
         round(d, 108., y, 984., 490., 32., -0.033, DARK);
-        gradient(d, [144., y + 95., 912., 1.5], -0.016, ACCENT, SURFACE);
+        gradient(d, [144., y + 95., 912., 2.], 1., -0.016, ACCENT, SURFACE);
         for x in [158., 177.] {
             round(d, x, y + 35., 10., 32., 4., 0.002, GREEN);
         }

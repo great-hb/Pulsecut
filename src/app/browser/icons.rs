@@ -32,46 +32,75 @@ pub(in crate::app) enum Icon {
     Filter,
     Download,
     Reset,
+    Minus,
+    Plus,
+    Floor,
+    Controller,
 }
 type Point = (f32, f32);
+/// Half the width of every stroke, on the grid of 24.
+const PEN: f32 = 1.05;
 
 impl Icon {
     pub(in crate::app) fn draw(self, d: &mut Draw, x: f32, y: f32, size: f32, c: C) {
         use Icon::*;
         let scale = size / 24.;
         let pt = |(a, b): Point| panel(x + (a - 12.) * scale, y + (b - 12.) * scale, 0.012);
-        let line = |d: &mut Draw, a: Point, b: Point| {
-            let v = (b.0 - a.0, b.1 - a.1);
-            let len = v.0.hypot(v.1).max(0.001);
-            let (dx, dy) = (v.0 / len, v.1 / len);
-            let corner =
-                |(p, q): Point, s: f32, t: f32| pt((p + dx * s - dy * t, q + dy * s + dx * t));
-            d.quad(
-                [
-                    corner(a, -0.51, -1.05),
-                    corner(a, -0.51, 1.05),
-                    corner(b, 0.51, 1.05),
-                    corner(b, 0.51, -1.05),
-                ],
-                c,
-            );
+        let dot = |d: &mut Draw, (a, b): Point, r: f32| {
+            let sides = if r * scale > 2.5 { 16 } else { 8 };
+            let p = |i: usize| {
+                let (sin, cos) = (i as f32 * std::f32::consts::TAU / sides as f32).sin_cos();
+                pt((a + r * cos, b + r * sin))
+            };
+            for i in 2..sides {
+                d.tri([p(0), p(i - 1), p(i)], c);
+            }
         };
-        let path = |d: &mut Draw, p: &[Point]| {
-            for pair in p.windows(2) {
-                line(d, pair[0], pair[1]);
+        // Strokes with round joins and ends.
+        let path = |d: &mut Draw, points: &[Point]| {
+            for pair in points.windows(2) {
+                let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
+                let k = PEN / (bx - ax).hypot(by - ay).max(0.001);
+                let (u, v) = ((ay - by) * k, (bx - ax) * k);
+                let sides = [
+                    (ax - u, ay - v),
+                    (ax + u, ay + v),
+                    (bx + u, by + v),
+                    (bx - u, by - v),
+                ];
+                d.quad(sides.map(pt), c);
+            }
+            for &p in points {
+                dot(d, p, PEN);
             }
         };
         let arc = |d: &mut Draw, x: f32, y: f32, r: f32, from: f32, to: f32| {
-            let p = |i| {
-                let a: f32 = from + (to - from) * i as f32 / 24.;
-                let (s, c) = a.to_radians().sin_cos();
-                (x + r * c, y + r * s)
+            let sweep = (to - from).to_radians();
+            let pieces = (sweep.abs() * (1.25 * r * scale).sqrt()).ceil().max(4.) as usize;
+            let at = |i: usize, r: f32| {
+                let turn = from.to_radians() + sweep * i as f32 / pieces as f32;
+                (x + r * turn.cos(), y + r * turn.sin())
             };
-            for i in 0..24 {
-                line(d, p(i), p(i + 1));
+            for i in 0..pieces {
+                let sides = [
+                    at(i, r - PEN),
+                    at(i, r + PEN),
+                    at(i + 1, r + PEN),
+                    at(i + 1, r - PEN),
+                ];
+                d.quad(sides.map(pt), c);
+            }
+            if (to - from).abs() < 360. {
+                dot(d, at(0, r), PEN);
+                dot(d, at(pieces, r), PEN);
             }
         };
-        let bar = |d: &mut Draw, l, t, w: f32, h: f32| {
+        // A filled triangle with the same round corners.
+        let wedge = |d: &mut Draw, [p, q, r]: [Point; 3]| {
+            d.tri([p, q, r].map(pt), c);
+            path(d, &[p, q, r, p]);
+        };
+        let bar = |d: &mut Draw, l: f32, t: f32, w: f32, h: f32| {
             round(
                 d,
                 x + (l - 12.) * scale,
@@ -85,46 +114,44 @@ impl Icon {
         };
         match self {
             Star(on) => {
-                let points: [Point; 10] = std::array::from_fn(|i| {
+                // The last point closes the outline.
+                let points: [Point; 11] = std::array::from_fn(|i| {
                     let (s, t) = (i as f32 * std::f32::consts::PI / 5.).sin_cos();
-                    let r = if i % 2 == 0 { 11. } else { 5.55 };
+                    let r = if i % 2 == 0 { 9.9 } else { 4.6 };
                     (12. + s * r, 12.9 - t * r)
                 });
-                for i in 0..10 {
-                    let (a, b) = (points[i], points[(i + 1) % 10]);
-                    if on {
-                        d.tri([pt(a), pt(b), pt((12., 12.))], c);
-                    } else {
-                        let shrink =
-                            |(x, y): Point| pt((12. + (x - 12.) * 0.73, 12.9 + (y - 12.9) * 0.73));
-                        d.quad([pt(a), pt(b), shrink(b), shrink(a)], c);
+                if on {
+                    for pair in points.windows(2) {
+                        d.tri([pair[0], pair[1], (12., 12.9)].map(pt), c);
                     }
                 }
+                path(d, &points);
             }
             Search => {
                 arc(d, 10., 10., 7., 0., 360.);
-                line(d, (15., 15.), (22., 22.));
+                path(d, &[(15., 15.), (21., 21.)]);
             }
             Locate => {
                 arc(d, 12., 12., 7., 0., 360.);
-                bar(d, 10., 10., 4., 4.);
-                for i in [1., 19.] {
-                    bar(d, i, 11., 4., 2.);
-                    bar(d, 11., i, 2., 4.);
+                dot(d, (12., 12.), 2.2);
+                for (a, b) in [(2., 4.), (20., 22.)] {
+                    path(d, &[(a, 12.), (b, 12.)]);
+                    path(d, &[(12., a), (12., b)]);
                 }
             }
             List => {
-                for i in [5., 12., 19.] {
-                    bar(d, 2., i - 1.5, 3., 3.);
-                    bar(d, 8., i - 1., 14., 2.);
+                for y in [5., 12., 19.] {
+                    dot(d, (3.5, y), 1.6);
+                    path(d, &[(9., y), (21., y)]);
                 }
             }
             Sort(desc) => {
                 for i in 0..3 {
-                    bar(d, 2., 4. + i as f32 * 6., (13 - i * 4) as f32, 2.);
+                    let y = 5. + i as f32 * 6.;
+                    path(d, &[(3., y), (14. - i as f32 * 4., y)]);
                 }
                 let (y, t) = if desc { (20., 16.) } else { (4., 8.) };
-                line(d, (18., 4.), (18., 20.));
+                path(d, &[(18., 4.), (18., 20.)]);
                 path(d, &[(14., t), (18., y), (22., t)]);
             }
             Shuffle => {
@@ -144,30 +171,35 @@ impl Icon {
                 };
                 path(d, &[(9., 5.), (16., 12.), (9., 19.)].map(rotate));
             }
-            Play => d.tri([(6., 3.), (21., 12.), (6., 21.)].map(pt), c),
+            Minus => path(d, &[(5., 12.), (19., 12.)]),
+            Plus => {
+                path(d, &[(5., 12.), (19., 12.)]);
+                path(d, &[(12., 5.), (12., 19.)]);
+            }
+            Play => wedge(d, [(7., 4.4), (19.6, 12.), (7., 19.6)]),
             Stop => bar(d, 5., 5., 14., 14.),
             Check => path(d, &[(3., 12.), (9., 18.), (21., 5.)]),
             Close => {
-                line(d, (5., 5.), (19., 19.));
-                line(d, (5., 19.), (19., 5.));
+                path(d, &[(5., 5.), (19., 19.)]);
+                path(d, &[(5., 19.), (19., 5.)]);
             }
             Practice => {
                 arc(d, 12., 13.5, 8., 0., 360.);
-                bar(d, 8., 1., 8., 2.);
-                line(d, (12., 14.), (15., 9.));
-                line(d, (18., 7.), (21., 4.));
+                path(d, &[(9., 2.), (15., 2.)]);
+                path(d, &[(12., 13.5), (14.8, 9.3)]);
+                path(d, &[(18.8, 6.2), (20.4, 4.6)]);
             }
             Restart | Reset | Replay => {
-                arc(d, 12., 12.5, 8.8, 216., -171.);
+                arc(d, 12., 12.5, 8.8, -146., 176.);
                 path(d, &[(4.5, 2.), (4.5, 7.5), (10., 7.5)]);
                 if matches!(self, Replay) {
-                    d.tri([(10., 8.5), (16., 12.5), (10., 16.5)].map(pt), c);
+                    wedge(d, [(10.6, 9.6), (15., 12.5), (10.6, 15.4)]);
                 }
             }
             Monitor => {
                 path(d, &[(2., 4.), (22., 4.), (22., 17.), (2., 17.), (2., 4.)]);
-                bar(d, 11., 17., 2., 4.);
-                bar(d, 6., 20., 12., 2.);
+                path(d, &[(12., 17.), (12., 21.)]);
+                path(d, &[(7., 21.), (17., 21.)]);
             }
             User => {
                 arc(d, 12., 7., 4.4, 0., 360.);
@@ -176,26 +208,26 @@ impl Icon {
             Sabers => {
                 for flip in [false, true] {
                     let p = |x: f32, y| (if flip { 24. - x } else { x }, y);
-                    line(d, p(2., 2.), p(15., 15.));
-                    line(d, p(17., 17.), p(21., 21.));
-                    line(d, p(15., 19.), p(19., 15.));
+                    path(d, &[p(2., 2.), p(15., 15.)]);
+                    path(d, &[p(17., 17.), p(21., 21.)]);
+                    path(d, &[p(15., 19.), p(19., 15.)]);
                 }
             }
             Sliders => {
-                for (i, cx) in [8., 16., 9.].into_iter().enumerate() {
+                for (i, x) in [8., 16., 9.].into_iter().enumerate() {
                     let y = 5. + i as f32 * 7.;
-                    bar(d, 2., y - 1., 20., 2.);
-                    bar(d, cx - 2., y - 3., 4., 6.);
+                    path(d, &[(3., y), (21., y)]);
+                    dot(d, (x, y), 2.7);
                 }
             }
             Exit => {
                 arc(d, 12., 13., 8.7, -57., 237.);
-                bar(d, 10.8, 1., 2.4, 11.);
+                path(d, &[(12., 2.), (12., 11.5)]);
             }
             Music => {
                 path(d, &[(8., 18.), (8., 6.), (20., 3.), (20., 15.)]);
-                bar(d, 2., 16., 7., 5.);
-                bar(d, 14., 13., 7., 5.);
+                dot(d, (5.95, 18.), 3.1);
+                dot(d, (17.95, 15.), 3.1);
             }
             Edit => path(
                 d,
@@ -211,8 +243,8 @@ impl Icon {
             Trophy => {
                 arc(d, 12., 10., 6., 0., 180.);
                 path(d, &[(6., 10.), (6., 3.), (18., 3.), (18., 10.)]);
-                bar(d, 11., 16., 2., 5.);
-                bar(d, 7., 20., 10., 2.);
+                path(d, &[(12., 16.), (12., 21.)]);
+                path(d, &[(8., 21.), (16., 21.)]);
                 path(d, &[(6., 5.), (2., 5.), (3., 10.), (6., 11.)]);
                 path(d, &[(18., 5.), (22., 5.), (21., 10.), (18., 11.)]);
             }
@@ -223,20 +255,33 @@ impl Icon {
                     }
                 }
             }
+            // An arrow down to the ground.
+            Floor => {
+                path(d, &[(2., 17.), (22., 17.)]);
+                path(d, &[(12., 3.), (12., 13.)]);
+                path(d, &[(8., 9.), (12., 13.), (16., 9.)]);
+                for x in [6., 12., 18.] {
+                    path(d, &[(x + 1.5, 17.), (x - 1.5, 21.5)]);
+                }
+            }
+            // A controller with its end above the ground.
+            Controller => {
+                arc(d, 12., 6.5, 4.5, 180., 360.);
+                arc(d, 12., 13., 4.5, 0., 180.);
+                for x in [7.5, 16.5] {
+                    path(d, &[(x, 6.5), (x, 13.)]);
+                }
+                dot(d, (12., 7.), 1.7);
+                path(d, &[(3., 22.), (21., 22.)]);
+            }
             Filter => {
-                for i in 0..3 {
-                    bar(
-                        d,
-                        2. + i as f32 * 4.,
-                        5. + i as f32 * 6.,
-                        20. - i as f32 * 8.,
-                        2.,
-                    );
+                for (y, half) in [(6., 9.), (12., 5.), (18., 1.)] {
+                    path(d, &[(12. - half, y), (12. + half, y)]);
                 }
             }
             Download => {
                 path(d, &[(6., 10.), (12., 16.), (18., 10.)]);
-                bar(d, 11., 2., 2., 13.);
+                path(d, &[(12., 3.), (12., 16.)]);
                 path(d, &[(3., 16.), (3., 21.), (21., 21.), (21., 16.)]);
             }
         }

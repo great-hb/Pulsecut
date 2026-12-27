@@ -268,15 +268,16 @@ pub(super) fn detail(
     gradient(
         d,
         [980., -28., 600., 254.],
+        11.,
         -0.016,
         [0.062, 0.184, 0.259, 1.],
         library::BG,
     );
     let rank = rank(x);
     if let Some(s) = slot {
-        d.image(s, 1002., -8., 220., 220.);
+        d.image(s, [1002., -8., 220., 220.], corner(220.));
     } else {
-        round(d, 1002., -8., 220., 220., 18., 0., FIELD);
+        round(d, 1002., -8., 220., 220., corner(220.), 0., FIELD);
         let icon = if rank.is_some() {
             Icon::User
         } else {

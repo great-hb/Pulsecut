@@ -211,7 +211,7 @@ impl App {
             ),
             (
                 228.,
-                Icon::Grid,
+                Icon::Floor,
                 "Floor level",
                 "Touch the floor with this controller, then press its trigger.",
                 "Reset floor level",
@@ -219,7 +219,7 @@ impl App {
             ),
             (
                 352.,
-                Icon::Sliders,
+                Icon::Controller,
                 "Controller end",
                 measured,
                 "Calibrate controller",

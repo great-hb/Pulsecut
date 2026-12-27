@@ -555,17 +555,19 @@ impl App {
                     ((834. - y - 13.) / 78.).min(1.),
                 ];
                 if bounds[0] < bounds[1] {
-                    d.image_slice(slot, 122., y + 13., 78., 78., bounds);
+                    d.image_slice(slot, [122., y + 13., 78., 78.], bounds, corner(78.));
                 }
-            } else if y >= 106. && y + 102. <= 834. {
-                round(d, 122., y + 13., 78., 78., 12., 0.007, FIELD);
-                if let Some(rank) = layout::rank(x) {
-                    let place = rank.to_string();
-                    let h = if place.len() > 5 { 19. } else { 24. };
-                    mid(d, 122., y + 52. - h * 0.75, h, 78., LILAC, &place);
-                } else {
-                    Icon::Music.draw(d, 161., y + 52., 34., LILAC);
-                }
+            } else {
+                d.band(106., 834., |d| {
+                    round(d, 122., y + 13., 78., 78., corner(78.), 0.007, FIELD);
+                    if let Some(rank) = layout::rank(x) {
+                        let place = rank.to_string();
+                        let h = if place.len() > 5 { 19. } else { 24. };
+                        mid(d, 122., y + 52. - h * 0.75, h, 78., LILAC, &place);
+                    } else {
+                        Icon::Music.draw(d, 161., y + 52., 34., LILAC);
+                    }
+                });
             }
             d.text_band(106., 834., |d| {
                 let saved = x["path"].is_string();

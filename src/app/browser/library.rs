@@ -165,7 +165,9 @@ pub(super) const LILAC: C = [0.76, 0.69, 1., 1.];
 pub(super) fn surface(d: &mut Draw, x: f32, y: f32, w: f32, h: f32, color: C) {
     round(d, x, y, w, h, 21., -0.033, EDGE);
     round(d, x + 1.5, y + 1.5, w - 3., h - 3., 20., -0.027, BG);
-    gradient(d, [x + 22., y + 1.5, w - 44., 3.], -0.020, color, BG);
+    // The colored line fades out toward both corners.
+    gradient(d, [x + 22., y + 1.5, 70., 3.], 0., -0.020, BG, color);
+    gradient(d, [x + 92., y + 1.5, w - 114., 3.], 0., -0.020, color, BG);
 }
 impl App {
     pub(in crate::app) fn library_menu(&mut self, b: &mut Button<'_>, cursor: (f32, f32)) {
@@ -379,9 +381,11 @@ impl App {
             ];
             if bounds[0] < bounds[1] {
                 if let Some(slot) = s.cover.as_deref().and_then(|p| self.covers.slot(p)) {
-                    d.image_slice(slot, -49., image_y, 58., 58., bounds);
-                } else if bounds == [0., 1.] {
-                    cover(d, &self.covers, s, -49., image_y, 58.);
+                    d.image_slice(slot, [-49., image_y, 58., 58.], bounds, corner(58.));
+                } else {
+                    d.band(TOP, END, |d| {
+                        cover(d, &self.covers, s, -49., image_y, 58.);
+                    });
                 }
             }
             let fav = self.prefs.favorites.contains(&s.audio);
@@ -533,7 +537,7 @@ impl App {
             .and_then(|p| self.covers.tint(p))
             .unwrap_or(ACCENT);
         let rich = std::array::from_fn(|i| if i == 3 { 1. } else { BG[i] + 0.33 * tint[i] });
-        gradient(d, [665., 123., 611., 182.], -0.016, rich, BG);
+        gradient(d, [665., 123., 611., 182.], 11., -0.016, rich, BG);
         cover(d, &self.covers, s, X, 130., 168.);
         // The whole cover plays or stops the preview.
         let preview = self.preview_audio.is_some();
@@ -651,7 +655,7 @@ impl App {
         {
             let x = X + W / 4. * i as f32;
             if i > 0 {
-                rect(d, x, 515., 1.5, 39., 0., EDGE);
+                rect(d, x - 1., 515., 2., 39., 0., EDGE);
             }
             mid(d, x, 505., 20., W / 4., MUTED, name);
             mid(d, x, 530., 25., W / 4., WHITE, &value);

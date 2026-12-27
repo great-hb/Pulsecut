@@ -29,39 +29,29 @@ pub(super) const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-fn gradient(d: &mut Draw, [x, y, w, h]: [f32; 4], z: f32, a: C, b: C) {
-    let [p, q, r, s] = [
-        panel(x, y, z),
-        panel(x + w, y, z),
-        panel(x + w, y + h, z),
-        panel(x, y + h, z),
-    ];
-    d.tri_colors([p, q, r], [a, b, b]);
-    d.tri_colors([p, r, s], [a, b, a]);
-}
-pub(in crate::app) fn round(d: &mut Draw, x: f32, y: f32, w: f32, h: f32, r: f32, z: f32, c: C) {
-    let r = r.min(w * 0.5).min(h * 0.5);
-    if w > 2. * r {
-        rect(d, x + r, y, w - 2. * r, h, z, c);
+/// A rounded shape that fades from one color on the left to another on the right.
+fn gradient(d: &mut Draw, [x, y, w, h]: [f32; 4], r: f32, z: f32, a: C, b: C) {
+    if w <= 0. || h <= 0. {
+        return;
     }
-    if h > 2. * r {
-        rect(d, x, y + r, r, h - 2. * r, z, c);
-        rect(d, x + w - r, y + r, r, h - 2. * r, z, c);
-    }
-    for (cx, cy, sx, sy) in [
-        (x + r, y + r, -1., -1.),
-        (x + w - r, y + r, 1., -1.),
-        (x + r, y + h - r, -1., 1.),
-        (x + w - r, y + h - r, 1., 1.),
-    ] {
-        let mut p = panel(cx + sx * r, cy, z);
-        for i in 1..=5 {
-            let (s, t) = (i as f32 * std::f32::consts::FRAC_PI_2 / 5.).sin_cos();
-            let q = panel(cx + sx * t * r, cy + sy * s * r, z);
-            d.tri([panel(cx, cy, z), p, q], c);
-            p = q;
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.);
+    let mut last = None;
+    for (at, inset) in crate::draw::rounded(w, r) {
+        let top = panel(x + at, y + inset, z);
+        let bottom = panel(x + at, y + h - inset, z);
+        let tint: C = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * at / w);
+        if let Some((high, low, before)) = last.replace((top, bottom, tint)) {
+            d.tri_colors([high, top, bottom], [before, tint, tint]);
+            d.tri_colors([high, bottom, low], [before, tint, before]);
         }
     }
+}
+pub(in crate::app) fn round(d: &mut Draw, x: f32, y: f32, w: f32, h: f32, r: f32, z: f32, c: C) {
+    gradient(d, [x, y, w, h], r, z, c, c);
+}
+/// The corner radius that suits a square picture of this size.
+pub(in crate::app) fn corner(size: f32) -> f32 {
+    (0.15 * size).min(4. + 0.065 * size)
 }
 fn fit(d: &mut Draw, text: &str, h: f32, w: f32) -> String {
     if d.measure(text, h) <= w {
@@ -151,6 +141,7 @@ pub(super) fn backdrop(d: &mut Draw) {
     gradient(
         d,
         [30., 79., 1140., 2.],
+        1.,
         -0.018,
         HAIRLINE,
         [0.078, 0.112, 0.196, 1.],
@@ -248,6 +239,35 @@ pub(super) fn locked_toggle(d: &mut Draw, b: &mut Button<'_>, [x, y, w, h]: [f32
     round(d, x + 31., y + 4., 23., 23., 11.5, 0.014, MUTED);
 }
 
+/// Half the width of a slider's handle.
+fn knob(kind: Track) -> f32 {
+    if matches!(kind, Track::Practice) {
+        13.
+    } else {
+        10.
+    }
+}
+/// The middle of a slider's handle, which stays inside the track.
+fn handle(kind: Track, x: f32, w: f32, position: f32) -> f32 {
+    let r = knob(kind);
+    x + r + (w - 2. * r) * position.clamp(0., 1.)
+}
+/// The slider position whose handle is under a pointer.
+pub(super) fn track_at(kind: Track, x: f32, w: f32, pointer: f32) -> f32 {
+    let r = knob(kind);
+    ((pointer - x - r) / (w - 2. * r)).clamp(0., 1.)
+}
+#[test]
+fn sliders_take_the_value_under_the_handle() {
+    for kind in [Track::Practice, Track::Njs] {
+        for position in [0., 0.25, 0.7, 1.] {
+            let at = handle(kind, 40., 300., position);
+            assert!((track_at(kind, 40., 300., at) - position).abs() < 1e-5);
+        }
+        assert_eq!(track_at(kind, 40., 300., 40.), 0.);
+        assert_eq!(track_at(kind, 40., 300., 340.), 1.);
+    }
+}
 pub(super) fn track(
     d: &mut Draw,
     [x, y, w, h]: [f32; 4],
@@ -255,14 +275,9 @@ pub(super) fn track(
     position: f32,
     hover: Option<f32>,
 ) {
-    let tint = GREEN;
     let cy = y + h * 0.5;
-    let extent = w * position.clamp(0., 1.);
-    let r = if matches!(kind, Track::Practice) {
-        13.
-    } else {
-        10.
-    };
+    let r = knob(kind);
+    let at = handle(kind, x, w, position);
     round(
         d,
         x,
@@ -273,13 +288,22 @@ pub(super) fn track(
         0.,
         if hover.is_some() { HAIRLINE } else { SURFACE },
     );
-    if extent > 0. {
-        round(d, x, cy - 5., extent, 10., 5., 0.004, tint);
-    }
-    round(d, x + extent - r, cy - r, 2. * r, 2. * r, r, 0.009, WHITE);
-    if let Some(at) = hover {
+    round(d, x, cy - 5., at - x, 10., 5., 0.004, GREEN);
+    round(d, at - r, cy - r, 2. * r, 2. * r, r, 0.009, WHITE);
+    if let Some(pointer) = hover {
+        let at = pointer.max(x + r).min(x + w - r);
         round(d, at - 3., cy - 15., 6., 30., 3., 0.012, GOLD);
     }
+}
+/// Titles that show as an icon.
+pub(super) fn symbol(title: &str) -> Option<Icon> {
+    Some(match title {
+        "−" => Icon::Minus,
+        "+" => Icon::Plus,
+        "‹" => Icon::Left,
+        "›" => Icon::Right,
+        _ => return None,
+    })
 }
 pub(super) fn button(
     d: &mut Draw,
@@ -291,7 +315,8 @@ pub(super) fn button(
 ) {
     if let Action::Rail(fraction) | Action::SortRail(fraction) | Action::ChartRail(fraction) = a {
         let cx = x + w * 0.5;
-        let thumb = if over || active { 50. } else { 38. };
+        // Dragging counts on this length.
+        let thumb = 50.;
         let bar = if over || active { 12. } else { 7. };
         round(d, cx - 3., y, 6., h, 3., 0.000, HAIRLINE);
         round(
@@ -322,16 +347,11 @@ pub(super) fn button(
                     SELECT
                 },
             );
-            round(
-                d,
-                x,
-                y + 2.,
-                5.,
-                (h - 4.).max(1.),
-                3.,
-                0.008,
-                if active { GREEN } else { WHITE },
-            );
+            // A chart has the color of its difficulty there.
+            if h > 26. && !matches!(a, Action::Discover("chart", _)) {
+                let mark = if active { GREEN } else { WHITE };
+                round(d, x + 4., y + 10., 5., h - 20., 2.5, 0.008, mark);
+            }
         }
         return;
     }
@@ -339,17 +359,11 @@ pub(super) fn button(
         // The cover stays clear until a pointer is on it. Covers draw above
         // the panel, so lift the shade and icon over the artwork.
         if over {
+            let r = corner(w);
+            round(d, x - 3., y - 3., w + 6., h + 6., r + 3., 0.008, GREEN);
             d.menu_overlay(|d| {
                 let (cx, cy) = (x + w * 0.5, y + h * 0.5);
-                rect(d, x, y, w, h, 0., [0., 0., 0., 0.6]);
-                for [x, y, w, h] in [
-                    [x, y, w, 3.],
-                    [x, y + h - 3., w, 3.],
-                    [x, y + 3., 3., h - 6.],
-                    [x + w - 3., y + 3., 3., h - 6.],
-                ] {
-                    rect(d, x, y, w, h, 0.004, GREEN);
-                }
+                round(d, x, y, w, h, r, 0., [0., 0., 0., 0.6]);
                 let icon = if active { Icon::Stop } else { Icon::Play };
                 icon.draw(d, cx, cy, 76., WHITE);
             });
@@ -441,19 +455,20 @@ pub(super) fn button(
         );
     }
     if tab {
+        // Between the round corners. A narrow tab keeps most of its line.
+        let gap = (radius + 4.).min(w * 0.2);
+        let (thick, tint) = if active { (4., GREEN) } else { (2., HAIRLINE) };
+        let top = y + h - 5. - thick * 0.5;
         round(
             d,
-            x + 10.,
-            y + h - 4.,
-            w - 20.,
-            if active { 4. } else { 2. },
-            1.,
+            x + gap,
+            top,
+            w - 2. * gap,
+            thick,
+            thick * 0.5,
             0.007,
-            if active { GREEN } else { HAIRLINE },
+            tint,
         );
-    }
-    if row && active && h > 17. {
-        round(d, x + 2., y + 6., 5., h - 12., 2.5, 0.008, GREEN);
     }
     if title.is_empty() {
         return;
@@ -524,6 +539,10 @@ pub(super) fn button(
     } else {
         16.
     };
+    if let Some(symbol) = symbol(title) {
+        symbol.draw(d, x + w * 0.5, y + h * 0.5, max_size * 1.2, color);
+        return;
+    }
     let margin = if matches!(a, Action::Library(BrowseAction::Filter(1, _))) {
         4.
     } else {
@@ -569,17 +588,18 @@ pub(super) fn mirror(d: &mut Draw, b: &mut Button<'_>, x: f32, y: f32, w: f32, h
 }
 fn cover(d: &mut Draw, cache: &crate::covers::Covers, s: &Song, x: f32, y: f32, size: f32) {
     if let Some(slot) = s.cover.as_deref().and_then(|p| cache.slot(p)) {
-        d.image(slot, x, y, size, size);
+        d.image(slot, [x, y, size, size], corner(size));
     } else {
         gradient(
             d,
             [x, y, size, size],
+            corner(size),
             0.010,
             [0.19, 0.19, 0.39, 1.],
             [0.05, 0.36, 0.48, 1.],
         );
-        let h = 0.48 * size;
-        mid(d, x, y + 0.23 * size, h, size, WHITE, "♪");
+        let half = size * 0.5;
+        Icon::Music.draw(d, x + half, y + half, size * 0.46, WHITE);
     }
 }
 /// A change written with its sign. Zero has none.

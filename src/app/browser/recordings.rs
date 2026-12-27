@@ -339,7 +339,7 @@ impl App {
             if let Some(slot) = art {
                 let part = list.window(y + 5., 47.);
                 if part[0] < part[1] {
-                    d.image_slice(slot, 43., y + 5., 47., 47., part);
+                    d.image_slice(slot, [43., y + 5., 47., 47.], part, corner(47.));
                 }
             }
             list.clip(d, y, 57., |d| {

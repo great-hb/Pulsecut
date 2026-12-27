@@ -12,7 +12,6 @@ const FLAG_SLOT: usize = 23;
 const FLAGS: &[u8] = include_bytes!("../../assets/flags.bin");
 const FLAG_SIZE: usize = 2 + 32 * 20 * 4;
 const GOLD: C = [1., 0.79, 0.37, 1.];
-const SURFACE: C = [0.041, 0.066, 0.101, 1.];
 #[derive(Clone, Copy)]
 pub(super) enum ScoreAction {
     Filters,
@@ -287,7 +286,8 @@ impl App {
 
 /// Shown while a profile picture loads and for players without one.
 fn no_avatar(d: &mut Draw, x: f32, y: f32, size: f32) {
-    browser::round(d, x, y, size, size, 5., 0.008, SURFACE);
+    let radius = browser::corner(size);
+    browser::round(d, x, y, size, size, radius, 0.008, browser::SURFACE);
     let (cx, cy) = (x + size * 0.5, y + size * 0.5);
     browser::Icon::User.draw(d, cx, cy, size * 0.62, MUTED);
 }
@@ -476,15 +476,18 @@ impl Boards {
     }
     pub(super) fn avatar(&self, d: &mut Draw, index: usize, x: f32, y: f32, size: f32) {
         if self.avatars.get(index) == Some(&true) {
-            d.image(1 + index, x, y, size, size);
+            d.image(1 + index, [x, y, size, size], browser::corner(size));
         } else {
             no_avatar(d, x, y, size);
         }
     }
-    pub(super) fn flag(&self, d: &mut Draw, index: usize, x: f32, y: f32) {
-        if let Some(Some(slot)) = self.flags.get(index) {
-            d.image(*slot, x, y, 32., 20.);
-        }
+    /// Draw the flag of a row. Returns false when there is none.
+    pub(super) fn flag(&self, d: &mut Draw, index: usize, x: f32, y: f32) -> bool {
+        let Some(Some(slot)) = self.flags.get(index) else {
+            return false;
+        };
+        d.image(*slot, [x, y, 32., 20.], 3.);
+        true
     }
 }
 
@@ -651,7 +654,9 @@ impl Boards {
                 browser::line(d, 114., 92., 26., 130., GOLD, &rank);
                 let x = 128. + d.measure(&rank, 26.).min(130.);
                 browser::line(d, x, 92., 26., 806. - x, WHITE, &display(&v["name"]));
-                browser::line(d, 817., 96., 18., 105., MUTED, &display(&v["country"]));
+                let flag = self.flag(d, i, 817., 95.);
+                let at = if flag { 858. } else { 817. };
+                browser::line(d, at, 96., 18., 105., MUTED, &display(&v["country"]));
                 for (x, w, text, color) in [
                     (114., 185., digits(&v["modified"]), WHITE),
                     (309., 150., stat(&v["accuracy"], 3, "%"), GREEN),
@@ -660,7 +665,7 @@ impl Boards {
                     (817., 265., dated(&v["date"]), MUTED),
                 ] {
                     if !text.is_empty() {
-                        browser::round(d, x, 128., w, 35., 7., 0.001, SURFACE);
+                        browser::round(d, x, 128., w, 35., 9., 0.001, browser::SLAB);
                         browser::mid(d, x, 135., 18., w, color, &text);
                     }
                 }
@@ -886,10 +891,9 @@ fn show_fields(
                 continue;
             }
             let x = 36. + column as f32 * (w + 12.);
-            browser::round(d, x, high, w, height, 8., 0., SURFACE);
+            browser::round(d, x, high, w, height, 10., 0., browser::SLAB);
             scroll.clip(d, y, 59., |d| {
                 let name = display(&pair[0]);
-                label(d, x + 12., y + 5., 15., w - 24., MUTED, &name);
                 let text = if name.ends_with("(UTC)")
                     || matches!(name.as_str(), "Date" | "Ranked" | "Ranked since")
                 {
@@ -902,7 +906,11 @@ fn show_fields(
                 } else {
                     20.
                 };
-                label_lines(d, x + 12., y + 23., size, w - 24., WHITE, &text, 2);
+                // Two lines fill the card, one stands in its middle.
+                let two = d.measure(&text, size * UNIT) > (w - 24.) * UNIT;
+                let top = if two { y } else { y + 5. };
+                label(d, x + 12., top + 5., 15., w - 24., MUTED, &name);
+                label_lines(d, x + 12., top + 23., size, w - 24., WHITE, &text, 2);
             });
         }
     }
@@ -968,12 +976,13 @@ fn draw_grid(d: &mut Draw, b: &mut Button<'_>, data: &Value, mode: usize) {
         let x = 36. + (i % 4) as f32 * 285.;
         let y = 272. + (i / 4) as f32 * 110.;
         let weight = ((v - low) / (high - low).max(0.0001)).clamp(0., 1.) as f32;
-        rect(
+        browser::round(
             d,
             x,
             y,
             276.,
             102.,
+            14.,
             0.,
             if v > 0. {
                 [
@@ -983,7 +992,7 @@ fn draw_grid(d: &mut Draw, b: &mut Button<'_>, data: &Value, mode: usize) {
                     1.,
                 ]
             } else {
-                SURFACE
+                browser::SLAB
             },
         );
         let s = if v > 0. {
@@ -1119,9 +1128,9 @@ fn draw_graph(
         rect(
             d,
             110.,
-            275. + t * 286.,
+            274. + t * 286.,
             1040.,
-            1.,
+            2.,
             0.,
             [0.13, 0.18, 0.25, 1.],
         );
@@ -1141,7 +1150,7 @@ fn draw_graph(
     label(d, 110., 574., 16., 180., MUTED, &start);
     label(d, end_x, 574., 16., 90., MUTED, &end);
     if hover {
-        rect(d, pointer.0, 275., 1.5, 286., 0.009, WHITE);
+        rect(d, pointer.0 - 1., 275., 2., 286., 0.009, WHITE);
         // The values follow the line and stay clear of the times at both ends.
         let mut shown = vec![(time(fraction), WHITE)];
         for (key, color) in &series {
