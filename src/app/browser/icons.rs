@@ -1,5 +1,6 @@
 //! Panel-space symbols. Keep the same stroke weight at every menu scale.
 use super::*;
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy)]
 pub(in crate::app) enum Icon {
@@ -40,20 +41,25 @@ pub(in crate::app) enum Icon {
 type Point = (f32, f32);
 /// Half the width of every stroke, on the grid of 24.
 const PEN: f32 = 1.05;
+/// Sine and cosine of the corners of a dot.
+static CORNERS: LazyLock<[(f32, f32); 16]> =
+    LazyLock::new(|| std::array::from_fn(|i| (i as f32 * std::f32::consts::TAU / 16.).sin_cos()));
 
 impl Icon {
     pub(in crate::app) fn draw(self, d: &mut Draw, x: f32, y: f32, size: f32, c: C) {
         use Icon::*;
         let scale = size / 24.;
         let pt = |(a, b): Point| panel(x + (a - 12.) * scale, y + (b - 12.) * scale, 0.012);
+        let corners = &*CORNERS;
         let dot = |d: &mut Draw, (a, b): Point, r: f32| {
-            let sides = if r * scale > 2.5 { 16 } else { 8 };
-            let p = |i: usize| {
-                let (sin, cos) = (i as f32 * std::f32::consts::TAU / sides as f32).sin_cos();
-                pt((a + r * cos, b + r * sin))
-            };
-            for i in 2..sides {
-                d.tri([p(0), p(i - 1), p(i)], c);
+            // Every second corner is enough for a small dot.
+            let step = if r * scale > 2.5 { 1 } else { 2 };
+            let p = |i: usize| pt((a + r * corners[i].1, b + r * corners[i].0));
+            let (first, mut last) = (p(0), p(step));
+            for i in (2 * step..16).step_by(step) {
+                let next = p(i);
+                d.tri([first, last, next], c);
+                last = next;
             }
         };
         // Strokes with round joins and ends.
@@ -77,22 +83,22 @@ impl Icon {
         let arc = |d: &mut Draw, x: f32, y: f32, r: f32, from: f32, to: f32| {
             let sweep = (to - from).to_radians();
             let pieces = (sweep.abs() * (1.25 * r * scale).sqrt()).ceil().max(4.) as usize;
-            let at = |i: usize, r: f32| {
+            // Inner edge, center and outer edge of the stroke.
+            let at = |i: usize| {
                 let turn = from.to_radians() + sweep * i as f32 / pieces as f32;
-                (x + r * turn.cos(), y + r * turn.sin())
+                let (cos, sin) = (turn.cos(), turn.sin());
+                [r - PEN, r, r + PEN].map(|r| (x + r * cos, y + r * sin))
             };
-            for i in 0..pieces {
-                let sides = [
-                    at(i, r - PEN),
-                    at(i, r + PEN),
-                    at(i + 1, r + PEN),
-                    at(i + 1, r - PEN),
-                ];
-                d.quad(sides.map(pt), c);
+            let start = at(0);
+            let mut last = start;
+            for i in 1..=pieces {
+                let next = at(i);
+                d.quad([last[0], last[2], next[2], next[0]].map(pt), c);
+                last = next;
             }
             if (to - from).abs() < 360. {
-                dot(d, at(0, r), PEN);
-                dot(d, at(pieces, r), PEN);
+                dot(d, start[1], PEN);
+                dot(d, last[1], PEN);
             }
         };
         // A filled triangle with the same round corners.

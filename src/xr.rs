@@ -669,6 +669,7 @@ type GlRenderbufferStorage = unsafe extern "system" fn(u32, u32, i32, i32);
 type GlFramebufferRenderbuffer = unsafe extern "system" fn(u32, u32, u32, u32);
 type GlDeleteRenderbuffers = unsafe extern "system" fn(i32, *const u32);
 type GlViewport = unsafe extern "system" fn(i32, i32, i32, i32);
+type GlFlush = unsafe extern "system" fn();
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Buttons {
@@ -739,6 +740,7 @@ struct Gl {
     framebuffer_renderbuffer: GlFramebufferRenderbuffer,
     delete_renderbuffers: GlDeleteRenderbuffers,
     viewport: GlViewport,
+    flush: GlFlush,
     framebuffer: u32,
     depth: [u32; 2],
 }
@@ -2129,13 +2131,14 @@ impl Xr {
                     srgb: sc.srgb,
                 },
             );
-            if let Err(error) = eyes[i].finish() {
-                output = Err(error);
-                break;
-            }
         }
+        // Submit both eyes at once, then hand them to the runtime.
         unsafe {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            (gl.flush)();
+        }
+        for eye in eyes {
+            output = output.and(eye.finish());
         }
         output
     }
@@ -2433,6 +2436,7 @@ unsafe fn load_gl(loader: HMODULE) -> Result<Gl> {
         framebuffer_renderbuffer: symbol(loader, b"glFramebufferRenderbuffer\0")?,
         delete_renderbuffers: symbol(loader, b"glDeleteRenderbuffers\0")?,
         viewport: symbol(loader, b"glViewport\0")?,
+        flush: symbol(loader, b"glFlush\0")?,
         framebuffer: 0,
         depth: [0; 2],
     };

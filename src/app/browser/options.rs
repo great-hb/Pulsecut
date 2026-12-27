@@ -749,9 +749,7 @@ impl App {
                 self.prefs.colors.apply(&mut self.draw);
                 if old != self.draw.scheme {
                     self.trails.clear();
-                    if let Err(e) = self.draw.update_saber(&self.prefs.model.saber) {
-                        self.error = format!("Saber colors unavailable. {e}");
-                    }
+                    self.draw.update_saber(&self.prefs.model.saber);
                 }
                 self.save_prefs();
                 return;

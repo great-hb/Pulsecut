@@ -311,10 +311,65 @@ fn list_outputs(known: &[OutputDevice]) -> Result<Vec<OutputDevice>> {
     }
 }
 
+/// How much of the song the output has played. Asking Windows takes a while, and
+/// the output moves on evenly, so the time between two readings is added here.
+struct Position {
+    start: Instant,
+    /// Song samples per second of real time.
+    hz: u32,
+    /// Microseconds from `start` to the last reading in the upper half, samples
+    /// in the lower half. The time is 0 while the output stands still.
+    reading: AtomicU64,
+}
+
+impl Position {
+    /// Most seconds to add. An output that stops is ahead by no more than this.
+    const LIMIT: f64 = 0.03;
+
+    fn new(hz: u32) -> Self {
+        Self {
+            start: Instant::now(),
+            hz,
+            reading: AtomicU64::new(0),
+        }
+    }
+    fn micros(&self) -> u32 {
+        (self.start.elapsed().as_micros() as u32).max(1)
+    }
+    fn samples(&self) -> u32 {
+        self.reading.load(Ordering::Acquire) as u32
+    }
+    fn moving(&self) -> bool {
+        self.reading.load(Ordering::Acquire) >> 32 != 0
+    }
+    fn update(&self, samples: u32) {
+        let at = if samples == self.samples() {
+            0
+        } else {
+            self.micros()
+        };
+        self.reading
+            .store((at as u64) << 32 | samples as u64, Ordering::Release);
+    }
+    fn stop(&self, samples: u32) {
+        self.reading.store(samples as u64, Ordering::Release);
+    }
+    /// Seconds of the song that have played.
+    fn seconds(&self) -> f32 {
+        let reading = self.reading.load(Ordering::Acquire);
+        let (at, mut samples) = ((reading >> 32) as u32, reading as u32 as f64);
+        if at != 0 {
+            let age = self.micros().wrapping_sub(at) as f64 * 1e-6;
+            samples += age.min(Self::LIMIT) * self.hz as f64;
+        }
+        (samples / RATE as f64) as f32
+    }
+}
+
 pub struct Audio {
     worker_tx: SyncSender<SongCommand>,
     worker: Option<thread::JoinHandle<()>>,
-    position_samples: Arc<AtomicU64>,
+    position: Arc<Position>,
     wall_target: Arc<AtomicU32>,
     rate: f32,
     base: f32,
@@ -516,8 +571,8 @@ impl Audio {
         let hz = hz as u32;
         let (worker_tx, worker_rx) = mpsc::sync_channel(4);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let position_samples = Arc::new(AtomicU64::new(0));
-        let worker_position = Arc::clone(&position_samples);
+        let position = Arc::new(Position::new(hz));
+        let worker_position = Arc::clone(&position);
         let wall_target = Arc::new(AtomicU32::new(0));
         let beats = Arc::new(Mutex::new(Beats::default()));
         let source = Source {
@@ -554,7 +609,7 @@ impl Audio {
         Ok(Self {
             worker_tx,
             worker: Some(worker),
-            position_samples,
+            position,
             wall_target,
             rate,
             base: start,
@@ -591,8 +646,7 @@ impl Audio {
             let _ = ack_rx.recv();
         }
         if pause {
-            let device_time =
-                self.base + self.position_samples.load(Ordering::Acquire) as f32 / RATE as f32;
+            let device_time = self.base + self.position.seconds();
             self.t = self.t.max(device_time.min(self.end));
         }
         self.paused = pause;
@@ -615,8 +669,7 @@ impl Audio {
         let now = Instant::now();
         let estimated = self.t + (now - self.last).as_secs_f32() * self.rate;
         self.last = now;
-        let worker_pos =
-            self.base + self.position_samples.load(Ordering::Acquire) as f32 / RATE as f32;
+        let worker_pos = self.base + self.position.seconds();
         let t = if self.t < self.end - 0.05 && worker_pos < self.end - 0.025 {
             estimated.clamp(worker_pos - 0.01, worker_pos + 0.025 * self.rate)
         } else {
@@ -732,7 +785,7 @@ fn song_worker(
     mut source: Source,
     held: bool,
     settings: Settings,
-    position_samples: Arc<AtomicU64>,
+    position: Arc<Position>,
     commands: Receiver<SongCommand>,
     ready: SyncSender<std::result::Result<String, String>>,
 ) {
@@ -781,11 +834,22 @@ fn song_worker(
     }
 
     let mut clock_origin = Instant::now();
+    let mut started = clock_origin;
     let mut paused = held;
-    let mut paused_samples = 0u64;
+    let mut paused_samples = 0u32;
     let mut running = true;
     while running {
-        match commands.recv_timeout(Duration::from_millis(1)) {
+        let command = if paused {
+            commands
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            // The output starts in uneven steps, and the song time keeps its
+            // distance from them for the rest of the song.
+            let even = position.moving() && started.elapsed() > Duration::from_secs(1);
+            commands.recv_timeout(Duration::from_millis(if even { 8 } else { 1 }))
+        };
+        match command {
             Ok(SongCommand::PreviewTail { from, pcm: tail }) => {
                 append_preview(Arc::make_mut(&mut source.pcm), from, &tail);
             }
@@ -794,15 +858,14 @@ fn song_worker(
                     unsafe {
                         if next_paused {
                             waveOutPause(out);
-                            update_wave_position(out, &fmt, &position_samples, clock_origin);
-                            paused_samples = position_samples.load(Ordering::Acquire);
+                            paused_samples = wave_position(out, &fmt, clock_origin);
+                            position.stop(paused_samples);
                             paused = true;
                         } else {
                             let rewind =
                                 Duration::from_secs_f64(paused_samples as f64 / source.hz as f64);
-                            clock_origin = Instant::now()
-                                .checked_sub(rewind)
-                                .unwrap_or_else(Instant::now);
+                            started = Instant::now();
+                            clock_origin = started.checked_sub(rewind).unwrap_or(started);
                             waveOutRestart(out);
                             paused = false;
                         }
@@ -817,7 +880,7 @@ fn song_worker(
         if !running || paused {
             continue;
         }
-        update_wave_position(out, &fmt, &position_samples, clock_origin);
+        position.update(wave_position(out, &fmt, clock_origin));
         for buffer in &mut stream {
             if buffer.queued
                 && unsafe { std::ptr::read_volatile(std::ptr::addr_of!(buffer.header.dwFlags)) }
@@ -843,29 +906,21 @@ fn queue_song_buffer(out: HWAVEOUT, buffer: &mut SongBuffer, source: &mut Source
     Ok(())
 }
 
-fn update_wave_position(
-    out: HWAVEOUT,
-    fmt: &WAVEFORMATEX,
-    position_samples: &AtomicU64,
-    clock_origin: Instant,
-) {
+fn wave_position(out: HWAVEOUT, fmt: &WAVEFORMATEX, clock_origin: Instant) -> u32 {
     let sample_rate = fmt.nSamplesPerSec;
-    let estimated = clock_origin.elapsed().as_secs_f64() * sample_rate as f64;
-    let mut position = estimated.max(0.0) as u64;
     unsafe {
         let mut time: MMTIME = zeroed();
         time.wType = TIME_SAMPLES;
-        if waveOutGetPosition(out, &mut time, size_of::<MMTIME>() as u32) == 0 {
-            let union = time.u;
-            let device_position = match time.wType {
-                TIME_SAMPLES => *union.sample() as u64,
-                TIME_BYTES => *union.cb() as u64 / fmt.nBlockAlign as u64,
-                _ => (*union.ms() as u64 * sample_rate as u64) / 1000,
-            };
-            position = device_position;
+        if waveOutGetPosition(out, &mut time, size_of::<MMTIME>() as u32) != 0 {
+            return (clock_origin.elapsed().as_secs_f64() * sample_rate as f64) as u32;
+        }
+        let union = time.u;
+        match time.wType {
+            TIME_SAMPLES => *union.sample(),
+            TIME_BYTES => *union.cb() / fmt.nBlockAlign as u32,
+            _ => (*union.ms() as u64 * sample_rate as u64 / 1000) as u32,
         }
     }
-    position_samples.store(position, Ordering::Release);
 }
 
 fn close_song_output(out: HWAVEOUT, stream: &mut [SongBuffer]) {
@@ -1610,6 +1665,30 @@ mod tests {
     }
 }
 
+#[test]
+fn the_song_moves_on_between_two_readings() {
+    // At double speed, two song samples play for each one at the usual speed.
+    let position = Position::new(RATE * 2);
+    let wait = || thread::sleep(Duration::from_millis(40));
+    wait();
+    assert_eq!(position.seconds(), 0.);
+    position.update(RATE);
+    assert!(position.moving());
+    assert!((1. ..1.06).contains(&position.seconds()));
+    wait();
+    assert_eq!(position.seconds(), 1.06);
+    // The same reading again means that the output stands still.
+    position.update(RATE);
+    assert!(!position.moving());
+    assert_eq!(position.seconds(), 1.);
+    position.update(RATE * 2);
+    assert!(position.seconds() >= 2.);
+    position.stop(RATE * 3);
+    wait();
+    assert_eq!(position.seconds(), 3.);
+    assert_eq!(position.samples(), RATE * 3);
+}
+
 /// Held by tests that play sound. Windows can stop every stream for about a
 /// second while another test opens many of them.
 #[cfg(test)]
@@ -1622,14 +1701,14 @@ fn windows_playback_and_pause() -> Result<()> {
     let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let preview = Audio::preview(&vec![0; RATE as usize], 0., 0.25, &Settings::default())?;
     sleep(Duration::from_millis(870));
-    assert!(preview.position_samples.load(Ordering::Acquire) > RATE as u64 / 2);
+    assert!(preview.position.samples() > RATE / 2);
     drop(preview);
     for rate in [1.0, 1.5] {
         let mut a = Audio::play(vec![0; RATE as usize * 4 * 12], 0.0, rate)?;
         sleep(Duration::from_millis(200)); // allow device startup before measuring
-        let start = a.position_samples.load(Ordering::Acquire);
+        let start = a.position.samples();
         sleep(Duration::from_millis(1_050)); // deliberately no render-thread polling
-        let finish = a.position_samples.load(Ordering::Acquire);
+        let finish = a.position.samples();
         let delta_seconds = finish.saturating_sub(start) as f64 / (RATE as f64 * rate as f64);
         println!(
             "waveOut device {} at {rate}x advanced {} samples ({delta_seconds:.3}s normalized)",
@@ -1647,13 +1726,13 @@ fn windows_playback_and_pause() -> Result<()> {
             "render clock did not follow device at {rate}x"
         );
         a.pause(true);
-        let paused_samples = a.position_samples.load(Ordering::Acquire);
+        let paused_samples = a.position.samples();
         sleep(Duration::from_millis(120));
-        assert_eq!(paused_samples, a.position_samples.load(Ordering::Acquire));
+        assert_eq!(paused_samples, a.position.samples());
         a.pause(false);
         sleep(Duration::from_millis(150));
         ensure!(
-            a.position_samples.load(Ordering::Acquire) > paused_samples,
+            a.position.samples() > paused_samples,
             "device position did not resume at {rate}x"
         );
     }

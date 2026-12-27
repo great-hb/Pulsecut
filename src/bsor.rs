@@ -108,8 +108,43 @@ pub struct Wall {
 
 /// Reads a BSOR file without exposing personal metadata or replay pose data.
 pub fn read(path: &Path) -> Result<Replay> {
-    let bytes = std::fs::read(path).with_context(|| format!("reading BSOR {}", path.display()))?;
+    let bytes = without_poses(path).with_context(|| format!("reading BSOR {}", path.display()))?;
     parse(&bytes).with_context(|| format!("parsing BSOR {}", path.display()))
+}
+
+/// The file with an empty frame list. Poses are most of a replay, so they stay on the disk.
+fn without_poses(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut bytes = Vec::new();
+    (&mut file).take(65536).read_to_end(&mut bytes)?;
+    if let Some((list, end)) = frame_list(&bytes) {
+        // A file that ends inside the list is read as it is and reported by the parser.
+        if end > bytes.len() && end as u64 <= size {
+            bytes.truncate(list);
+            bytes.extend([0; 4]);
+            file.seek(SeekFrom::Start(end as u64))?;
+        }
+    }
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Start and end of the frame list when it directly follows the replay info.
+fn frame_list(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut r = Reader::new(bytes);
+    r.skip(5).ok()?;
+    if r.u8().ok()? != 0 {
+        return None;
+    }
+    read_info(&mut r, &mut Replay::default(), None).ok()?;
+    if r.u8().ok()? != 1 {
+        return None;
+    }
+    let list = r.offset;
+    let count = r.count("frames").ok()?;
+    Some((list, r.offset + count * 92))
 }
 
 fn parse(bytes: &[u8]) -> Result<Replay> {
@@ -681,6 +716,53 @@ mod tests {
         );
         // The public data model has no player identity or pose members.
         assert_eq!(replay.notes.len(), 0);
+    }
+
+    #[test]
+    fn reading_past_the_poses_gives_the_same_result() {
+        let mut bytes = header();
+        info(&mut bytes);
+        bytes.push(1);
+        let list = bytes.len();
+        i32b(&mut bytes, 2000);
+        bytes.extend(vec![0; 2000 * 92]);
+        bytes.push(2);
+        i32b(&mut bytes, 2);
+        note(&mut bytes, 30010, 1., 0.5, 0);
+        note(&mut bytes, 30011, 2., 1.5, 2);
+        bytes.push(3);
+        i32b(&mut bytes, 1);
+        i32b(&mut bytes, 321);
+        f32b(&mut bytes, 0.75);
+        f32b(&mut bytes, 9.);
+        f32b(&mut bytes, 7.5);
+
+        let path = std::env::temp_dir().join(format!("pulsecut-{}.bsor", std::process::id()));
+        // Complete, cut off inside the poses, cut off after them, and a wrong frame count.
+        let mut wrong = bytes.clone();
+        wrong[list..list + 4].copy_from_slice(&(-1i32).to_le_bytes());
+        let files = [
+            bytes.clone(),
+            bytes[..100_000].to_vec(),
+            bytes[..bytes.len() - 3].to_vec(),
+            wrong,
+        ];
+        for (i, file) in files.iter().enumerate() {
+            std::fs::write(&path, file).unwrap();
+            match (read(&path), parse(file)) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!((i, a.score, a.version), (0, b.score, b.version));
+                    assert_eq!((a.notes, a.walls), (b.notes, b.walls));
+                    assert!(without_poses(&path).unwrap().len() < 1000);
+                }
+                (Err(a), Err(b)) => {
+                    assert!(i > 0);
+                    assert_eq!(a.root_cause().to_string(), b.root_cause().to_string());
+                }
+                _ => panic!("only one reader accepts file {i}"),
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
