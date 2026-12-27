@@ -2628,7 +2628,7 @@ impl App {
             if hidden || s.page != self.page {
                 self.release_slider();
             } else if let Some((x, _)) = rays[slot] {
-                action = Action::Track(s.track, ((x - s.x) / s.width).clamp(0., 1.));
+                action = Action::Track(s.track, browser::track_at(s.track, s.x, s.width, x));
             }
         }
         if clicked && !back {
@@ -2863,7 +2863,7 @@ impl App {
                             Action::SortRail(_) => Action::SortRail(mouse.1),
                             Action::ChartRail(_) => Action::ChartRail(mouse.1),
                             Action::Track(track, _) => {
-                                Action::Track(track, ((mouse.0 - x) / w).clamp(0., 1.))
+                                Action::Track(track, browser::track_at(track, x, w, mouse.0))
                             }
                             _ => a,
                         };
@@ -4159,12 +4159,12 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         let value = a.prefs.jump_value.unwrap();
         value % 10. == 0. && (value - ms).abs() <= 10.
     };
-    drag(a, -871., 527., true);
+    drag(a, -866., 527., true);
     assert!(near(a, 450.));
     // The slider follows the ray outside its own bounds until the trigger is released.
     drag(a, -300., 600., false);
     assert_eq!(a.prefs.jump_value, Some(1200.));
-    drag(a, -787., 480., false);
+    drag(a, -785., 480., false);
     assert!(near(a, 600.));
     assert!(a.slider.is_some_and(|s| s.unsaved));
     aim(a, 1, -1000., 85., false);
@@ -4786,7 +4786,8 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
             snapshot(a, "replay-pause")?;
             let end = a.movie.as_ref().unwrap().end();
             aim(a, 0, 696., 280., true);
-            assert!(a.watching() && (a.time - end * 0.5).abs() < 0.1);
+            // Within one pixel of the slider.
+            assert!(a.watching() && (a.time - end * 0.5).abs() < end / 484.);
             back(a);
             aim(a, 0, 255., 421., true);
             assert_eq!(a.hub.rows.len(), 10);

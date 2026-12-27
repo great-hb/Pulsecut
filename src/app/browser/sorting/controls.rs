@@ -519,17 +519,19 @@ fn draw_art(
         return;
     }
     if let Some(slot) = list.artwork.as_deref().and_then(|p| cache.slot(p)) {
-        d.image_slice(slot, x, y, size, size, [(hi - y) / size, (lo - y) / size]);
+        let part = [(hi - y) / size, (lo - y) / size];
+        d.image_slice(slot, [x, y, size, size], part, corner(size));
     } else {
-        gradient(
-            d,
-            [x, hi, size, lo - hi],
-            0.008,
-            [0.15, 0.21, 0.41, 1.],
-            [0.04, 0.32, 0.38, 1.],
-        );
-        if y + size * 0.25 >= hi && y + size * 0.75 <= lo {
-            Icon::List.draw(d, x + size * 0.5, y + size * 0.5, size * 0.5, WHITE);
-        }
+        d.band(top, bottom, |d| {
+            gradient(
+                d,
+                [x, y, size, size],
+                corner(size),
+                0.008,
+                [0.15, 0.21, 0.41, 1.],
+                [0.04, 0.32, 0.38, 1.],
+            );
+            Icon::List.draw(d, x + size * 0.5, y + size * 0.5, size * 0.46, WHITE);
+        });
     }
 }

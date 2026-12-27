@@ -78,7 +78,7 @@ impl App {
             for (j, field) in controllers::LABELS.iter().enumerate() {
                 let y = 231. + j as f32 * 49. + (j / 3) as f32 * 5.;
                 if j == 3 || j == 6 {
-                    rect(d, x + 18., y - 5., 515., 1., 0., HAIRLINE);
+                    rect(d, x + 18., y - 6., 515., 2., 0., HAIRLINE);
                 }
                 line(d, x + 18., y + 9., 21., 166., WHITE, field);
                 for (dx, step, title) in [(181., -1, "−"), (462., 1, "+")] {
@@ -307,7 +307,7 @@ impl App {
             let w = 1103. / 4.;
             let x = 48. + i as f32 * w;
             if i > 0 {
-                round(d, x - 0.75, y + 16., 1.5, h - 32., 0.75, 0.002, HAIRLINE);
+                round(d, x - 1., y + 16., 2., h - 32., 1., 0.002, HAIRLINE);
             }
             mid(d, x + 4., name_y, name_size, w - 8., MUTED, k);
             mid(d, x + 4., value_y, value_size, w - 8., WHITE, &v);

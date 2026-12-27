@@ -157,27 +157,19 @@ impl Keyboard {
         button(d, 990., 21., 160., 46., "Cancel", false, Action::Back);
         {
             let (x, w) = (48., 1102.);
-            let mut value = self.text.clone();
-            let empty = value.is_empty();
-            if empty {
-                value = hint.into();
-            } else {
-                value.push('|');
-            }
-            let mut start = 0;
-            while d.measure(&value[start..], 23. * UNIT) > (w - 40.) * UNIT {
-                start += value[start..].chars().next().unwrap().len_utf8();
+            // Keep the end of a long text and the insertion point in view.
+            let mut value = self.text.as_str();
+            while d.measure(value, 30.) > w - 56. {
+                value = &value[value.chars().next().unwrap().len_utf8()..];
             }
             button(d, x, 126., w, 60., "", true, Action::None);
-            label(
-                d,
-                x + 17.,
-                144.,
-                23.,
-                w - 28.,
-                if empty { MUTED } else { WHITE },
-                &value[start..],
-            );
+            let (shown, tint, caret) = if value.is_empty() {
+                (hint, MUTED, x + 18.)
+            } else {
+                (value, WHITE, x + 28. + d.measure(value, 30.))
+            };
+            label(d, x + 26., 139.8, 30., w - 40., tint, shown);
+            rect(d, caret, 140., 3., 32., 0.009, GREEN);
         }
         if !self.note.is_empty() {
             label_lines(d, 49., 197., 16., 1090., HANDS[0], &self.note, 2);
@@ -196,8 +188,8 @@ impl Keyboard {
                 let y = 245. + r as f32 * 73.;
                 button(d, x, y, 84., 65., "", false, Action::Key(Key::Char(c)));
                 let value = c.to_string();
-                let width = d.measure(&value, 34. * UNIT) / UNIT;
-                label(d, x + 42. - width * 0.5, y + 11., 34., 54., WHITE, &value);
+                let width = d.measure(&value, 38.);
+                label(d, x + 42. - width * 0.5, y + 9., 38., 54., WHITE, &value);
             }
         }
         for (x, w, name, key, active) in [

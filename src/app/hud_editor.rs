@@ -399,8 +399,8 @@ impl Session {
                     let bg = if hover { OVER } else { browser::SELECT };
                     browser::round(d, x, y, w, height, 7., 0.002, bg);
                 }
-                if active && height > 17. {
-                    browser::round(d, x + 2., y + 5., 5., height - 10., 2.5, 0.006, GREEN);
+                if active && height > 24. {
+                    browser::round(d, x + 5., y + 8., 5., height - 16., 2.5, 0.006, GREEN);
                 }
                 return;
             }
@@ -444,7 +444,8 @@ impl Session {
                 } else {
                     (2., browser::HAIRLINE)
                 };
-                browser::round(d, x + 8., y + height - 3., w - 16., thick, 1., 0.005, tint);
+                let top = y + height - 4. - thick * 0.5;
+                browser::round(d, x + 13., top, w - 26., thick, thick * 0.5, 0.005, tint);
             }
             let color = if primary {
                 browser::INK
@@ -456,6 +457,10 @@ impl Session {
                 WHITE
             };
             let font = (height * 0.6).min(22.);
+            if let Some(symbol) = browser::symbol(text) {
+                symbol.draw(d, x + w * 0.5, cy, font * 1.2, color);
+                return;
+            }
             browser::mid(d, x + 3., cy - font * 0.54, font, w - 6., color, text);
         };
         if side == 0 {
@@ -746,7 +751,7 @@ impl Session {
                     field(d, [14., 230., 452., 40.], "Decimals", &value);
                 }
             }
-            rect(d, 14., 285., 452., 1.5, 0., browser::HAIRLINE);
+            rect(d, 14., 284., 452., 2., 0., browser::HAIRLINE);
             b(d, 14., 300., 129., 40., "Undo", false, Undo);
             b(d, 150., 300., 129., 40., "Redo", false, Redo);
             b(
