@@ -2,6 +2,7 @@
 //! list of inputs, "notes" rebuilds the note meshes from ChroViewer's source.
 mod demo;
 mod notes;
+mod notices;
 
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -16,15 +17,17 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 const NAME: &str = "Pulsecut-windows-x64.zip";
 const XR: &str = "https://github.com/KhronosGroup/OpenXR-SDK-Source/releases/download/release-1.1.65/openxr_loader_windows-1.1.65.zip";
 const XR_SHA: &str = "859d7de35b7a968112db770b09ed8bddeed3cb16fd8ae070643a857676bea6fd";
-const FILES: [&str; 21] = [
+const FILES: [&str; 25] = [
     "Play Desktop.cmd",
     "LICENSE",
     "NOTICE.md",
     "SECURITY.md",
     "CONTRIBUTING.md",
     "README.md",
-    "assets/Teko-OFL.txt",
-    "assets/NotCounters-LICENSE.txt",
+    "licenses/MIT.txt",
+    "licenses/OpenXR.txt",
+    "licenses/Teko.txt",
+    "licenses/Vorbis.txt",
     "docs/replay.gif",
     "docs/screenshots/browse.png",
     "docs/screenshots/play.png",
@@ -38,6 +41,8 @@ const FILES: [&str; 21] = [
     "docs/screenshots/display.png",
     "docs/screenshots/offsets.png",
     "docs/screenshots/reset-view.png",
+    "docs/screenshots/sabers.png",
+    "docs/screenshots/audio.png",
 ];
 
 fn run(command: &mut Command) -> Result<()> {
@@ -84,13 +89,24 @@ fn fetch(target: &Path, name: &str, url: &str, digest: &str) -> Result<Vec<u8>> 
 }
 fn loader(target: &Path, out: &Path) -> Result<()> {
     let mut files = ZipArchive::new(Cursor::new(fetch(target, "xr.zip", XR, XR_SHA)?))?;
-    for (from, to) in [
-        ("x64/bin/openxr_loader.dll", "openxr_loader.dll"),
-        ("share/doc/openxr/LICENSE", "OpenXR-LICENSE.txt"),
-    ] {
-        let mut data = Vec::new();
-        files.by_name(from)?.read_to_end(&mut data)?;
-        fs::write(out.join(to), data)?;
+    let mut data = Vec::new();
+    files
+        .by_name("x64/bin/openxr_loader.dll")?
+        .read_to_end(&mut data)?;
+    fs::write(out.join("openxr_loader.dll"), data)?;
+    Ok(())
+}
+/// Every local link in the packed documents has to lead to a packed file.
+fn links(out: &Path) -> Result<()> {
+    for name in FILES.iter().filter(|name| name.ends_with(".md")) {
+        let text = fs::read_to_string(out.join(name))?;
+        for link in text.split("](").skip(1) {
+            let link = link.split([')', '#']).next().unwrap_or_default();
+            ensure!(
+                link.contains("://") || out.join(link).exists(),
+                "{name} links to {link}, which is missing in the package."
+            );
+        }
     }
     Ok(())
 }
@@ -119,13 +135,15 @@ fn build(root: &Path, target: &Path, out: &Path) -> Result<()> {
         .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"))
         .current_dir(root))?;
     fs::create_dir_all(out.join("docs/screenshots"))?;
-    fs::create_dir_all(out.join("assets"))?;
+    fs::create_dir_all(out.join("licenses"))?;
     let exe = out.join("Pulsecut.exe");
     fs::copy(target.join("release/pulsecut.exe"), &exe)?;
     for name in FILES {
         fs::copy(root.join(name), out.join(name)).with_context(|| format!("copying {name}"))?;
     }
     loader(target, out)?;
+    notices::write(root, &out.join("licenses"))?;
+    links(out)?;
     let levels = out.join("CustomLevels");
     demo::write(&levels.join("Demo song"))?;
     run(Command::new(exe)
