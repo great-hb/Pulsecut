@@ -2,7 +2,7 @@
 use super::*;
 use keyboard::Button;
 mod options;
-pub(super) use options::{snap_beat, Preferences, Section, Setting};
+pub(super) use options::{snap_beat, AudioList, Preferences, Section, Setting};
 
 pub(super) mod discover;
 mod folders;
@@ -13,7 +13,7 @@ mod ranking;
 mod recordings;
 mod scroll;
 pub(super) use folders::Folders;
-pub(super) use recordings::{has_replay, play_button, recording_path, Recordings};
+pub(super) use recordings::{play_button, recording_path, Recordings};
 pub(super) use scroll::Scroll;
 mod sabers;
 pub(super) use library::{Library, Wing, BG};
@@ -78,6 +78,12 @@ pub(super) fn mid(d: &mut Draw, x: f32, y: f32, h: f32, w: f32, c: C, text: &str
     let left = x + (w - d.measure(&s, h)) * 0.5;
     label(d, left, y, h, w, c, &s);
 }
+/// Text that ends at the right edge of its column.
+pub(super) fn ending(d: &mut Draw, right: f32, y: f32, h: f32, w: f32, c: C, text: &str) {
+    let s = fit(d, text, h, w - 2.);
+    let left = right - d.measure(&s, h);
+    label(d, left, y, h, w, c, &s);
+}
 pub(super) fn brand(d: &mut Draw) {
     wordmark(d, 26., 38., 29., "PULSECUT");
 }
@@ -119,6 +125,21 @@ fn dropdown(
 fn dropdown_surface(d: &mut Draw, x: f32, y: f32, w: f32, h: f32) {
     round(d, x, y, w, h, 14., -0.002, [0.16, 0.46, 0.56, 1.]);
     round(d, x + 2., y + 2., w - 4., h - 4., 12., -0.001, library::BG);
+}
+/// A titled group of controls inside a panel.
+fn group(d: &mut Draw, [x, y, w, h]: [f32; 4], title: &str) {
+    round(d, x, y, w, h, 18., -0.016, HAIRLINE);
+    round(
+        d,
+        x + 1.5,
+        y + 1.5,
+        w - 3.,
+        h - 3.,
+        16.5,
+        -0.010,
+        library::BG,
+    );
+    line(d, x + 24., y + 20., 27., w - 48., WHITE, title);
 }
 mod icons;
 pub(super) use icons::Icon;
@@ -257,6 +278,29 @@ pub(super) fn track_at(kind: Track, x: f32, w: f32, pointer: f32) -> f32 {
     let r = knob(kind);
     ((pointer - x - r) / (w - 2. * r)).clamp(0., 1.)
 }
+/// The slider a press moves. In a range that is the nearer handle.
+pub(super) fn grabbed(kind: Track, high: f32, at: f32) -> Track {
+    let Track::Range(lower, low) = kind else {
+        return kind;
+    };
+    // At the right end only the lower handle can move.
+    let below = at < (low + high) * 0.5 || low >= 1.;
+    Track::Catalog(lower + !below as usize)
+}
+#[test]
+fn a_range_moves_the_nearer_handle() {
+    let moved = |low, high, at| match grabbed(Track::Range(16, low), high, at) {
+        Track::Catalog(i) => i,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        [0.1, 0.4, 0.6, 1.].map(|at| moved(0.2, 0.8, at)),
+        [16, 16, 17, 17]
+    );
+    // Where the handles meet, the side of the pointer decides.
+    assert_eq!([0.4, 0.6].map(|at| moved(0.5, 0.5, at)), [16, 17]);
+    assert_eq!(moved(1., 1., 1.), 16);
+}
 #[test]
 fn sliders_take_the_value_under_the_handle() {
     for kind in [Track::Practice, Track::Njs] {
@@ -288,8 +332,17 @@ pub(super) fn track(
         0.,
         if hover.is_some() { HAIRLINE } else { SURFACE },
     );
-    round(d, x, cy - 5., at - x, 10., 5., 0.004, GREEN);
-    round(d, at - r, cy - r, 2. * r, 2. * r, r, 0.009, WHITE);
+    let low = match kind {
+        Track::Range(_, low) => Some(handle(kind, x, w, low)),
+        _ => None,
+    };
+    let from = low.unwrap_or(x);
+    if at - from > 10. {
+        round(d, from, cy - 5., at - from, 10., 5., 0.004, GREEN);
+    }
+    for at in low.into_iter().chain([at]) {
+        round(d, at - r, cy - r, 2. * r, 2. * r, r, 0.009, WHITE);
+    }
     if let Some(pointer) = hover {
         let at = pointer.max(x + r).min(x + w - r);
         round(d, at - 3., cy - 15., 6., 30., 3., 0.012, GOLD);
@@ -313,7 +366,11 @@ pub(super) fn button(
     active: bool,
     a: Action,
 ) {
-    if let Action::Rail(fraction) | Action::SortRail(fraction) | Action::ChartRail(fraction) = a {
+    if let Action::Rail(fraction)
+    | Action::SortRail(fraction)
+    | Action::ChartRail(fraction)
+    | Action::BoardRail(fraction) = a
+    {
         let cx = x + w * 0.5;
         // Dragging counts on this length.
         let thumb = 50.;
@@ -379,6 +436,7 @@ pub(super) fn button(
                 _
             ) | Action::Start
                 | Action::Pause
+                | Action::Quit
                 | Action::Key(Key::Submit)
                 | Action::Tweak(Edit::Save)
         );
@@ -404,6 +462,7 @@ pub(super) fn button(
             | Action::ChooseSort(_)
             | Action::ChooseFile(_)
             | Action::ChooseFolder(_)
+            | Action::Set(Setting::Output(_) | Setting::Sound(_))
     );
     let bg = if primary {
         if over {
@@ -489,6 +548,7 @@ pub(super) fn button(
         Action::Start | Action::Pause | Action::Watch(_) => Some(Icon::Play),
         Action::Input(Input::Search | Input::Replay) => Some(Icon::Search),
         Action::Library(BrowseAction::Open(Drawer::Playlists)) => Some(Icon::List),
+        Action::Library(BrowseAction::NewList) => Some(Icon::Plus),
         Action::Library(BrowseAction::Open(Drawer::Filters)) => Some(Icon::Filter),
         Action::Shuffle => Some(Icon::Shuffle),
         Action::Locate | Action::ResetView => Some(Icon::Locate),
@@ -497,10 +557,11 @@ pub(super) fn button(
         Action::Options(Section::Audio) if y < 0. => Some(Icon::Sliders),
         Action::Options(Section::Audio) => Some(Icon::Music),
         Action::Options(Section::Display) => Some(Icon::Monitor),
-        Action::SongFolders => Some(Icon::List),
+        Action::SongFolders => Some(Icon::Folder),
         Action::BrowseFolder => Some(Icon::Search),
         Action::Options(Section::Practice) | Action::PracticeHere => Some(Icon::Practice),
         Action::Preview => Some(if active { Icon::Stop } else { Icon::Play }),
+        Action::Back if title == "Cancel" => Some(Icon::Close),
         Action::Back => Some(Icon::Left),
         Action::Score(ScoreAction::GridMode) => Some(Icon::Grid),
         Action::Score(ScoreAction::Filters) => Some(Icon::Filter),
@@ -525,9 +586,6 @@ pub(super) fn button(
     };
     let max_size: f32 = if primary {
         31.
-    } else if matches!(a, Action::ModChoice(..)) {
-        // Fits the longest choice, so all of them share one size.
-        23.
     } else if h >= 60. {
         25.
     } else if h >= 54. {
@@ -582,8 +640,8 @@ pub(super) fn button(
 pub(super) fn mirror(d: &mut Draw, b: &mut Button<'_>, x: f32, y: f32, w: f32, h: f32, on: bool) {
     b(d, x, y, w, h, "", false, Action::Mirror);
     let cy = y + h * 0.5;
-    Icon::Monitor.draw(d, x + 27., cy, 26., if on { GREEN } else { MUTED });
-    mid(d, x + 42., cy - 13., 22., w - 125., WHITE, "Mirror");
+    Icon::Monitor.draw(d, x + 31., cy, 26., if on { GREEN } else { MUTED });
+    line(d, x + 57., cy - 12.5, 23., w - 140., WHITE, "Mirror");
     switch(d, x + w - 72., cy - 15.5, on);
 }
 fn cover(d: &mut Draw, cache: &crate::covers::Covers, s: &Song, x: f32, y: f32, size: f32) {
@@ -630,7 +688,7 @@ fn mode(label: &str) -> &str {
     label.rsplit_once(' ').map_or("", |p| p.0)
 }
 /// The name shown for a mode.
-fn mode_name(mode: &str) -> &str {
+pub(super) fn mode_name(mode: &str) -> &str {
     match mode {
         "OneSaber" => "One saber",
         "NoArrows" => "No arrows",

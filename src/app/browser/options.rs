@@ -10,6 +10,12 @@ pub(crate) enum Section {
     Hud,
     Practice,
 }
+/// A list on the Audio page that opens below its button.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum AudioList {
+    Outputs,
+    Sounds,
+}
 #[derive(Clone, Copy)]
 pub(crate) enum Setting {
     Preset(usize),
@@ -22,11 +28,12 @@ pub(crate) enum Setting {
     AccDotOn,
     AccDot(u8),
     AccDotOutline,
-    Output(i32),
-    Refresh,
-    Music(i32),
-    Hits(i32),
-    Sound(i32),
+    List(AudioList),
+    CloseList,
+    Output(usize),
+    Music(f32),
+    Hits(f32),
+    Sound(usize),
     OnBeat(bool),
     HitOffset(i32),
     HitStart(i32),
@@ -110,6 +117,8 @@ pub(crate) struct Preferences {
     pub newer: bool,
     pub previews: bool,
     pub mirror: bool,
+    pub camera_smoothing: u8,
+    pub audio_offset_ms: i32,
     pub menu_scale: u8,
     pub samples: u8,
     pub note_size: i32,
@@ -196,6 +205,15 @@ fn saved_modifiers(m: Mods) -> Value {
     })
 }
 impl Preferences {
+    pub(in crate::app) const SMOOTHING: [u8; 6] = [0, 2, 4, 8, 12, 20];
+
+    pub(in crate::app) fn next_smoothing(&self) -> u8 {
+        Self::SMOOTHING
+            .into_iter()
+            .find(|&v| v > self.camera_smoothing)
+            .unwrap_or(0)
+    }
+
     /// Chart rules for a new run on this song.
     pub fn rules(&self, song: &crate::map::Song, index: usize) -> crate::map::lanes::Rules {
         crate::map::lanes::Rules::of(song.version(index, self.newer)).handed(self.left_handed)
@@ -354,6 +372,12 @@ impl Preferences {
             newer: v["newerRules"] == true,
             previews: v["previews"] != false,
             mirror: v["mirror"].as_bool().unwrap_or(false),
+            camera_smoothing: v["cameraSmoothing"]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| Self::SMOOTHING.contains(n))
+                .unwrap_or(4),
+            audio_offset_ms: v["audioOffsetMs"].as_i64().unwrap_or(0).clamp(-300, 300) as i32,
             samples: match v["msaa"].as_u64() {
                 Some(n @ (0 | 2 | 4 | 8)) => n as u8,
                 _ => 2,
@@ -405,17 +429,50 @@ impl Preferences {
             |p: &Option<PathBuf>| p.as_deref().map(|p| crate::library::portable(p).to_owned());
         let s = &self.sound;
         self.outputs[self.output_key] = Value::String(route_label(s).to_owned());
-        serde_json::json!({"music":s.volume,"hits":s.hit_volume,"sound":s.hit_sound.name(),"mirror":self.mirror,
-            "hitsOnBeat":s.on_beat,"hitOffset":s.hit_offset,"hitStart":s.hit_start,
-            "gameplayModifiers":saved_modifiers(self.mods),
-            "hud":self.hud.value(),"colors":self.colors.value(),
-            "lastChart":self.last_chart,"njsStep":self.njs_step,"intro":self.skip[0],"outro":self.skip[1],
-            "view":self.view.value(),
-            "outputs":self.outputs,"trails":self.trails,"haptics":self.haptics,"leftHanded":self.left_handed,"newerRules":self.newer,"previews":self.previews,"favorites":self.favorites,"board":self.board,"menuScale":self.menu_scale,
-            "noteSize":self.note_size,"jumpUnit":if self.jump_meters { "m" } else { "ms" },
-            "reactionTimeMs":self.jump_value.filter(|_| !self.jump_meters),
-            "jumpDistanceM":self.jump_value.filter(|_| self.jump_meters),"jumpLast":self.jump_last,"msaa":self.samples,"songSort":self.order.map(|v|SORTS[v.0]),"descending":self.order.map(|v|v.1),
-            "trailOverride":self.trail_override,"songFolder":self.levels,"saberFile":local(&self.saber_file),"hsvFile":local(&self.hsv_file),"saberFolder":local(&self.saber_folder),"hsvFolder":local(&self.hsv_folder),"saberSettings":self.model.to_value()})
+        let mut saved = serde_json::json!({
+            "music": s.volume,
+            "hits": s.hit_volume,
+            "sound": s.hit_sound.name(),
+            "hitsOnBeat": s.on_beat,
+            "hitOffset": s.hit_offset,
+            "hitStart": s.hit_start,
+            "audioOffsetMs": self.audio_offset_ms,
+            "outputs": self.outputs,
+            "previews": self.previews,
+            "mirror": self.mirror,
+            "cameraSmoothing": self.camera_smoothing,
+            "msaa": self.samples,
+            "menuScale": self.menu_scale,
+            "gameplayModifiers": saved_modifiers(self.mods),
+            "hud": self.hud.value(),
+            "colors": self.colors.value(),
+            "view": self.view.value(),
+            "haptics": self.haptics,
+            "leftHanded": self.left_handed,
+            "newerRules": self.newer,
+            "njsStep": self.njs_step,
+            "intro": self.skip[0],
+            "outro": self.skip[1],
+            "noteSize": self.note_size,
+            "jumpUnit": if self.jump_meters { "m" } else { "ms" },
+            "reactionTimeMs": self.jump_value.filter(|_| !self.jump_meters),
+            "jumpDistanceM": self.jump_value.filter(|_| self.jump_meters),
+            "jumpLast": self.jump_last,
+            "lastChart": self.last_chart,
+            "favorites": self.favorites,
+            "board": self.board,
+            "songSort": self.order.map(|v| SORTS[v.0]),
+            "descending": self.order.map(|v| v.1),
+            "trails": self.trails,
+            "trailOverride": self.trail_override,
+            "saberSettings": self.model.to_value(),
+        });
+        saved["songFolder"] = serde_json::json!(self.levels);
+        saved["saberFile"] = serde_json::json!(local(&self.saber_file));
+        saved["hsvFile"] = serde_json::json!(local(&self.hsv_file));
+        saved["saberFolder"] = serde_json::json!(local(&self.saber_folder));
+        saved["hsvFolder"] = serde_json::json!(local(&self.hsv_folder));
+        saved
     }
     fn save(&mut self) -> Result<()> {
         if cfg!(test) {
@@ -561,6 +618,22 @@ fn hit_timing_survives_relaunch() {
     assert_eq!(edited.hit_start, audio::HIT_START_MAX);
 }
 #[test]
+fn audio_offset_and_camera_smoothing_remember_the_controls() {
+    let mut p = Preferences::from_value(true, serde_json::json!({"music": 0.5}));
+    assert_eq!((p.audio_offset_ms, p.camera_smoothing), (0, 4));
+    p.audio_offset_ms = -35;
+    for v in [8, 12, 20, 0, 2, 4] {
+        p.camera_smoothing = p.next_smoothing();
+        p = Preferences::from_value(false, p.to_value());
+        assert_eq!((p.audio_offset_ms, p.camera_smoothing), (-35, v));
+    }
+    let p = Preferences::from_value(
+        true,
+        serde_json::json!({"audioOffsetMs":500, "cameraSmoothing":256}),
+    );
+    assert_eq!((p.audio_offset_ms, p.camera_smoothing), (300, 4));
+}
+#[test]
 fn mirror_survives_relaunch_and_desktop_changes() {
     let mut vr = Preferences::from_value(true, serde_json::json!({"music": 0.2}));
     assert!(!vr.mirror);
@@ -583,7 +656,21 @@ fn mirror_survives_relaunch_and_desktop_changes() {
 impl App {
     /// Let go of a slider and save what it changed.
     pub(in crate::app) fn release_slider(&mut self) {
-        if self.slider.take().is_some_and(|s| s.unsaved) {
+        if let Some(s) = self.slider.take().filter(|s| s.unsaved) {
+            // Sample the final level once and rebuild a custom saber only
+            // after its new tint is settled. Both can be costly at VR rates.
+            match s.track {
+                Track::Hits => {
+                    if let Some(mix) = &self.hits {
+                        mix.hit();
+                    }
+                }
+                Track::Color(_) if self.prefs.colors.target < 2 => {
+                    self.trails.clear();
+                    self.draw.update_saber(&self.prefs.model.saber);
+                }
+                _ => {}
+            }
             self.save_prefs();
         }
     }
@@ -717,9 +804,8 @@ impl App {
         };
         self.preview_pending = false;
         let mut sound = self.prefs.sound.clone();
-        if self.page != Page::Options {
-            sound.volume *= 0.52;
-        }
+        self.preview_scale = if self.page == Page::Options { 1. } else { 0.52 };
+        sound.volume *= self.preview_scale;
         match Audio::preview(pcm, start, start + length, &sound) {
             Ok(a) => {
                 if self.pcm.is_none() {
@@ -747,7 +833,7 @@ impl App {
                 let old = self.draw.scheme;
                 self.prefs.colors.change(setting);
                 self.prefs.colors.apply(&mut self.draw);
-                if old != self.draw.scheme {
+                if old != self.draw.scheme && self.slider.is_none() {
                     self.trails.clear();
                     self.draw.update_saber(&self.prefs.model.saber);
                 }
@@ -866,36 +952,59 @@ impl App {
                 self.preview_audio = None;
                 self.preview_pending = self.prefs.previews;
             }
-            Output(step) => {
-                let routes: Vec<_> = [OutputRoute::Headset, OutputRoute::Default]
-                    .into_iter()
-                    .chain(s.devices.iter().map(|d| OutputRoute::Device(d.id)))
-                    .collect();
-                let i = routes.iter().position(|r| *r == s.route).unwrap_or(0);
-                s.route = routes[(i as i32 + step).rem_euclid(routes.len() as i32) as usize];
-            }
-            Refresh => {
-                let old = route_label(s).to_owned();
-                if let Err(e) = s.refresh_devices() {
-                    self.sound_status = e.to_string();
+            List(list) => {
+                if self.open_list.take() == Some(list) {
                     return;
                 }
-                if matches!(s.route, OutputRoute::Device(_)) {
-                    s.route = s
-                        .devices
-                        .iter()
-                        .find(|d| d.name == old)
-                        .map_or(OutputRoute::Headset, |d| OutputRoute::Device(d.id));
+                self.open_list = Some(list);
+                let before = s.route;
+                let chosen = if list == AudioList::Outputs {
+                    let name = route_label(s).to_owned();
+                    if let Err(e) = s.refresh_devices() {
+                        self.sound_status = e.to_string();
+                    } else if matches!(before, OutputRoute::Device(_)) {
+                        // Devices change their number when another one comes or goes.
+                        let same = outputs(s).find(|o| o.1 == name).map(|o| o.0);
+                        s.route = same.unwrap_or(OutputRoute::Headset);
+                    }
+                    outputs(s).position(|o| o.0 == s.route)
+                } else {
+                    HitSound::all().iter().position(|x| *x == s.hit_sound)
+                };
+                self.picker_list.reveal(chosen.unwrap_or(0));
+                if s.route == before {
+                    return;
                 }
             }
-            Music(dir) => s.volume = ((s.volume * 10.).round() + dir as f32).clamp(0., 10.) / 10.,
-            Hits(dir) => {
-                s.hit_volume = ((s.hit_volume * 10.).round() + dir as f32).clamp(0., 10.) / 10.
+            CloseList => {
+                self.open_list = None;
+                return;
             }
-            Sound(dir) => {
-                let all = HitSound::all();
-                let i = all.iter().position(|x| *x == s.hit_sound).unwrap_or(0);
-                s.hit_sound = all[(i as i32 + dir).rem_euclid(all.len() as i32) as usize];
+            Output(i) => {
+                self.open_list = None;
+                let route = outputs(s).nth(i).map(|o| o.0);
+                s.route = route.unwrap_or(s.route);
+            }
+            Music(volume) => {
+                if s.volume == volume {
+                    return;
+                }
+                s.volume = volume;
+                if let Some(preview) = &self.preview_audio {
+                    preview.set_preview_volume(volume * self.preview_scale);
+                }
+                self.save_prefs();
+                return;
+            }
+            Hits(volume) => {
+                if s.hit_volume == volume {
+                    return;
+                }
+                s.hit_volume = volume;
+            }
+            Sound(i) => {
+                self.open_list = None;
+                s.hit_sound = HitSound::all().get(i).copied().unwrap_or(s.hit_sound);
             }
             OnBeat(on) => s.on_beat = on,
             HitOffset(dir) => {
@@ -908,19 +1017,15 @@ impl App {
             }
             Test => {}
         }
-        if matches!(setting, Output(_) | Refresh | Music(_)) && self.preview_audio.take().is_some()
-        {
+        if matches!(setting, Output(_) | List(_)) && self.preview_audio.take().is_some() {
             self.preview_pending = true;
         }
-        if matches!(setting, Output(_) | Refresh) || self.hits.is_none() {
+        if matches!(setting, Output(_) | List(_)) || self.hits.is_none() {
             self.open_mixer();
         }
         if let Some(mix) = &self.hits {
             mix.update_settings(&self.prefs.sound);
-            if matches!(
-                setting,
-                Test | Output(_) | Refresh | Hits(_) | Sound(_) | HitStart(_)
-            ) {
+            if matches!(setting, Test | Output(_) | Sound(_) | HitStart(_)) {
                 mix.hit();
             }
         }
@@ -1039,49 +1144,96 @@ pub(super) fn note_size_row(d: &mut Draw, b: &mut Button<'_>, x: f32, y: f32, w:
     );
 }
 
-fn stepper(
-    d: &mut Draw,
-    b: &mut Button<'_>,
-    y: f32,
-    title: &str,
-    value: &str,
-    dec: Action,
-    inc: Action,
-    level: Option<(Track, f32)>,
-) {
-    line(d, 68., y + 18., 24., 281., WHITE, title);
-    b(d, 356., y, 74., 64., "−", false, dec);
-    if let Some((track, f)) = level {
-        b(d, 459., y, 424., 64., "", false, Action::Track(track, f));
-        mid(d, 912., y + 18., 24., 120., GREEN, value);
-    } else {
-        mid(d, 445., y + 18., 23., 586., GREEN, value);
-    }
-    b(d, 1058., y, 74., 64., "+", false, inc);
+/// The two columns of groups on a settings page.
+const COLUMNS: [f32; 2] = [36., 608.];
+const GROUP: f32 = 556.;
+/// The width of the controls inside a group.
+const INNER: f32 = GROUP - 48.;
+
+/// Every output in the order of its list, with the name it shows.
+fn outputs(s: &audio::Settings) -> impl Iterator<Item = (OutputRoute, &str)> + '_ {
+    [
+        (OutputRoute::Headset, "Prefer headset"),
+        (OutputRoute::Default, "Windows default"),
+    ]
+    .into_iter()
+    .chain(
+        s.devices
+            .iter()
+            .map(|d| (OutputRoute::Device(d.id), d.name.as_str())),
+    )
 }
 
-/// One labeled row of equal buttons, lined up with the steppers.
+/// The name of a setting above its control, with the value at the right.
+fn caption(d: &mut Draw, x: f32, y: f32, name: &str, value: &str) {
+    line(d, x, y, 21., INNER, MUTED, name);
+    let w = d.measure(value, 21.);
+    label(d, x + INNER - w, y, 21., w, GREEN, value);
+}
+
+/// A setting whose value stands between two buttons.
+fn adjust(
+    d: &mut Draw,
+    b: &mut Button<'_>,
+    [x, y]: [f32; 2],
+    name: &str,
+    value: &str,
+    [less, more]: [Action; 2],
+) {
+    line(d, x, y + 19., 21., 250., MUTED, name);
+    b(d, x + INNER - 250., y, 62., 60., "−", false, less);
+    mid(d, x + INNER - 188., y + 18., 23., 126., GREEN, value);
+    b(d, x + INNER - 62., y, 62., 60., "+", false, more);
+}
+
+/// One row of equal buttons below the name of their setting.
 fn choices(
     d: &mut Draw,
     b: &mut Button<'_>,
-    y: f32,
-    title: &str,
+    [x, y]: [f32; 2],
+    name: &str,
     items: &[(String, bool, Action)],
 ) {
-    line(d, 68., y + 18., 24., 281., WHITE, title);
-    let pitch = 784. / items.len() as f32;
+    caption(d, x, y, name, "");
+    let pitch = (INNER + 8.) / items.len() as f32;
     for (i, (name, on, action)) in items.iter().enumerate() {
-        b(
-            d,
-            356. + pitch * i as f32,
-            y,
-            pitch - 8.,
-            64.,
-            name,
-            *on,
-            *action,
-        );
+        let left = x + pitch * i as f32;
+        b(d, left, y + 30., pitch - 8., 60., name, *on, *action);
     }
+}
+
+/// The rows of an open list. Eight fit, and a longer list scrolls.
+fn drop_list(
+    d: &mut Draw,
+    b: &mut Button<'_>,
+    list: &mut Scroll,
+    [x, y, w]: [f32; 3],
+    names: &[&str],
+    chosen: Option<usize>,
+    pick: fn(usize) -> Setting,
+) {
+    let step = 52.;
+    let shown = names.len().min(8);
+    let rows = list.fit(names.len(), shown, y + 7., step);
+    let wide = if list.moves() { w - 56. } else { w - 12. };
+    d.menu_overlay(|d| {
+        dropdown_surface(d, x, y, w, shown as f32 * step + 12.);
+        for i in rows {
+            let Some([top, high, height]) = list.row(i, step - 2.) else {
+                continue;
+            };
+            let on = chosen == Some(i);
+            b(d, x + 6., high, wide, height, "", on, Action::Set(pick(i)));
+            list.clip(d, top, step - 2., |d| {
+                let tint = if on { GREEN } else { WHITE };
+                line(d, x + 20., top + 12., 24., wide - 56., tint, names[i]);
+                if on {
+                    Icon::Check.draw(d, x + wide - 16., top + 25., 24., GREEN);
+                }
+            });
+        }
+        list.bar_at(d, b, x + w - 48., Action::Rail);
+    });
 }
 
 impl App {
@@ -1102,123 +1254,123 @@ impl App {
             Section::Hud => unreachable!("HUD has a world-space editor"),
             Section::Audio => {
                 let s = &self.prefs.sound;
-                stepper(
+                let open = self.open_list;
+                let [left, right] = COLUMNS.map(|x| x + 24.);
+
+                group(d, [COLUMNS[0], 96., GROUP, 190.], "Output");
+                dropdown(
                     d,
                     b,
-                    104.,
-                    "Output",
+                    [left, 160., INNER, 58.],
                     route_label(s),
-                    Set(Output(-1)),
-                    Set(Output(1)),
-                    None,
+                    open == Some(AudioList::Outputs),
+                    Set(List(AudioList::Outputs)),
                 );
-                stepper(
-                    d,
-                    b,
-                    179.,
-                    "Music",
-                    &format!("{:.0}%", s.volume * 100.),
-                    Set(Music(-1)),
-                    Set(Music(1)),
-                    Some((Track::Music, s.volume)),
-                );
-                stepper(
-                    d,
-                    b,
-                    254.,
-                    "Hit volume",
-                    &format!("{:.0}%", s.hit_volume * 100.),
-                    Set(Hits(-1)),
-                    Set(Hits(1)),
-                    Some((Track::Hits, s.hit_volume)),
-                );
-                stepper(
-                    d,
-                    b,
-                    329.,
-                    "Hit sound",
-                    s.hit_sound.name(),
-                    Set(Sound(-1)),
-                    Set(Sound(1)),
-                    None,
-                );
-                line(d, 68., 422., 24., 281., WHITE, "Hit timing");
-                for (x, name, on) in [(356., "On hit", false), (552., "On beat", true)] {
-                    b(
-                        d,
-                        x,
-                        404.,
-                        188.,
-                        64.,
-                        name,
-                        s.on_beat == on,
-                        Set(OnBeat(on)),
-                    );
+                let err = self.hits.as_ref().and_then(|m| m.last_error());
+                let status = err.as_deref().unwrap_or(&self.sound_status);
+                // The device in use, unless the button already names it.
+                if status != route_label(s) {
+                    let broken = self.hits.is_none() || err.is_some();
+                    let tint = if broken { HANDS[0] } else { GREEN };
+                    Icon::Music.draw(d, left + 11., 243., 22., tint);
+                    label_lines(d, left + 32., 232., 19., INNER - 32., MUTED, status, 2);
                 }
-                let (offset, set): (_, fn(i32) -> Setting) = if s.on_beat {
-                    (format!("Offset {} ms", s.hit_offset), HitOffset)
-                } else {
-                    (format!("Start offset {} ms", s.hit_start), HitStart)
-                };
-                b(d, 748., 404., 74., 64., "−", false, Set(set(-1)));
-                mid(d, 834., 422., 23., 212., GREEN, &offset);
-                b(d, 1058., 404., 74., 64., "+", false, Set(set(1)));
-                stepper(
-                    d,
-                    b,
-                    479.,
-                    "Audio offset",
-                    &format!("{} ms", signed(self.offset as f32, 0)),
-                    Action::Offset(-5),
-                    Action::Offset(5),
-                    None,
-                );
-                toggle(
-                    d,
-                    b,
-                    [64., 556., 331., 64.],
-                    "Song previews",
-                    self.prefs.previews,
-                    Set(Previews),
-                );
-                b(d, 407., 556., 228., 64., "Test hit", false, Set(Test));
+
+                group(d, [COLUMNS[0], 302., GROUP, 362.], "Music");
+                let playing = self.preview_audio.is_some();
                 b(
                     d,
-                    647.,
-                    556.,
-                    237.,
-                    64.,
-                    if self.preview_audio.is_some() {
-                        "Stop music"
-                    } else {
-                        "Test music"
-                    },
-                    self.preview_audio.is_some(),
+                    left + INNER - 176.,
+                    314.,
+                    176.,
+                    46.,
+                    if playing { "Stop music" } else { "Test music" },
+                    playing,
                     if self.pcm.is_some() {
                         Action::Preview
                     } else {
                         Action::None
                     },
                 );
-                b(d, 896., 556., 236., 64., "Refresh", false, Set(Refresh));
-                let err = self.hits.as_ref().and_then(|m| m.last_error());
-                let color = if self.hits.is_none() || err.is_some() {
-                    HANDS[0]
-                } else {
-                    GREEN
-                };
-                Icon::Music.draw(d, 80., 655., 24., color);
-                line(
+                caption(d, left, 376., "Volume", &format!("{:.0}%", s.volume * 100.));
+                let music = Action::Track(Track::Music, s.volume);
+                b(d, left, 402., INNER, 52., "", false, music);
+                adjust(
                     d,
-                    111.,
-                    642.,
-                    21.,
-                    1012.,
-                    MUTED,
-                    err.as_deref().unwrap_or(&self.sound_status),
+                    b,
+                    [left, 478.],
+                    "Audio offset",
+                    &format!("{} ms", signed(self.prefs.audio_offset_ms as f32, 0)),
+                    [Action::Offset(-5), Action::Offset(5)],
                 );
+                toggle(
+                    d,
+                    b,
+                    [left, 560., INNER, 64.],
+                    "Song previews",
+                    self.prefs.previews,
+                    Set(Previews),
+                );
+
+                group(d, [COLUMNS[1], 96., GROUP, 568.], "Hit sounds");
+                b(
+                    d,
+                    right + INNER - 130.,
+                    108.,
+                    130.,
+                    46.,
+                    "Test",
+                    false,
+                    Set(Test),
+                );
+                caption(d, right, 180., "Sound", "");
+                dropdown(
+                    d,
+                    b,
+                    [right, 208., INNER, 58.],
+                    s.hit_sound.name(),
+                    open == Some(AudioList::Sounds),
+                    Set(List(AudioList::Sounds)),
+                );
+                let volume = format!("{:.0}%", s.hit_volume * 100.);
+                caption(d, right, 308., "Volume", &volume);
+                let hits = Action::Track(Track::Hits, s.hit_volume);
+                b(d, right, 334., INNER, 52., "", false, hits);
+                let timing = [("On hit", false), ("On beat", true)]
+                    .map(|(name, on)| (name.to_owned(), s.on_beat == on, Set(OnBeat(on))));
+                choices(d, b, [right, 428.], "Timing", &timing);
+                let (name, ms, set): (_, _, fn(i32) -> Setting) = if s.on_beat {
+                    ("Offset", s.hit_offset, HitOffset)
+                } else {
+                    ("Start offset", s.hit_start, HitStart)
+                };
+                adjust(
+                    d,
+                    b,
+                    [right, 560.],
+                    name,
+                    &format!("{ms} ms"),
+                    [Set(set(-1)), Set(set(1))],
+                );
+
+                let list = &mut self.picker_list;
+                match open {
+                    Some(AudioList::Outputs) => {
+                        let names: Vec<_> = outputs(s).map(|o| o.1).collect();
+                        let chosen = outputs(s).position(|o| o.0 == s.route);
+                        drop_list(d, b, list, [left, 226., INNER], &names, chosen, Output);
+                    }
+                    Some(AudioList::Sounds) => {
+                        let all = HitSound::all();
+                        let names: Vec<_> = all.iter().map(|x| x.name()).collect();
+                        let chosen = all.iter().position(|x| *x == s.hit_sound);
+                        drop_list(d, b, list, [right, 274., INNER], &names, chosen, Sound);
+                    }
+                    None => {}
+                }
             }
             Section::Display => {
+                let [left, right] = COLUMNS.map(|x| x + 24.);
                 let samples = [0, 2, 4, 8].map(|v| {
                     let title = if v == 0 {
                         "Off".into()
@@ -1227,24 +1379,50 @@ impl App {
                     };
                     (title, d.samples == v, Set(AntiAliasing(v)))
                 });
-                choices(d, b, 120., "Anti-aliasing", &samples);
-                let smoothing = [0, 2, 4, 8, 12, 20].map(|v| {
+                let smoothing = Preferences::SMOOTHING.map(|v| {
                     let title = if v == 0 { "Off".into() } else { v.to_string() };
-                    (title, self.smooth == v, Action::Smoothing(v))
+                    (
+                        title,
+                        self.prefs.camera_smoothing == v,
+                        Action::Smoothing(v),
+                    )
                 });
-                choices(d, b, 220., "Camera smoothing", &smoothing);
+                let (height, names) = if self.vr {
+                    (434., ["Headset", "Desktop window"])
+                } else {
+                    (200., ["Picture", "Camera"])
+                };
+                for (x, name) in COLUMNS.into_iter().zip(names) {
+                    group(d, [x, 96., GROUP, height], name);
+                }
+                choices(d, b, [left, 172.], "Anti-aliasing", &samples);
                 if self.vr {
-                    let size = |v| {
-                        (
-                            format!("{v}%"),
-                            self.prefs.menu_scale == v,
-                            Set(MenuScale(v)),
-                        )
-                    };
-                    let recenter = ("Recenter menu".into(), false, Set(Center));
-                    let sizes = [size(100), size(115), size(130)];
-                    choices(d, b, 320., "Menu size", &sizes);
-                    choices(d, b, 420., "Menu position", &[recenter]);
+                    let sizes = [100, 115, 130].map(|v| {
+                        let on = self.prefs.menu_scale == v;
+                        (format!("{v}%"), on, Set(MenuScale(v)))
+                    });
+                    choices(d, b, [left, 304.], "Menu size", &sizes);
+                    b(
+                        d,
+                        left,
+                        436.,
+                        INNER,
+                        60.,
+                        "Recenter menu",
+                        false,
+                        Set(Center),
+                    );
+                    toggle(
+                        d,
+                        b,
+                        [right, 202., INNER, 60.],
+                        "Mirror headset",
+                        self.prefs.mirror,
+                        Action::Mirror,
+                    );
+                    choices(d, b, [right, 304.], "Camera smoothing", &smoothing);
+                } else {
+                    choices(d, b, [right, 172.], "Camera smoothing", &smoothing);
                 }
             }
             Section::Practice => {
@@ -1253,17 +1431,10 @@ impl App {
                     if let Some(art) = song.cover.as_deref() {
                         self.covers.update(d, &[art]);
                     }
-                    cover(d, &self.covers, song, 64., 109., 124.);
-                    line(d, 215., 126., 33., 902., WHITE, &song.title);
-                    line(
-                        d,
-                        215.,
-                        180.,
-                        25.,
-                        if editing { 610. } else { 902. },
-                        GREEN,
-                        &song.diffs[self.diff].label,
-                    );
+                    cover(d, &self.covers, song, 36., 103., 124.);
+                    let w = if editing { 515. } else { 808. };
+                    line(d, 184., 123., 33., w, WHITE, &song.title);
+                    line(d, 184., 175., 25., w, GREEN, &song.diffs[self.diff].label);
                 }
                 let Some(c) = self.original.as_ref().or(self.chart.as_ref()) else {
                     mid(d, 600., 330., 30., 950., MUTED, "Waiting for chart");
@@ -1276,8 +1447,8 @@ impl App {
                 if editing {
                     b(
                         d,
-                        845.,
-                        172.,
+                        724.,
+                        137.,
                         282.,
                         56.,
                         "Set start to pause point",
@@ -1285,10 +1456,28 @@ impl App {
                         Set(StartAt(c.beat_limit(self.time.max(0.)))),
                     );
                 }
-                let titles = [
-                    format!("Beat {beat} of {max}      {t:.3} s      {base:.2} BPM"),
-                    format!("Target   {bpm:.2} BPM      {:.1}%", speed * 100.),
-                    format!("NJS   {njs:.1}      Map   {:.2}", c.speed_at(t)),
+                b(
+                    d,
+                    1019.,
+                    137.,
+                    145.,
+                    56.,
+                    "Reset all",
+                    false,
+                    Set(PracticeReset),
+                );
+                let texts = [
+                    ["Start".into(), clock(t), format!("Beat {beat} of {max}")],
+                    [
+                        "Speed".into(),
+                        format!("{:.1}%", speed * 100.),
+                        format!("{bpm:.2} BPM     Map {base:.2}"),
+                    ],
+                    [
+                        "NJS".into(),
+                        format!("{njs:.1}"),
+                        format!("Map {:.2}", c.speed_at(t)),
+                    ],
                 ];
                 for (i, (kind, f)) in [
                     (Track::Practice, beat as f32 / max.max(1) as f32),
@@ -1299,7 +1488,11 @@ impl App {
                 .enumerate()
                 {
                     let y = 253. + i as f32 * 98.;
-                    line(d, 68., y, 25., 610., WHITE, &titles[i]);
+                    group(d, [36., y - 10., 1128., 90.], "");
+                    let [name, value, note]: &[String; 3] = &texts[i];
+                    line(d, 65., y + 3., 24., 100., WHITE, name);
+                    line(d, 165., y + 3., 24., 115., GREEN, value);
+                    line(d, 285., y + 5.5, 20., 370., MUTED, note);
                     b(
                         d,
                         65.,
@@ -1348,16 +1541,7 @@ impl App {
                     false,
                     Set(NjsStep),
                 );
-                b(
-                    d,
-                    982.,
-                    458.,
-                    145.,
-                    56.,
-                    "Reset all",
-                    false,
-                    Set(PracticeReset),
-                );
+                line(d, 65., 587., 21., 115., MUTED, "First notes");
                 for hand in 0..2 {
                     let n = c.notes.iter().find(|n| {
                         n.t >= t
@@ -1365,29 +1549,24 @@ impl App {
                             && !n.fake
                             && !matches!(n.kind, map::Kind::Bomb | map::Kind::Link)
                     });
-                    let hint = n.map_or("None", |n| {
+                    let hint = n.map_or("–", |n| {
                         ["↑", "↓", "←", "→", "↖", "↗", "↙", "↘", "●"]
                             .get(n.direction as usize)
                             .copied()
                             .unwrap_or("●")
                     });
-                    mid(
-                        d,
-                        85. + hand as f32 * 250.,
-                        581.,
-                        29.,
-                        225.,
-                        HANDS[hand],
-                        &format!("Next {}   {hint}", ["L", "R"][hand]),
-                    );
+                    let x = 190. + hand as f32 * 72.;
+                    let tint = n.map_or(SLAB, |_| shade(HANDS[hand], 0.8));
+                    round(d, x, 569., 60., 60., 12., 0.004, tint);
+                    mid(d, x, 581., 33., 60., WHITE, hint);
                 }
                 let ready = self.pcm.is_some();
                 if editing {
                     b(
                         d,
-                        589.,
+                        604.,
                         559.,
-                        540.,
+                        560.,
                         80.,
                         &if training {
                             format!("Restart at {}", clock(t))
@@ -1402,9 +1581,9 @@ impl App {
                 }
                 b(
                     d,
-                    589.,
+                    604.,
                     559.,
-                    540.,
+                    560.,
                     80.,
                     if ready {
                         "Start practice"
@@ -1416,7 +1595,7 @@ impl App {
                 );
             }
         }
-        line(d, 64., 662., 17., 1072., HANDS[0], &self.error);
+        line(d, 64., 669., 17., 1072., HANDS[0], &self.error);
     }
 }
 

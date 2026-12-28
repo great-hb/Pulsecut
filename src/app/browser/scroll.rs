@@ -1,11 +1,37 @@
 //! One continuous list for the pages outside the song browser.
 use super::*;
 
+/// Keep a drag tied to the rows that were available when it started.
+/// A network response must not move a stationary pointer to another result.
+#[derive(Clone, Copy)]
+pub(in crate::app) struct Grip {
+    gap: f32,
+    first: f32,
+    span: f32,
+}
+impl Grip {
+    pub(super) fn begin(y: f32, top: f32, max: f32, start: f32, height: f32) -> Self {
+        let gap = start + 25. + (height - 50.) * top / max - y;
+        Self {
+            gap: if gap.abs() < 25. { gap } else { 0. },
+            first: 0.,
+            span: max,
+        }
+    }
+    pub(super) fn position(self, y: f32, start: f32, height: f32) -> f32 {
+        let at = (y + self.gap - start - 25.) / (height - 50.).max(1.);
+        self.first + at.clamp(0., 1.) * self.span
+    }
+    pub(super) fn fraction(self, top: f32) -> f32 {
+        ((top - self.first) / self.span).clamp(0., 1.)
+    }
+}
+
 /// Rows follow the stick, the wheel and the bar, then settle on a whole row.
 #[derive(Default)]
 pub(in crate::app) struct Scroll {
     pub(in crate::app) top: f32,
-    pub(in crate::app) drag: Option<(usize, f32)>,
+    pub(in crate::app) drag: Option<(usize, Grip)>,
     pub(in crate::app) shown: usize,
     max: f32,
     start: f32,
@@ -22,6 +48,9 @@ impl Scroll {
         step: f32,
     ) -> std::ops::Range<usize> {
         self.max = count.saturating_sub(shown) as f32;
+        if !self.moves() {
+            self.drag = None;
+        }
         (self.shown, self.start, self.step) = (shown, start, step);
         if let Some(row) = self.reveal.take() {
             self.top = row.saturating_sub(shown / 2) as f32;
@@ -99,7 +128,10 @@ impl Scroll {
                 self.end() - self.start,
                 "",
                 self.drag.is_some(),
-                rail(self.top / self.max),
+                rail(
+                    self.drag
+                        .map_or(self.top / self.max, |(_, grip)| grip.fraction(self.top)),
+                ),
             );
         }
     }
@@ -115,22 +147,40 @@ impl Scroll {
     }
     pub(in crate::app) fn begin_drag(&mut self, hand: usize, y: f32) {
         if self.moves() {
-            let thumb = self.start + 25. + (self.end() - self.start - 50.) * self.top / self.max;
-            let gap = thumb - y;
-            self.drag = Some((hand, if gap.abs() < 25. { gap } else { 0. }));
+            let grip = Grip::begin(y, self.top, self.max, self.start, self.end() - self.start);
+            self.drag = Some((hand, grip));
             self.drag_to(y);
         }
     }
     pub(in crate::app) fn drag_to(&mut self, y: f32) {
-        if let Some((_, gap)) = self.drag {
-            let at = (y + gap - self.start - 25.) / (self.end() - self.start - 50.);
-            self.top = at.clamp(0., 1.) * self.max;
+        if let Some((_, grip)) = self.drag {
+            self.top = grip
+                .position(y, self.start, self.end() - self.start)
+                .min(self.max);
         }
     }
     pub(in crate::app) fn end_drag(&mut self) {
         self.drag = None;
         self.top = self.top.round();
     }
+}
+
+#[test]
+fn loading_scores_during_a_drag_keeps_the_same_rows_under_the_hand() {
+    let mut list = Scroll::default();
+    list.fit(20, 10, 140., 50.);
+    list.begin_drag(0, 390.);
+    assert_eq!(list.top, 5.);
+    list.fit(30, 10, 140., 50.);
+    list.drag_to(390.);
+    assert_eq!(list.top, 5.);
+    list.drag_to(615.);
+    assert_eq!(list.top, 10.);
+    list.end_drag();
+    list.begin_drag(0, 615.);
+    assert_eq!(list.top, 20.);
+    list.fit(3, 10, 140., 50.);
+    assert!(list.drag.is_none());
 }
 
 #[test]

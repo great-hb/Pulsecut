@@ -348,26 +348,42 @@ impl App {
                 }
             }
             if lists.is_empty() {
-                line(
+                // With no covers yet, put the two useful actions within reach.
+                // A folder without songs already offers its own folder picker.
+                if !self.songs.is_empty() {
+                    b(
+                        d,
+                        792.,
+                        15.,
+                        230.,
+                        67.,
+                        "Open library",
+                        false,
+                        Action::SongFolders,
+                    );
+                }
+                b(
                     d,
-                    310.,
-                    33.,
-                    23.,
-                    694.,
-                    MUTED,
-                    "Create a playlist with your selected song",
+                    1034.,
+                    15.,
+                    232.,
+                    67.,
+                    "New playlist",
+                    false,
+                    Action::Library(NewList),
+                );
+            } else {
+                b(
+                    d,
+                    1078.,
+                    15.,
+                    188.,
+                    67.,
+                    "Playlists",
+                    false,
+                    Action::Library(Open(Drawer::Playlists)),
                 );
             }
-            b(
-                d,
-                1078.,
-                15.,
-                188.,
-                67.,
-                "Playlists",
-                false,
-                Action::Library(Open(Drawer::Playlists)),
-            );
         } else {
             let song = self.filter.get(self.sel).copied();
             Icon::List.draw(d, -38., 48., 34., GREEN);
@@ -390,7 +406,7 @@ impl App {
                 17.,
                 232.,
                 62.,
-                "+ New playlist",
+                "New playlist",
                 false,
                 Action::Library(NewList),
             );

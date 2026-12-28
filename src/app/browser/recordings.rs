@@ -169,11 +169,6 @@ fn chart_hash(v: &Value) -> Option<&str> {
 pub(in crate::app) fn recording_path(dir: &Path, row: &Value) -> Option<PathBuf> {
     replay::recording_file(dir, row["recording"].as_str()?)
 }
-pub(in crate::app) fn has_replay(v: &Value) -> bool {
-    ["localReplay", "replay"]
-        .iter()
-        .any(|k| v[*k].as_str().is_some_and(|s| !s.is_empty()))
-}
 pub(in crate::app) fn play_button(
     d: &mut Draw,
     b: &mut Button<'_>,

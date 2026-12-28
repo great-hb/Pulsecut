@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 pub(in crate::app) enum Icon {
     Search,
     List,
+    Folder,
     Shuffle,
     Locate,
     Sort(bool),
@@ -150,6 +151,25 @@ impl Icon {
                     dot(d, (3.5, y), 1.6);
                     path(d, &[(9., y), (21., y)]);
                 }
+            }
+            Folder => {
+                path(
+                    d,
+                    &[
+                        (2., 6.),
+                        (3.5, 4.5),
+                        (9., 4.5),
+                        (12., 7.5),
+                        (20.5, 7.5),
+                        (22., 9.),
+                        (22., 18.5),
+                        (20.5, 20.),
+                        (3.5, 20.),
+                        (2., 18.5),
+                        (2., 6.),
+                    ],
+                );
+                path(d, &[(2., 10.5), (22., 10.5)]);
             }
             Sort(desc) => {
                 for i in 0..3 {
