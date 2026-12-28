@@ -56,6 +56,8 @@ enum Page {
 }
 #[derive(Clone, Copy)]
 enum Track {
+    /// The lower limit of a range and the place of its handle.
+    Range(usize, f32),
     Catalog(usize),
     Color(usize),
     Music,
@@ -88,7 +90,7 @@ enum Action {
     Locate,
     Board(usize),
     RefreshBoard,
-    SidePage(i32),
+    BoardRail(f32),
     Options(Section),
     Set(Setting),
     ResetView,
@@ -237,6 +239,8 @@ pub struct App {
     resume_at: Option<Instant>,
     trails: trails::Trails,
     preview_audio: Option<Audio>,
+    /// Library clips stay quieter than a music test, even while its slider moves.
+    preview_scale: f32,
     preview_cache: previews::Cache,
     preview_pending: bool,
     hits: Option<audio::HitFeedback>,
@@ -276,6 +280,7 @@ pub struct App {
     saber: Picker,
     hsv: Picker,
     picker_list: browser::Scroll,
+    open_list: Option<browser::AudioList>,
     folders: browser::Folders,
     board: Board,
     rows: Vec<Value>,
@@ -295,9 +300,7 @@ pub struct App {
     lanes_frame: bool,
     skip_ready: bool,
     slider: Option<Slider>,
-    offset: i32,
     cam: Camera,
-    smooth: u8,
     pub running: bool,
     vr: bool,
     view: Pose,
@@ -329,6 +332,7 @@ impl App {
         match self.page {
             Page::Equipment(_) => Some(&mut self.picker_list),
             Page::Songs => Some(&mut self.folders.scroll),
+            Page::Options if self.open_list.is_some() => Some(&mut self.picker_list),
             Page::Hub if self.boards.in_detail() => Some(&mut self.boards.scroll),
             Page::Hub if self.hub.tab == hub::REPLAYS => Some(&mut self.recordings.scroll),
             _ => None,
@@ -405,6 +409,7 @@ impl App {
             resume_at: None,
             trails: Default::default(),
             preview_audio: None,
+            preview_scale: 1.,
             preview_cache: Default::default(),
             preview_pending: false,
             hits: None,
@@ -458,9 +463,7 @@ impl App {
             lanes_frame: false,
             skip_ready: false,
             slider: None,
-            offset: 0,
             cam: Camera::default(),
-            smooth: 4,
             running: true,
             vr,
             device: Default::default(),
@@ -474,6 +477,7 @@ impl App {
             capture: None,
             recordings: Default::default(),
             picker_list: Default::default(),
+            open_list: None,
             folders: Default::default(),
             last_recording: None,
             replay_origin: None,
@@ -1014,7 +1018,7 @@ impl App {
         if tab == hub::REPLAYS && seek {
             self.recordings = Default::default();
         }
-        let options = self.boards.prepare(tab, seek);
+        self.boards.prepare(tab);
         self.page = Page::Hub;
         self.hub.load(
             tab,
@@ -1023,7 +1027,7 @@ impl App {
                 .unwrap_or(Path::new("."))
                 .to_owned(),
             diff.map_or_else(String::new, |d| d.label.clone()),
-            options,
+            Value::Null,
         );
     }
     pub fn hub_ready(&self) -> bool {
@@ -1216,7 +1220,9 @@ impl App {
         } else {
             frame.head
         };
-        self.view = self.cam.sample(head, t, dt, self.smooth as f32);
+        self.view = self
+            .cam
+            .sample(head, t, dt, self.prefs.camera_smoothing as f32);
         let profile = if self.embedded {
             m.profile.as_ref().unwrap_or(&self.profile)
         } else {
@@ -1340,7 +1346,7 @@ impl App {
                 self.diff,
                 self.prefs.mods,
                 start,
-                self.offset as f32 * 0.001,
+                self.prefs.audio_offset_ms as f32 * 0.001,
                 (jump_half, self.placement.1, self.height_tracker.is_some()),
                 c.left,
                 &self.profile,
@@ -1460,6 +1466,7 @@ impl App {
                     | Scroll(_)
                     | Rail(_)
                     | SortRail(_)
+                    | BoardRail(_)
                     | Locate
                     | Step(_)
                     | Input(_)
@@ -1481,7 +1488,7 @@ impl App {
             Locate => self.library.reveal(self.sel, self.filter.len()),
             Board(tab) => self.switch_board(tab),
             RefreshBoard => self.request_side_board(self.prefs.board),
-            SidePage(step) => self.side_page(step),
+            BoardRail(y) => self.library.ranking[self.prefs.board].begin_drag(self.pointer_hand, y),
             PracticeHere => self.practice_here(),
             Options(section) => {
                 if self.page == Page::Hub {
@@ -1489,6 +1496,7 @@ impl App {
                     self.library.changed();
                 }
                 self.section = section;
+                self.open_list = Option::None;
                 self.page = Page::Options;
                 if section == Section::Audio && self.hits.is_none() {
                     self.open_mixer();
@@ -1502,15 +1510,15 @@ impl App {
                 self.apply_view(view::Calibration::default());
             }
             Track(track, fraction) => {
-                let s = &self.prefs.sound;
-                let step =
-                    |current: f32| (fraction * 10.).round() as i32 - (current * 10.).round() as i32;
+                let volume = || (fraction * 20.).round() / 20.;
                 match track {
+                    // The pointer always holds one of the two handles.
+                    self::Track::Range(..) => {}
                     self::Track::Catalog(i) => self.discover.slide(i, fraction),
                     self::Track::Color(channel) => self
                         .apply_setting(Setting::Channel(channel, (fraction * 255.).round() as u8)),
-                    self::Track::Music => self.apply_setting(Setting::Music(step(s.volume))),
-                    self::Track::Hits => self.apply_setting(Setting::Hits(step(s.hit_volume))),
+                    self::Track::Music => self.apply_setting(Setting::Music(volume())),
+                    self::Track::Hits => self.apply_setting(Setting::Hits(volume())),
                     self::Track::Practice => {
                         if let Some(c) = &self.chart {
                             let limit = c.beat_limit(self.duration - 0.1);
@@ -1724,6 +1732,7 @@ impl App {
             Back if self.keyboard.is_some() => self.cancel_keyboard(),
             Back if self.editing_practice() => self.close_practice_edit(),
             Back if self.library.drawer.is_some() => self.library.drawer = Option::None,
+            Back if self.open_list.is_some() => self.open_list = Option::None,
             Back if self.page == Page::Library && self.library.setup_open => {
                 self.library.setup_open = false;
             }
@@ -1800,16 +1809,10 @@ impl App {
                     }
                 }
             }
-            Smoothing(value) => self.smooth = value,
-            Smooth => {
-                self.smooth = match self.smooth {
-                    0 => 2,
-                    2 => 4,
-                    4 => 8,
-                    8 => 12,
-                    12 => 20,
-                    _ => 0,
-                }
+            Smooth => self.act(Smoothing(self.prefs.next_smoothing())),
+            Smoothing(value) => {
+                self.prefs.camera_smoothing = value;
+                self.save_prefs();
             }
             Mirror => {
                 self.prefs.mirror ^= true;
@@ -1887,7 +1890,10 @@ impl App {
                 }
             }
             Seek(step) => self.apply_setting(Setting::StartAt(self.practice_values().0 + step)),
-            Offset(step) => self.offset = (self.offset + step).clamp(-300, 300),
+            Offset(step) => {
+                self.prefs.audio_offset_ms = (self.prefs.audio_offset_ms + step).clamp(-300, 300);
+                self.save_prefs();
+            }
         }
     }
     fn detector_only(&mut self, dt: f32, eye_y: f32) {
@@ -2011,7 +2017,7 @@ impl App {
                     self.hub.status = e.to_string()
                 }
             }
-            self.boards.poll(&self.hub, &mut self.draw);
+            self.boards.poll(&self.hub);
             if self.pending_movie.is_some()
                 && !self.ready()
                 && self.loading_chart.is_none()
@@ -2060,7 +2066,9 @@ impl App {
         // The spectator follows the same physical pose in every menu and
         // during live play. Menus have no song clock and pause freezes it.
         if vr && head.p.1 > 0. && (self.page != Page::Playing || self.movie.is_none() || ctl.back) {
-            self.view = self.cam.follow(head, dt, self.smooth as f32);
+            self.view = self
+                .cam
+                .follow(head, dt, self.prefs.camera_smoothing as f32);
         }
         let pressed = |key| !vr && w.keys.contains(&key);
         let mut back = pressed(VK_ESCAPE) || ctl.back;
@@ -2183,7 +2191,7 @@ impl App {
                     self.time
                 } else {
                     let first = if self.training { f32::MIN } else { 0. };
-                    (audio.time() + self.offset as f32 * 0.001).max(first)
+                    (audio.time() + self.prefs.audio_offset_ms as f32 * 0.001).max(first)
                 };
                 let skip = self
                     .chart
@@ -2217,7 +2225,9 @@ impl App {
                 }
                 self.time = t;
                 if !vr {
-                    self.view = self.cam.sample(head, t, dt, self.smooth as f32);
+                    self.view = self
+                        .cam
+                        .sample(head, t, dt, self.prefs.camera_smoothing as f32);
                 }
                 // Beat Saber's first update comes before any tracking.
                 let (eyes, blades) = if untracked {
@@ -2347,11 +2357,36 @@ impl App {
                 Some(browser::Drawer::Sort) => browser::Library::over_sort(p),
                 _ => browser::Library::over_songs(p),
             },
+            // Only the list of outputs can get longer than its frame.
+            Page::Options if self.open_list.is_some() => in_list && x < 592.,
             Page::Equipment(_) | Page::Songs | Page::Hub => in_list,
             _ => true,
         });
         let over_charts = self.page == Page::Library
             && scroll_point.is_some_and(|p| self.discover.over_charts(p));
+        let board = self.prefs.board;
+        let (over_board, near_board) = {
+            let list = &self.library.ranking[board];
+            let open = self.page == Page::Library
+                && self.keyboard.is_none()
+                && self.reset_view.is_none()
+                && !self.discover.open
+                && !self.library.setup_open;
+            let width = if vr { 1350. ..2300. } else { 1323. ..1638. };
+            let over = |&(x, y): &(f32, f32)| open && width.contains(&x) && list.spans(y);
+            let near = if vr {
+                points.iter().flatten().any(over)
+            } else {
+                over(&pointer)
+            };
+            (scroll_point.as_ref().is_some_and(over), near)
+        };
+        // Either hand makes the list load more scores.
+        self.library.over_ranking = near_board;
+        if over_board {
+            // A slanted push of the stick must not change the difficulty.
+            ctl.dx = 0;
+        }
         if !over_list && self.page != Page::Library {
             ctl.dx = 0;
             ctl.dy = 0;
@@ -2361,6 +2396,7 @@ impl App {
         } else {
             0
         };
+        let board_wheel = if !vr && over_board { w.wheel } else { 0 };
         // Where a held scrollbar is now. Letting go or going back ends the drag.
         let grip = |hand: usize| {
             let at = if vr {
@@ -2388,7 +2424,7 @@ impl App {
                     self.type_key(Key::Char(c));
                 }
             }
-        } else if self.page == Page::Options {
+        } else if self.page == Page::Options && self.open_list.is_none() {
             if back {
                 action = Action::Back
             }
@@ -2404,7 +2440,10 @@ impl App {
             if back {
                 action = Action::Back;
             }
-        } else if matches!(self.page, Page::Hub | Page::Songs | Page::Equipment(_)) {
+        } else if matches!(
+            self.page,
+            Page::Hub | Page::Songs | Page::Equipment(_) | Page::Options
+        ) {
             let detail = self.page == Page::Hub && self.boards.in_detail();
             let mut dragging = false;
             if let Some(list) = self.list() {
@@ -2433,6 +2472,10 @@ impl App {
                 }
             }
         } else if self.page == Page::Library {
+            let ranking = &mut self.library.ranking[board];
+            if over_board && ranking.drag.is_none() {
+                ranking.advance(ctl.scroll, dt, -2 * board_wheel);
+            }
             if self.discover.open {
                 if self.discover.picker.is_some() {
                     if back {
@@ -2473,6 +2516,12 @@ impl App {
             } else if self.library.setup_open {
                 if back {
                     action = Action::Back;
+                }
+            } else if let Some((hand, _)) = self.library.ranking[board].drag {
+                let list = &mut self.library.ranking[board];
+                match grip(hand) {
+                    Some(y) => list.drag_to(y),
+                    None => list.end_drag(),
                 }
             } else if let Some((hand, _)) = self.library.drag {
                 let rows = self.filter.len();
@@ -2584,9 +2633,7 @@ impl App {
                 | Action::Seek(_)
                 | Action::Set(Setting::PracticeRate(..) | Setting::PracticeNjs(..))
                 | Action::Set(
-                    Setting::Music(_)
-                        | Setting::Hits(_)
-                        | Setting::NoteSize(-1 | 1)
+                    Setting::NoteSize(-1 | 1)
                         | Setting::JumpStep(_)
                         | Setting::HitOffset(_)
                         | Setting::HitStart(_)
@@ -2604,6 +2651,9 @@ impl App {
             if let (
                 Action::Track(
                     track @ (Track::Practice
+                    | Track::Color(_)
+                    | Track::Music
+                    | Track::Hits
                     | Track::Njs
                     | Track::Bpm
                     | Track::Jump
@@ -2826,13 +2876,17 @@ impl App {
         let dragging = self.library.drag.is_some()
             || self.discover.drag.is_some()
             || self.discover.charts.drag.is_some()
+            || self.library.ranking.iter().any(|l| l.drag.is_some())
             || self.list().is_some_and(|l| l.drag.is_some());
         let picker_open =
             self.discover.open && self.discover.picker.is_some() && self.keyboard.is_none();
+        let list_open = self.open_list.is_some();
         let mut hover = if picker_open {
             Action::Discover("dismiss", 0)
         } else if sort_open {
             Action::CloseSort
+        } else if list_open {
+            Action::Set(Setting::CloseList)
         } else {
             Action::None
         };
@@ -2842,11 +2896,20 @@ impl App {
                 let mut focus = false;
                 let rail = matches!(
                     a,
-                    Action::Rail(_) | Action::SortRail(_) | Action::ChartRail(_)
+                    Action::Rail(_)
+                        | Action::SortRail(_)
+                        | Action::ChartRail(_)
+                        | Action::BoardRail(_)
                 );
                 if !matches!(a, Action::None)
                     && (!dragging || rail)
                     && (!picker_open || matches!(a, Action::Discover("choice", _)))
+                    && (!list_open
+                        || rail
+                        || matches!(
+                            a,
+                            Action::Set(Setting::Output(_) | Setting::Sound(_) | Setting::List(_))
+                        ))
                     && (!sort_open
                         || matches!(
                             a,
@@ -2862,8 +2925,10 @@ impl App {
                             Action::Rail(_) => Action::Rail(mouse.1),
                             Action::SortRail(_) => Action::SortRail(mouse.1),
                             Action::ChartRail(_) => Action::ChartRail(mouse.1),
-                            Action::Track(track, _) => {
-                                Action::Track(track, browser::track_at(track, x, w, mouse.0))
+                            Action::BoardRail(_) => Action::BoardRail(mouse.1),
+                            Action::Track(track, high) => {
+                                let at = browser::track_at(track, x, w, mouse.0);
+                                Action::Track(browser::grabbed(track, high, at), at)
                             }
                             _ => a,
                         };
@@ -2888,7 +2953,7 @@ impl App {
                         [x, y, w, h],
                         track,
                         position,
-                        over(mouse).then_some(mouse.0),
+                        (focus && over(mouse)).then_some(mouse.0),
                     );
                 } else {
                     browser::button(d, focus, [x, y, w, h], title, active, a);
@@ -2903,7 +2968,7 @@ impl App {
             self.pause_menu(&mut button);
             return hover;
         }
-        if !self.wide_frame {
+        if !self.wide_frame && self.page != Page::Exit {
             browser::backdrop(&mut self.draw);
         }
         if self.keyboard.is_none() {
@@ -2977,7 +3042,11 @@ impl App {
         }
         let d = &mut self.draw;
         if let Some(k) = &self.keyboard {
-            k.draw(d, &mut button);
+            k.draw(
+                d,
+                &mut button,
+                self.filter.get(self.sel).map(|&id| &self.songs[id]),
+            );
             return hover;
         }
         match self.page {
@@ -3189,12 +3258,21 @@ fn desktop_session() -> Result<()> {
         w.wheel = 0;
         assert_eq!((a.discover.top(), a.discover.charts.top), (songs, 1.));
         w.snapshot(&dir.join("discover-charts.png"))?;
-        w.mouse = library_at(600., -170.);
         for (i, times) in [(3, 1), (6, 1), (10, 2), (23, 2)] {
             for _ in 0..times {
                 a.discover_action("genre", i);
             }
         }
+        // Each half of a range moves the handle on its side.
+        a.discover_action("panel", 1);
+        w.click = true;
+        for (x, limits) in [(457., [30, 0]), (743., [30, 95])] {
+            w.mouse = library_at(x, 137.);
+            update(&mut a, &w);
+            assert_eq!(a.discover.limits(16), limits);
+        }
+        w.click = false;
+        w.mouse = library_at(600., -170.);
         for (name, panel, open) in [
             ("filters", 1, None),
             ("filters-open", 1, Some(4)),
@@ -3416,10 +3494,10 @@ fn desktop_session() -> Result<()> {
     if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
         w.snapshot(&PathBuf::from(dir).join("desktop-replay-pause.png"))?;
     }
-    click(&mut a, &mut w, (837., 417.));
+    click(&mut a, &mut w, (837., 466.));
     assert!(a.watching() && a.resume_at.is_none());
     a.act(Action::Pause);
-    click(&mut a, &mut w, (251., 410.));
+    click(&mut a, &mut w, (251., 459.));
     assert!(a.page == Page::Library);
     // A row in a filtered, scrolled list must use its file index, not the visible row number.
     a.hub.files=Some((0..9).map(|i|serde_json::json!({"title":"Silent","label":"Standard Easy",
@@ -3440,7 +3518,7 @@ fn desktop_session() -> Result<()> {
     click(&mut a, &mut w, (211., 500.));
     wait_for_replay(&mut a, &w)?;
     a.act(Action::Pause);
-    click(&mut a, &mut w, (251., 410.));
+    click(&mut a, &mut w, (251., 459.));
     assert!(a.page == Page::Hub && a.recordings.scroll.top == 2. && a.recordings.source == 1);
     click(&mut a, &mut w, (211., 560.));
     assert!(a.replay_origin.is_some());
@@ -3674,7 +3752,6 @@ fn recordings_start_pause_and_end_like_the_mods() -> Result<()> {
     )?;
     a.prefs.board = 0;
     a.recording_dir = dir.clone();
-    a.board = Board::load(&a.songs, dir.join("fixture-scores.jsonl"), &dir);
     a.controllers = Editor::new(dir.join("local-controls.json"));
     a.controllers.draft.hands = [[0.; 7]; 2];
     a.controllers.edit(controllers::Edit::Toggle)?;
@@ -3684,6 +3761,10 @@ fn recordings_start_pause_and_end_like_the_mods() -> Result<()> {
         anyhow::ensure!(Instant::now() < deadline, "VR fixture failed to load");
         thread::sleep(Duration::from_millis(10));
     }
+    // Loading the library replaces the board. Install the test board afterwards
+    // so these simulated plays cannot be appended to the player's score file.
+    let scores = dir.join("fixture-scores.jsonl");
+    a.board = Board::load(&a.songs, scores.clone(), &dir);
     // One paused run with automatic height, then one with a fixed height.
     for paused in [true, false] {
         a.placement = (None, 1.7, paused);
@@ -3728,6 +3809,7 @@ fn recordings_start_pause_and_end_like_the_mods() -> Result<()> {
         }
         a.act(Action::Back);
     }
+    assert_eq!(fs::read_to_string(&scores)?.lines().count(), 2);
     fs::remove_dir_all(dir)?;
     Ok(())
 }
@@ -3769,6 +3851,13 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         // Grip calibration is on. The unadjusted aim ray misses the button.
         a.update(w, [point(a, 10., -110.); 2], Pose::default(), ctl);
     };
+    let drag = |a: &mut App, x, y, click| {
+        let mut ctl = Control::default();
+        ctl.select[1] = click;
+        ctl.held[1] = true;
+        ctl.grips = [point(a, 1150., -55.), point(a, x, y)];
+        a.update(w, [point(a, 10., -110.); 2], Pose::default(), ctl);
+    };
     let back = |a: &mut App| {
         a.update(
             w,
@@ -3787,18 +3876,26 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         Ok(())
     };
     assert!(!a.spectating());
-    aim(a, 0, 940., -56., false);
+    aim(a, 0, 733., -57., false);
     assert!(a
         .feedback
         .take()
         .iter()
         .all(|p| p.is_some_and(|p| p.seconds == 0.010)));
-    aim(a, 0, 940., -56., true);
+    aim(a, 0, 733., -57., false);
     assert_eq!(
         a.feedback.take(),
         [None; 2],
         "Holding a pointer still must not buzz again"
     );
+    let mirror = |a: &mut App| {
+        aim(a, 0, 733., -57., true);
+        aim(a, 0, 605., 41., true);
+        aim(a, 0, 886., 232., true);
+        assert!(a.page == Page::Options && a.section == Section::Display);
+        back(a);
+    };
+    mirror(a);
     assert!(a.running && a.spectating() && a.page == Page::Library && a.query.is_empty());
     a.draw.render(
         camera::aim(V(0., 1.6, 0.), V(0., -1., 0.)),
@@ -3849,9 +3946,32 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     aim(a, 0, 65., 208., true);
     aim(a, 1, 65., 272., true);
     assert_eq!(a.sort, 0);
-    aim(a, 0, 1170., 45., true);
-    assert!(a.library.drawer == Some(browser::Drawer::Playlists));
+    if a.sort_data.list_count() == 0 {
+        aim(a, 1, 912., 45., true);
+        assert!(a.page == Page::Songs);
+        back(a);
+        assert!(a.page == Page::Library && a.filter[a.sel] == selected);
+        aim(a, 0, 1170., 45., true);
+    } else {
+        aim(a, 0, 1170., 45., true);
+        assert!(a.library.drawer == Some(browser::Drawer::Playlists));
+        aim(a, 1, 998., 49., true);
+    }
+    assert!(a.keyboard.is_some());
+    aim(a, 1, 550., 220., false);
+    a.draw.render(
+        camera::aim(V(0., 1.62, 0.), V(0., -0.8, -1.)),
+        [-0.53, 0.53, -0.345, 0.345],
+        w.w,
+        w.h,
+    );
+    capture("new-playlist")?;
     back(a);
+    if a.library.drawer.is_some() {
+        back(a);
+    }
+    assert!(a.keyboard.is_none() && a.library.drawer.is_none());
+    assert_eq!(a.filter[a.sel], selected);
     aim(a, 1, 371., 208., true);
     assert!(a.library.drawer == Some(browser::Drawer::Filters));
     aim(a, 0, 1217., 225., true);
@@ -3860,7 +3980,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     assert_eq!(a.filter.len(), 1);
     back(a);
     assert!(a.library.drawer.is_none());
-    aim(a, 1, 758., -57., true);
+    aim(a, 1, 944., -57., true);
     assert!(matches!(a.reset_view, Some(view::Reset::Panel)));
     aim(a, 0, 938., 273., false);
     a.desktop(w);
@@ -3939,54 +4059,81 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     );
     back(a);
     assert!(a.reset_view.is_none() && a.page == Page::Library);
-    aim(a, 1, 615., -57., true);
+    aim(a, 1, 733., -57., true);
     aim(a, 1, 1115., 136., false);
     assert!(a.page == Page::Options && a.section == Section::Audio);
     a.desktop(w);
     capture("spatial-audio")?;
     assert!(a.prefs.haptics && a.prefs.trails && a.prefs.previews);
     assert_eq!(a.prefs.sound.route, audio::OutputRoute::Headset);
-    aim(a, 0, 671., 211., true);
-    aim(a, 1, 755., 286., true);
+    let playing = a.preview_audio.is_some();
+    drag(a, 110., 428., true);
+    assert_eq!(a.prefs.sound.volume, 0.1);
+    drag(a, 314., 390., false);
+    assert_eq!(a.preview_audio.is_some(), playing);
+    assert!(a.slider.is_some_and(|s| s.unsaved));
+    drag(a, 885., 360., true);
+    assert_eq!(a.prefs.sound.hit_volume, 0.5);
+    drag(a, 984., 400., false);
+    aim(a, 1, 944., 392., false);
+    assert!(a.slider.is_none());
     assert_eq!((a.prefs.sound.volume, a.prefs.sound.hit_volume), (0.5, 0.7));
-    aim(a, 1, 1062., 361., true);
+    // An open list covers the volume below it.
+    aim(a, 1, 886., 237., true);
+    assert!(a.open_list == Some(browser::AudioList::Sounds));
+    aim(a, 0, 760., 410., false);
+    a.desktop(w);
+    capture("hit-sounds")?;
+    aim(a, 1, 886., 358., true);
+    assert!(a.open_list.is_none() && a.prefs.sound.hit_volume == 0.7);
     assert_eq!(a.prefs.sound.hit_sound, audio::HitSound::ChromapperTick);
     // Each timing has its own offset.
-    aim(a, 1, 1095., 436., true);
+    aim(a, 1, 1109., 590., true);
     assert!(!a.prefs.sound.on_beat);
     let offsets = |a: &App| (a.prefs.sound.hit_start, a.prefs.sound.hit_offset);
     assert_eq!(offsets(a), (1, audio::HIT_OFFSET));
     a.desktop(w);
     capture("hit-start")?;
-    aim(a, 0, 785., 436., true);
+    aim(a, 0, 921., 590., true);
     assert_eq!(offsets(a), (0, audio::HIT_OFFSET));
-    aim(a, 1, 646., 436., true);
+    aim(a, 1, 1015., 488., true);
     assert!(a.prefs.sound.on_beat);
-    aim(a, 1, 1095., 436., true);
+    aim(a, 1, 1109., 590., true);
     assert_eq!(offsets(a), (0, 190));
-    aim(a, 0, 785., 436., true);
+    aim(a, 0, 921., 590., true);
     assert_eq!(offsets(a), (0, 185));
     a.desktop(w);
     capture("hit-timing")?;
+    aim(a, 0, 314., 189., true);
+    assert!(a.open_list == Some(browser::AudioList::Outputs));
+    aim(a, 0, 314., 189., false);
+    a.desktop(w);
+    capture("outputs")?;
+    back(a);
+    assert!(a.open_list.is_none() && a.page == Page::Options);
+    aim(a, 0, 314., 189., true);
+    aim(a, 1, 1075., 690., true);
+    assert!(a.open_list.is_none());
+    assert_eq!(a.prefs.sound.route, audio::OutputRoute::Headset);
     aim(a, 1, 605., 41., true);
     assert!(a.page == Page::Options && a.section == Section::Display);
-    for (x, samples) in [(646., 2), (842., 4), (1038., 8), (450., 0)] {
-        aim(a, 0, x, 152., true);
+    for (x, samples) in [(250., 2), (379., 4), (508., 8), (121., 0)] {
+        aim(a, 0, x, 232., true);
         assert_eq!(a.draw.samples, samples);
     }
-    aim(a, 1, 809., 252., true);
-    assert_eq!(a.smooth, 8);
-    aim(a, 1, 220., 500., false);
+    aim(a, 1, 929., 364., true);
+    assert_eq!(a.prefs.camera_smoothing, 8);
+    aim(a, 1, 220., 620., false);
     a.desktop(w);
     capture("settings")?;
-    for (x, scale) in [(743., 115), (1005., 130), (482., 100)] {
-        aim(a, 1, x, 352., true);
+    for (x, scale) in [(314., 115), (486., 130), (142., 100)] {
+        aim(a, 1, x, 364., true);
         assert_eq!(a.prefs.menu_scale, scale);
     }
     back(a);
     assert!(a.page == Page::Library);
     // Open Songs, then load the current folder again from the list.
-    aim(a, 1, 615., -57., true);
+    aim(a, 1, 733., -57., true);
     aim(a, 1, 812., 41., true);
     assert!(a.page == Page::Songs);
     let until = Instant::now() + Duration::from_secs(20);
@@ -4008,7 +4155,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     }
     assert!(a.page == Page::Library && a.songs.len() == 1);
     assert_eq!(a.prefs.levels, Some(root));
-    aim(a, 1, 791., -58., true);
+    aim(a, 1, 944., -57., true);
     aim(a, 1, 702., 509., true);
     assert!((a.prefs.view.floor - 0.11).abs() < 1e-5);
     aim(a, 1, 1022., 509., true);
@@ -4069,9 +4216,10 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     a.desktop(w);
     capture("practice")?;
     back(a);
-    let left_panel = |a: &App, name: &str| -> Result<()> {
+    // Side panels are photographed from where the player stands, looking at their middle.
+    let side_panel = |a: &App, x: f32, name: &str| -> Result<()> {
         let eye = V(0., 1.62, 0.);
-        let target = MenuSurface::new(1.275, 100, true).curved(panel(-625., 350., 0.));
+        let target = MenuSurface::new(1.275, 100, true).curved(panel(x, 350., 0.));
         a.draw.render(
             camera::aim(eye, target - eye),
             [-0.65, 0.65, -0.44, 0.44],
@@ -4080,6 +4228,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         );
         capture(name)
     };
+    let left_panel = |a: &App, name: &str| side_panel(a, -625., name);
     aim(a, 0, -241., 49., true);
     assert!(a.section == Section::Hud);
     aim(a, 1, 80., 172., false);
@@ -4095,36 +4244,39 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     );
     aim(a, 0, -625., 125., true);
     let scheme = a.draw.scheme.unwrap();
-    aim(a, 1, -305., 201., true);
-    aim(a, 0, -185., 274., true);
-    aim(a, 1, -865., 514., true);
-    aim(a, 1, -385., 514., true);
+    aim(a, 1, -646., 218., true);
+    aim(a, 0, -598., 340., true);
+    aim(a, 1, -394., 218., true);
+    aim(a, 1, -394., 290., true);
     assert!(!a.draw.arrow_glow);
     assert_eq!(a.draw.wall_color, [1.; 4]);
     assert!(a.draw.fill_walls && a.draw.scheme == Some(scheme));
-    aim(a, 1, -738., 570., true);
+    aim(a, 1, -416., 524., true);
     assert_eq!(a.draw.accuracy_dot, Some(crate::game::accuracy_radius(11)));
-    aim(a, 1, -284., 570., true);
+    aim(a, 1, -394., 614., true);
     assert!(a.draw.accuracy_outline);
-    aim(a, 1, -284., 570., true);
+    aim(a, 1, -394., 614., true);
     assert!(!a.draw.accuracy_outline);
     aim(a, 1, -1000., 85., false);
     left_panel(a, "colors")?;
     // One press turns the dot off or on, and its score stays.
-    aim(a, 1, -980., 570., true);
+    aim(a, 1, -394., 416., true);
     assert!(a.draw.accuracy_dot.is_none());
     aim(a, 1, -1000., 85., false);
     left_panel(a, "colors-dot-off")?;
-    aim(a, 1, -980., 570., true);
+    aim(a, 1, -394., 416., true);
     assert_eq!(a.draw.accuracy_dot, Some(crate::game::accuracy_radius(11)));
-    aim(a, 1, -980., 570., true);
+    aim(a, 1, -394., 416., true);
     assert!(a.draw.accuracy_dot.is_none());
-    aim(a, 0, -550., 337., true);
+    drag(a, -969., 409., true);
+    assert!(a.draw.wall_color[0] < 0.1);
+    drag(a, -810., 465., false);
+    assert_eq!(a.draw.wall_color[1], 1.);
     assert!((a.draw.wall_color[0] - 0.5).abs() < 0.01);
-    aim(a, 0, -625., 638., true);
+    aim(a, 0, -708., 614., true);
     assert_eq!(a.draw.scheme, Some([scheme[1], scheme[0]]));
-    aim(a, 1, -865., 514., true);
-    aim(a, 1, -385., 514., true);
+    aim(a, 1, -394., 218., true);
+    aim(a, 1, -394., 290., true);
     assert!(a.draw.arrow_glow);
     aim(a, 0, -1009., 125., true);
     assert!(!a.draw.fill_walls && a.draw.wall_color == [1.; 4]);
@@ -4147,13 +4299,6 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     aim(a, 1, -391., 527., true);
     let next = ((ms.round() / 5.).floor() + 1.) * 5.;
     assert_eq!(a.prefs.jump_value, Some(next));
-    let drag = |a: &mut App, x, y, click| {
-        let mut ctl = Control::default();
-        ctl.select[1] = click;
-        ctl.held[1] = true;
-        ctl.grips = [point(a, 1150., -55.), point(a, x, y)];
-        a.update(w, [point(a, 10., -110.); 2], Pose::default(), ctl);
-    };
     // The rays land a few pixels off, at most one step of the slider.
     let near = |a: &App, ms: f32| {
         let value = a.prefs.jump_value.unwrap();
@@ -4225,6 +4370,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     assert!((a.prefs.model.saber.scale[2] - 1.).abs() < 1e-5);
     aim(a, 0, -993., 182., true);
     // A large collection should be reachable without cycling through every item.
+    let original_files = a.saber.files.len();
     a.saber
         .files
         .extend((1..=17).map(|i| PathBuf::from(format!("Example {i}.saber"))));
@@ -4260,6 +4406,8 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     assert_eq!(a.picker_list.top, 0.);
     aim(a, 0, 234., 180., true);
     assert!(a.page == Page::Library && a.saber.current().is_none());
+    // The library walkthrough later loads an installed saber if one exists.
+    a.saber.files.truncate(original_files);
     aim(a, 0, 1230., 164., true);
     aim(a, 0, 184., 49., true);
     assert!(a.favorites_only && a.filter.len() == 1);
@@ -4291,7 +4439,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     a.desktop(w);
     capture("exit-menu")?;
     back(a);
-    aim(a, 1, 615., -57., true);
+    aim(a, 1, 733., -57., true);
     back(a);
     assert!(a.page == Page::Library);
     aim(a, 0, -625., 49., true);
@@ -4362,7 +4510,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     assert!(a.page == Page::Paused && a.resume_at.is_none());
     a.desktop(w);
     capture("vr-pause")?;
-    aim(a, 0, 782., 598., true);
+    aim(a, 0, 600., 567., true);
     aim(a, 0, 944., 273., true);
     assert!(matches!(
         a.reset_view,
@@ -4373,9 +4521,9 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     back(a);
     assert!(a.reset_view.is_none() && a.prefs.view == view::Calibration::default());
     assert!(a.page == Page::Paused && a.resume_at.is_none());
-    aim(a, 0, 961., 119., true);
+    aim(a, 0, 904., 567., true);
     assert!(!a.spectating());
-    aim(a, 1, 961., 119., true);
+    aim(a, 1, 904., 567., true);
     assert!(a.spectating());
     aim(a, 1, 233., 474., true);
     assert!(a.page == Page::Library);
@@ -4438,7 +4586,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         add(a, "Lawless Easy");
         add(a, "Lawless Hard");
         add(a, "Lawless Expert+");
-        aim(a, 1, 1115., 334., true);
+        aim(a, 1, 870., 342., true);
         assert_eq!(a.songs[0].diffs[a.diff].label, "Lawless Hard");
         aim(a, 1, 1., 1., false);
         aim(a, 0, 1., 1., false);
@@ -4580,7 +4728,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         aim(a, 1, 2., 2., false);
         a.desktop(w);
         capture("practice-paused")?;
-        aim(a, 1, 418., 598., true);
+        aim(a, 1, 418., 567., true);
         assert!(a.editing_practice());
         aim(a, 1, 2., 2., false);
         a.desktop(w);
@@ -4590,7 +4738,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         a.act(Action::Back);
         assert!(a.page == Page::Paused && a.training && !a.practice_changed());
         // A new speed and NJS continue from the paused position.
-        aim(a, 1, 418., 598., true);
+        aim(a, 1, 418., 567., true);
         a.act(Action::Set(browser::Setting::PracticeRate(10, None)));
         a.act(Action::Set(browser::Setting::PracticeNjs(1, None)));
         let edited = a.practice_values();
@@ -4619,7 +4767,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         assert!(a.audio.as_mut().unwrap().time() > held);
         a.act(Action::Pause);
         // Restart uses the edited start point, and the map NJS can be restored.
-        aim(a, 1, 418., 598., true);
+        aim(a, 1, 418., 567., true);
         a.act(Action::Set(browser::Setting::PracticeReset));
         assert_eq!(a.practice_values().2, njs);
         aim(a, 1, 998., 600., true);
@@ -4637,7 +4785,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         assert_eq!(a.chart.as_ref().unwrap().speed, njs);
         aim(a, 1, 754., 638., true);
         assert_eq!(a.practice_values().2, njs + 1.);
-        aim(a, 0, 1040., 480., true);
+        aim(a, 0, 1090., 165., true);
         assert_eq!(a.practice_values().0, 0);
         back(a);
         // Practice from the pause menu of a normal run.
@@ -4651,7 +4799,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         let (held, speed) = (a.time, a.chart.as_ref().unwrap().speed);
         a.time = 60.;
         let rate = a.practice_plan().unwrap().1;
-        aim(a, 1, 418., 598., true);
+        aim(a, 1, 418., 567., true);
         assert!(a.editing_practice() && !a.training);
         let (at, plan_rate, _) = a.practice_plan().unwrap();
         assert!(at <= 60. && at > 59., "{at}");
@@ -4665,7 +4813,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         assert!(a.page == Page::Paused && !a.training && a.game.is_some());
         assert_eq!(a.chart.as_ref().unwrap().speed, speed);
         a.time = 60.;
-        aim(a, 1, 418., 598., true);
+        aim(a, 1, 418., 567., true);
         aim(a, 1, 998., 600., true);
         assert!(a.page == Page::Playing && a.training, "{}", a.error);
         assert!(a.capture.is_none());
@@ -4719,15 +4867,55 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
                 capture(&format!("vr-{provider}-{which}"))
             };
             aim(a, 1, 2., 2., false);
-            snapshot(a, "board")?;
-            // Desktop splits the same ten scores across two sets.
-            a.vr = false;
-            a.side_page(1);
-            assert_eq!(a.hub.page, 0);
-            assert!(a.boards.second_set && !a.hub.busy());
-            a.side_page(-1);
-            assert!(!a.boards.second_set && !a.hub.busy());
-            a.vr = true;
+            side_panel(a, 1825., &format!("vr-{provider}-board"))?;
+            // Pointing at the list loads more scores, and its stick leaves the songs alone.
+            assert!(a.hub.more);
+            let first = a.hub.rows.clone();
+            let songs = a.library.top;
+            while a.hub.rows.len() < 20 {
+                aim(a, 0, 1700., 400., false);
+                anyhow::ensure!(Instant::now() < timeout, "More scores timed out");
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(a.hub.rows[..10], first);
+            let ray = point(a, 1700., 400.);
+            for _ in 0..25 {
+                a.update(
+                    w,
+                    [None; 2],
+                    Pose::default(),
+                    Control {
+                        scroll: -1.,
+                        grips: [ray, None],
+                        ..Default::default()
+                    },
+                );
+                thread::sleep(Duration::from_millis(16));
+            }
+            assert!(a.library.ranking[a.prefs.board].top > 3.);
+            assert_eq!(a.library.top, songs);
+            let resting = a.library.ranking[a.prefs.board].top;
+            // The stick belongs to the hand away from the board.
+            a.update(
+                w,
+                [None; 2],
+                Pose::default(),
+                Control {
+                    scroll: -1.,
+                    grips: [ray, point(a, 860., 300.)],
+                    stick_hand: 1,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(a.library.ranking[a.prefs.board].top, resting);
+            while a.boards.loading_images() {
+                aim(a, 1, 2., 2., false);
+                anyhow::ensure!(Instant::now() < timeout, "Pictures timed out");
+                thread::sleep(Duration::from_millis(20));
+            }
+            side_panel(a, 1825., &format!("vr-{provider}-board-scrolled"))?;
+            a.library.ranking[a.prefs.board].reset();
+            aim(a, 1, 2., 2., false);
             aim(a, 0, 1674., 110., true);
             assert!(a.boards.in_detail());
             aim(a, 0, 2., 2., false);
@@ -4754,7 +4942,9 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
             aim(a, 0, 2., 2., false);
             snapshot(a, "filters")?;
             back(a);
-            aim(a, 0, 2263., 167., true);
+            let visible = a.hub.rows[..20].to_vec();
+            let top = a.library.ranking[a.prefs.board].top;
+            aim(a, 0, 2220., 172., true);
             assert!(a.replay_origin == Some(Page::Library));
             loop {
                 aim(a, 1, 4., 5., false);
@@ -4790,7 +4980,8 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
             assert!(a.watching() && (a.time - end * 0.5).abs() < end / 484.);
             back(a);
             aim(a, 0, 255., 421., true);
-            assert_eq!(a.hub.rows.len(), 10);
+            assert_eq!(a.hub.rows.get(..20), Some(visible.as_slice()));
+            assert_eq!(a.library.ranking[a.prefs.board].top, top);
             assert!(a.movie.is_none() && a.ready() && !a.hub.busy());
             assert!(a.page == Page::Library);
         }
@@ -4862,7 +5053,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
             .hub
             .rows
             .iter()
-            .position(browser::has_replay)
+            .position(hub::has_replay)
             .context("No linked replay")?;
         a.act(Action::Watch(i));
         while !a.watching() {
@@ -4884,7 +5075,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         aim(a, 0, 255., 421., true);
         assert!(a.page == Page::Library && a.hub.tab == hub::ACC);
     }
-    aim(a, 0, 940., -56., true);
+    mirror(a);
     assert!(a.page == Page::Library && !a.spectating() && a.running);
     if let Some(root) = std::env::var_os("PULSECUT_TEST_LIBRARY") {
         // Scrolling through art must not replace the selected chart or audio.
@@ -5181,7 +5372,13 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         aim(a, 0, 1160., 49., true);
         aim(a, 1, 240., 209., false);
         a.desktop(w);
-        capture("song-playlists")?;
+        if a.sort_data.list_count() > 0 {
+            assert!(a.library.drawer == Some(browser::Drawer::Playlists));
+            capture("song-playlists")?;
+        } else {
+            assert!(a.keyboard.is_some());
+            capture("playlist-create")?;
+        }
         println!("{} installed playlists", a.sort_data.list_count());
         if a.sort_data.list_count() > 6 {
             aim(a, 1, 1242., 684., true);
@@ -5207,6 +5404,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
             a.select(selected);
         } else {
             back(a);
+            a.select(selected);
         }
         a.board = Board::load(
             &a.songs,
@@ -5225,7 +5423,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
             }
         }
         println!("{linked} local scores linked to recordings");
-        aim(a, 0, 391., -57., true);
+        aim(a, 0, 500., -57., true);
         let deadline = Instant::now() + Duration::from_secs(40);
         loop {
             aim(a, 1, 386., 190., false);
@@ -5276,9 +5474,9 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
                     ..Default::default()
                 };
                 let embedded = a.embedded;
-                aim(a, 1, 958., 557., true);
+                aim(a, 1, 958., 518., true);
                 assert_ne!(a.embedded, embedded);
-                aim(a, 1, 958., 557., true);
+                aim(a, 1, 958., 518., true);
                 assert_eq!(a.embedded, embedded);
                 a.update(w, [None; 2], Pose::default(), Control::default());
                 a.desktop(w);

@@ -25,9 +25,9 @@ Everything else is included in the ZIP.
 
 1. Download [**Pulsecut-windows-x64.zip**](https://github.com/great-hb/Pulsecut/releases/latest) and extract it to a writable folder.
 2. Launch **Pulsecut.exe** for VR or **Play Desktop.cmd** for keyboard and mouse.
-3. Select **Demo song**, choose a difficulty and press **Play**.
+3. Select a song, choose a difficulty and press **Play**.
 
-If you already have a Beat Saber library, Pulsecut opens it on the first launch. Open **Settings → Songs** to switch to another folder. The bundled charts are under **Pulsecut songs**.
+Pulsecut opens a detected Beat Saber library or starts with **Demo song**. To switch folders, use **Settings → Songs**. If you have no playlists yet, **Open library** takes you there directly. Choose **Pulsecut songs** for the bundled charts.
 
 ### Development builds
 
@@ -52,10 +52,12 @@ See [Contributing](CONTRIBUTING.md) for tests and release instructions.
 ## Songs and practice
 
 - **Library** reads extracted song folders. Each should contain Info.dat, the chart data and audio. **Settings → Songs** lists the libraries it finds from Steam, Meta and BSManager. Select **Browse** to open any other folder. Pulsecut remembers your choice.
-- **Discover** searches BeatSaver, recommends ranked charts by star target and play style, checks for updates and browses Hitbloq pools. Downloads go into the selected library.
+- **New playlist** starts a playlist with the selected song. Once you have playlists, open **Playlists** to create another or edit your own. Select a cover above the library to play the songs in playlist order.
+- **Discover** searches BeatSaver, recommends ranked charts by star target and play style, checks for updates and browses Hitbloq pools. Drag either end of a range to narrow the results. Downloads go into the selected library.
+- **Leaderboards** scroll independently of the song list. Select a score for a breakdown or use its play button to watch the replay. Returning from playback keeps your place.
 - **Play** supports Standard, One Saber, 90° and 360° charts, arcs, chains, variable jump speed and selected Mapping Extensions and Noodle Extensions features. Some custom effects and unusual chart mechanics differ from the original game.
 - **Practice** lets you choose a starting beat, adjust speed and try a section again from the pause menu. Use the lane preview to line up the start with the pattern.
-- **Hit sounds** play when you cut a note. Set **Settings → Audio → Hit timing** to **On beat** to hear them on the beat instead, like in Beat Saber. The offset next to it moves them, and 185 ms matches Beat Saber.
+- **Hit sounds** play when you cut a note. In **Settings → Audio**, choose **On beat** under **Hit sounds** to follow the chart timing. The default offset is 185 ms. Increase it to play the sound earlier.
 - **Optional local integration** reads player settings and replay folders from an existing installation. Set `$env:PULSECUT_GAME` to the folder containing Beat Saber.exe to override Steam detection. Set `$env:PULSECUT_OST` to an installed 1.47.0 game folder to read supported built-in packs. Cached indexes and previews live under `%LOCALAPPDATA%\Pulsecut`.
 
 To open a library for one launch or validate its charts without a headset, use these commands.
@@ -159,6 +161,8 @@ For supported custom sabers, Pulsecut reads the trail length and width from the 
 | --- | --- |
 | Select in VR | Point and squeeze the trigger |
 | Scroll a list | Aim at it and move the thumbstick, use the mouse wheel or drag the scrollbar |
+| Start or stop a song preview | Point at the selected song’s cover and select the playback icon |
+| Show VR on the monitor | Turn on **Settings → Display → Mirror headset** or toggle **Mirror** while paused |
 | Desktop sabers | Move the mouse and hold the left or right button for the corresponding saber |
 | Lean or duck on desktop | A and D to lean, S or left Ctrl to duck |
 | Pause | Space or Esc during play |
@@ -204,7 +208,7 @@ Choose the counters you want, drag them around the sample notes and save a profi
 | --- | --- |
 | ![Scrollable list of HUD counters](docs/screenshots/elements.png) | ![Selected combo counter with session and profile options](docs/screenshots/layout.png) |
 | **Note and wall colors** | **Display settings** |
-| ![Classic palette, accuracy dots and glow](docs/screenshots/colors.png) | ![Anti-aliasing, camera smoothing and menu size](docs/screenshots/display.png) |
+| ![Classic palette, RGB sliders and accuracy dots](docs/screenshots/colors.png) | ![Headset quality, menu size, desktop mirror and camera smoothing](docs/screenshots/display.png) |
 
 ### Tune sabers and sounds
 
@@ -212,7 +216,7 @@ Watch the trail change as you adjust it, and choose when you hear your hits.
 
 | Saber and trail preview | Audio settings |
 | --- | --- |
-| ![Trail controls beside a hologram of the saber](docs/screenshots/sabers.png) | ![Volume, hit sound, hit timing and offsets](docs/screenshots/audio.png) |
+| ![Trail controls beside a hologram of the saber](docs/screenshots/sabers.png) | ![Output device, music volume and hit sound timing](docs/screenshots/audio.png) |
 
 ### Set up your play space
 

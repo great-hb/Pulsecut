@@ -153,43 +153,13 @@ pub(super) fn sidebar(d: &mut Draw, b: &mut Button<'_>, a: &Discover) {
             picker(d, b, a, i, -358., y + 39., 382.);
         }
         if a.side == 0 {
-            for (j, (i, name)) in [
-                (17, "Stars"),
-                (13, "Note jump speed"),
-                (15, "Notes per second"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (j, (lo, name)) in filters::RANGES.into_iter().take(3).enumerate() {
                 let y = 416. + 110. * j as f32;
-                let v = a.advanced[i];
-                let max = filters::MAX[i];
-                let hi = if v == 0 { max } else { v };
-                line(d, -358., y, 23., 214., WHITE, name);
-                let lo = if a.advanced[i - 1] == 0 {
-                    "0".into()
-                } else {
-                    filters::value(i - 1, a.advanced[i - 1])
-                };
-                mid(
-                    d,
-                    -160.,
-                    y,
-                    22.,
-                    192.,
-                    LILAC,
-                    &format!("{} – {}", lo, filters::value(i, hi)),
-                );
-                b(
-                    d,
-                    -349.,
-                    y + 34.,
-                    364.,
-                    54.,
-                    "",
-                    false,
-                    Action::Track(Track::Catalog(i), hi as f32 / max as f32),
-                );
+                line(d, -358., y, 23., 214., SOFT, name);
+                let text = filters::range(&a.advanced, lo);
+                let tint = if text.is_some() { LILAC } else { WHITE };
+                ending(d, 24., y, 23., 190., tint, text.as_deref().unwrap_or("Any"));
+                filters::span(b, d, &a.advanced, lo, [-358., y + 34., 382., 54.]);
             }
         }
         b(d, -358., 749., 183., 69., "Presets", false, act("panel", 3));

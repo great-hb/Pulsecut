@@ -145,7 +145,7 @@ impl App {
 }
 
 impl Keyboard {
-    pub(super) fn draw(&self, d: &mut Draw, button: &mut Button<'_>) {
+    pub(super) fn draw(&self, d: &mut Draw, button: &mut Button<'_>, selected: Option<&Song>) {
         let (title, hint, submit) = match self.mode {
             Input::Search => ("Search songs", "Title, artist, mapper or map ID", "Search"),
             Input::Playlist => ("New playlist", "Playlist name", "Create"),
@@ -155,6 +155,12 @@ impl Keyboard {
         };
         label(d, 48., 22., 32., 843., WHITE, title);
         button(d, 990., 21., 160., 46., "Cancel", false, Action::Back);
+        if self.mode == Input::Playlist {
+            if let Some(song) = selected {
+                label(d, 48., 78., 23., 130., MUTED, "First song");
+                label(d, 187., 78., 23., 956., WHITE, &song.title);
+            }
+        }
         {
             let (x, w) = (48., 1102.);
             // Keep the end of a long text and the insertion point in view.

@@ -132,12 +132,12 @@ impl Colors {
             } else {
                 palette != default && colors == palette
             };
-            b(d, x, 96., 182., 58., "", active, Set(Preset(i)));
+            b(d, x, 96., 182., 56., "", active, Set(Preset(i)));
             for (j, rgb) in colors.into_iter().enumerate() {
                 round(
                     d,
                     x + 12. + j as f32 * 20.,
-                    114.,
+                    113.,
                     17.,
                     22.,
                     5.,
@@ -148,132 +148,134 @@ impl Colors {
             mid(
                 d,
                 x + 74.,
-                113.,
+                112.,
                 22.,
                 102.,
                 if active { GREEN } else { WHITE },
                 name,
             );
         }
-        for (i, name) in ["Left note", "Right note", "Walls"].into_iter().enumerate() {
-            let x = left + i as f32 * 320.;
+        self.mixer(d, b, left, palette);
+        self.surfaces(d, b, left + 582.);
+    }
+
+    /// The color of each hand and the walls, from a swatch or mixed by hand.
+    fn mixer(&self, d: &mut Draw, b: &mut Button<'_>, left: f32, palette: Palette) {
+        use Action::Set;
+        use Setting::*;
+        const W: f32 = 518.;
+        group(d, [left, 166., W + 48., 506.], "");
+        let x = left + 24.;
+        for (i, name) in ["Left", "Right", "Walls"].into_iter().enumerate() {
+            let pitch = (W + 8.) / 3.;
+            let x = x + i as f32 * pitch;
             let active = self.target == i;
             let [r, g, blue] = palette[i];
-            b(d, x, 166., 310., 70., "", active, Set(ColorTarget(i)));
+            b(d, x, 186., pitch - 8., 64., "", active, Set(ColorTarget(i)));
             let tint = color(palette[i]);
-            round(d, x + 14., 178., 46., 46., 8., 0.008, tint);
+            // Center the swatch and label as a pair in each tab.
+            let x = x + (pitch - 8. - 48. - d.measure(name, 22.)) * 0.5;
+            round(d, x, 200., 36., 36., 7., 0.008, tint);
             if i == 2 {
-                round(
-                    d,
-                    x + 18.,
-                    182.,
-                    38.,
-                    38.,
-                    5.,
-                    0.010,
-                    if self.fill { shade(tint, 0.38) } else { DARK },
-                );
+                let face = if self.fill { shade(tint, 0.38) } else { DARK };
+                round(d, x + 3., 203., 30., 30., 4., 0.010, face);
             } else {
                 let ink = if r as u32 * 3 + g as u32 * 6 + blue as u32 > 1550 {
                     INK
                 } else {
                     WHITE
                 };
-                Icon::Up.draw(d, x + 37., 200., 28., ink);
+                Icon::Up.draw(d, x + 18., 218., 23., ink);
             }
-            line(
-                d,
-                x + 74.,
-                188.,
-                24.,
-                125.,
-                if active { GREEN } else { WHITE },
-                name,
-            );
-            mid(
-                d,
-                x + 200.,
-                190.,
-                20.,
-                100.,
-                MUTED,
-                &format!("#{r:02X}{g:02X}{blue:02X}"),
-            );
+            let ink = if active { GREEN } else { WHITE };
+            line(d, x + 48., 206., 22., pitch - 56., ink, name);
         }
         let rgb = palette[self.target];
         for (i, swatch) in SWATCHES.into_iter().enumerate() {
-            let x = left + i as f32 * 80.;
-            b(d, x, 248., 70., 52., "", swatch == rgb, Set(Swatch(swatch)));
-            round(d, x + 6., 254., 58., 40., 8., 0.008, color(swatch));
+            let pitch = (W + 8.) / 6.;
+            let x = x + (i % 6) as f32 * pitch;
+            let y = 266. + (i / 6) as f32 * 52.;
+            let w = pitch - 8.;
+            b(d, x, y, w, 44., "", swatch == rgb, Set(Swatch(swatch)));
+            round(d, x + 5., y + 5., w - 10., 34., 6., 0.008, color(swatch));
             if swatch == rgb {
-                round(d, x + 20., 259., 30., 30., 15., 0.010, DARK);
-                Icon::Check.draw(d, x + 35., 274., 21., WHITE);
+                let (x, y) = (x + w * 0.5, y + 22.);
+                round(d, x - 13., y - 13., 26., 26., 13., 0.010, DARK);
+                Icon::Check.draw(d, x, y, 19., WHITE);
             }
         }
         for (i, label) in ["Red", "Green", "Blue"].into_iter().enumerate() {
-            let y = 312. + i as f32 * 56.;
-            line(d, left + 6., y + 12., 23., 76., MUTED, label);
-            mid(d, left + 84., y + 12., 23., 58., WHITE, &rgb[i].to_string());
-            let pos = rgb[i] as f32 / 255.;
-            let slide = Action::Track(Track::Color(i), pos);
-            b(d, left + 150., y, 800., 50., "", false, slide);
+            let y = 384. + i as f32 * 58.;
+            line(d, x, y + 13., 22., 70., MUTED, label);
+            let slide = Action::Track(Track::Color(i), rgb[i] as f32 / 255.);
+            b(d, x + 76., y, W - 138., 50., "", false, slide);
+            mid(
+                d,
+                x + W - 54.,
+                y + 13.,
+                22.,
+                54.,
+                WHITE,
+                &rgb[i].to_string(),
+            );
         }
-        let right = left + 481.;
-        toggle(
+        let [r, g, blue] = rgb;
+        round(d, x, 592., 44., 44., 9., 0.008, color(rgb));
+        let hex = format!("#{r:02X}{g:02X}{blue:02X}");
+        line(d, x + 58., 601.5, 23., 130., WHITE, &hex);
+        let swap = Set(SwapHands);
+        b(
             d,
-            b,
-            [left, 490., 469., 48.],
-            "Fill wall faces",
-            self.fill,
-            Set(FillWalls),
+            x + W - 300.,
+            584.,
+            300.,
+            60.,
+            "Swap note colors",
+            false,
+            swap,
         );
-        toggle(
+    }
+
+    /// How notes and walls show their colors.
+    fn surfaces(&self, d: &mut Draw, b: &mut Button<'_>, left: f32) {
+        use Action::Set;
+        use Setting::*;
+        const W: f32 = 320.;
+        group(d, [left, 166., W + 48., 506.], "");
+        let x = left + 24.;
+        for (y, name, on, setting) in [
+            (186., "Fill wall faces", self.fill, FillWalls),
+            (258., "Arrow and dot glow", self.glow, ArrowGlow),
+            (384., "Acc dot", self.acc_on, AccDotOn),
+            (584., "Dot outline", self.acc_outline, AccDotOutline),
+        ] {
+            let h = if y == 584. { 60. } else { 64. };
+            toggle(d, b, [x, y, W, h], name, on, Set(setting));
+        }
+        rect(d, x, 352., W, 2., 0., HAIRLINE);
+        line(
             d,
-            b,
-            [right, 490., 469., 48.],
-            "Arrow and dot glow",
-            self.glow,
-            Set(ArrowGlow),
-        );
-        toggle(
-            d,
-            b,
-            [left, 546., 252., 48.],
-            "Acc dot",
-            self.acc_on,
-            Set(AccDotOn),
+            x,
+            465.,
+            19.,
+            W,
+            MUTED,
+            "Points for a cut through the dot",
         );
         // The dot shrinks as the score goes up.
+        let pitch = (W + 6.) / 6.;
         for points in 10..=15 {
             b(
                 d,
-                left + 266. + (points - 10) as f32 * 70.,
-                546.,
-                64.,
-                48.,
+                x + (points - 10) as f32 * pitch,
+                496.,
+                pitch - 6.,
+                56.,
                 &(100 + points as u32).to_string(),
                 self.acc_on && points == self.acc_dot,
                 Set(AccDot(points)),
             );
         }
-        toggle(
-            d,
-            b,
-            [left + 694., 546., 256., 48.],
-            "Dot outline",
-            self.acc_outline,
-            Set(AccDotOutline),
-        );
-        b(
-            d,
-            left,
-            610.,
-            950.,
-            56.,
-            "Swap note colors",
-            false,
-            Set(SwapHands),
-        );
     }
 }
 

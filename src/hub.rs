@@ -8,8 +8,12 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver},
+    },
     thread,
+    time::{Duration, Instant},
 };
 pub const ACC: usize = 3;
 pub const HB: usize = 4;
@@ -20,7 +24,9 @@ pub const BOARD_NAMES: [&str; 5] = ["Local", "BeatLeader", "ScoreSaber", "AccSab
 pub fn chart_hash(folder: &Path) -> Result<String> {
     Ok(online::song_hash(folder)?.to_ascii_uppercase())
 }
-pub fn avatars(urls: Vec<String>) -> Vec<u8> {
+/// Download profile pictures. Each one is sent as soon as it is ready, without
+/// pixels when it can't be shown.
+pub fn avatars(urls: Vec<String>, done: &mpsc::Sender<(String, Vec<u8>)>) {
     const HOSTS: &[&str] = &[
         "cdn.scoresaber.com",
         "cdn.assets.beatleader.com",
@@ -30,18 +36,21 @@ pub fn avatars(urls: Vec<String>) -> Vec<u8> {
         "avatars.steamstatic.com",
         "avatars.akamai.steamstatic.com",
     ];
-    let mut images = vec![None; urls.len()];
-    let share = urls.len().div_ceil(6).max(1);
+    let next = AtomicUsize::new(0);
     thread::scope(|s| {
-        for (urls, images) in urls.chunks(share).zip(images.chunks_mut(share)) {
-            s.spawn(move || {
-                for (url, image) in urls.iter().zip(images) {
-                    *image = crate::http::fetch(url, HOSTS, "", 3 * 1024 * 1024).ok();
+        for _ in 0..urls.len().min(6) {
+            s.spawn(|| {
+                while let Some(url) = urls.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let image = crate::http::fetch(url, HOSTS, "", 3 * 1024 * 1024).ok();
+                    let mut pixels = crate::covers::squares(&[image], 64);
+                    if pixels.iter().all(|&p| p == 0) {
+                        pixels.clear();
+                    }
+                    let _ = done.send((url.clone(), pixels));
                 }
             });
         }
     });
-    crate::covers::squares(&images, 64)
 }
 pub fn board(
     provider: &str,
@@ -125,16 +134,52 @@ impl BoardWorkers {
         }));
     }
 }
+pub fn has_replay(row: &Value) -> bool {
+    ["localReplay", "replay"]
+        .iter()
+        .any(|key| row[*key].as_str().is_some_and(|s| !s.is_empty()))
+}
+
+/// Which optional columns are used anywhere on the loaded leaderboard.
+/// Keep them aligned as more scores arrive, even when the first player
+/// has no country, no points, or no replay.
+#[derive(Default)]
+pub struct ScoreColumns {
+    pub country: bool,
+    pub points: bool,
+    pub replay: bool,
+}
+impl ScoreColumns {
+    fn include(&mut self, row: &Value) {
+        self.country |= row["country"].as_str().is_some_and(|s| !s.is_empty());
+        self.points |= row.get("ap").is_some()
+            || row["pp"].as_f64().is_some_and(|points| points > 0.)
+            || (row["combo"].is_number() && row.get("pp").is_none());
+        self.replay |= has_replay(row);
+    }
+}
 #[derive(Default)]
 pub struct Hub {
     pub board: Value,
     pub tab: usize,
     pub page: usize,
     pub rows: Vec<Value>,
+    pub columns: ScoreColumns,
     pub files: Option<Vec<Value>>,
     pub more: bool,
     pub status: String,
     pending: Option<Receiver<Result<Output>>>,
+    further: Option<Receiver<Result<Value>>>,
+    failed: Option<Instant>,
+}
+/// What tells two rows apart. Not every service numbers its scores.
+fn identity(row: &Value) -> Option<&Value> {
+    ["id", "playerId", "clan"]
+        .iter()
+        .map(|key| &row[*key])
+        .find(|v| !v.is_null())
+        // Plays without a score ID may all have the same player.
+        .filter(|v| *v != "")
 }
 impl Hub {
     // Retain the replay directory index when leaving a board. Refresh or a
@@ -159,7 +204,52 @@ impl Hub {
             let _ = tx.send(job());
         });
     }
+    /// The scores after the last loaded ones can be requested.
+    pub fn wants_more(&self) -> bool {
+        let rested = self
+            .failed
+            .is_none_or(|at| at.elapsed() > Duration::from_secs(5));
+        self.more && !self.busy() && self.further.is_none() && rested
+    }
+    /// The last request for more scores failed and the next one is still to come.
+    pub fn stalled(&self) -> bool {
+        self.failed.is_some() && self.further.is_none()
+    }
+    pub fn extend(&mut self, dir: PathBuf, label: String, options: Value) {
+        // Pages count from zero here and from one at every service.
+        let (key, page) = (self.provider(), self.page + 2);
+        let (tx, rx) = mpsc::channel();
+        self.further = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(board(key, &dir, &label, page, options));
+        });
+    }
+    fn append(&mut self) {
+        let answer = match self.further.as_ref().map(Receiver::try_recv) {
+            None | Some(Err(mpsc::TryRecvError::Empty)) => return,
+            Some(answer) => answer,
+        };
+        self.further = None;
+        let Ok(Ok(mut data)) = answer else {
+            self.failed = Some(Instant::now());
+            return;
+        };
+        self.failed = None;
+        let rows: Vec<Value> = serde_json::from_value(data["rows"].take()).unwrap_or_default();
+        self.page += 1;
+        let before = self.rows.len();
+        for row in rows {
+            // A new score can push a known one onto the next page.
+            let id = identity(&row);
+            if id.is_none() || self.rows.iter().all(|known| identity(known) != id) {
+                self.columns.include(&row);
+                self.rows.push(row);
+            }
+        }
+        self.more = data["more"] == true && self.rows.len() > before;
+    }
     pub fn poll(&mut self) -> Option<Movie> {
+        self.append();
         let answer = match self.pending.as_ref()?.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(_) => Err(anyhow::anyhow!("Background job ended")),
@@ -178,6 +268,10 @@ impl Hub {
                 }
                 self.more = data["more"].as_bool().unwrap_or(false);
                 self.rows = serde_json::from_value(data["rows"].take()).unwrap_or_default();
+                self.columns = ScoreColumns::default();
+                for row in &self.rows {
+                    self.columns.include(row);
+                }
                 self.board = data;
                 if self.rows.is_empty() {
                     self.status = self.board["message"]
@@ -216,12 +310,9 @@ impl Hub {
         if self.busy() {
             return;
         }
+        self.reset();
         self.tab = tab;
         self.page = page;
-        self.rows.clear();
-        self.board = Value::Null;
-        self.more = false;
-        self.status.clear();
         if tab == REPLAYS {
             if self.files.is_none() {
                 self.task("Reading local replay folders…", || {
@@ -298,4 +389,53 @@ impl Hub {
     pub fn row(&self, index: usize) -> Result<&Value> {
         self.rows.get(index).context("Choose a score")
     }
+}
+
+#[test]
+fn anonymous_plays_do_not_share_a_score_id() {
+    use serde_json::json;
+    assert_eq!(identity(&json!({"id":"","playerId":"7"})), None);
+    assert_eq!(identity(&json!({"playerId":"7"})), Some(&json!("7")));
+    assert_eq!(identity(&json!({"clan":"A"})), Some(&json!("A")));
+}
+
+#[test]
+fn further_scores_continue_the_list() {
+    use serde_json::json;
+    let mut hub = Hub {
+        tab: 1,
+        more: true,
+        rows: vec![json!({"id": "1"}), json!({"id": "2"})],
+        ..Default::default()
+    };
+    let answer = |hub: &mut Hub, value: Result<Value>| {
+        let (tx, rx) = mpsc::channel();
+        hub.further = Some(rx);
+        hub.poll();
+        assert!(!hub.wants_more());
+        tx.send(value).unwrap();
+        hub.poll();
+    };
+    assert!(hub.wants_more());
+    assert!(!hub.columns.points && !hub.columns.country && !hub.columns.replay);
+    let next = json!({"more": true, "rows": [{"id": "2"},
+        {"id": "3", "country": "CA", "pp": 68.1, "replay": "bl:3"}]});
+    answer(&mut hub, Ok(next));
+    assert!(hub.columns.points && hub.columns.country && hub.columns.replay);
+    let ids: Vec<_> = hub.rows.iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["1", "2", "3"]);
+    assert!(hub.page == 1 && hub.wants_more());
+    // A failure keeps the list and rests before the next try.
+    answer(&mut hub, Err(anyhow::anyhow!("offline")));
+    assert!(hub.more && hub.stalled() && !hub.wants_more());
+    assert_eq!(hub.rows.len(), 3);
+    // Stop when an endpoint repeats the same page instead of advancing.
+    answer(
+        &mut hub,
+        Ok(json!({"more": true, "rows": [{"id":"2"},{"id":"3"}]})),
+    );
+    assert!(!hub.more && !hub.stalled() && hub.page == 2);
+    assert_eq!(hub.rows.len(), 3);
+    hub.reset();
+    assert!(!hub.columns.points && !hub.columns.country && !hub.columns.replay);
 }

@@ -155,9 +155,11 @@ impl App {
     }
     pub(in crate::app) fn exit_menu(&mut self, b: &mut Button<'_>) {
         let d = &mut self.draw;
-        header(d, b, "Exit Pulsecut", "Cancel");
-        b(d, 237., 301., 726., 83., "Quit", false, Action::Quit);
-        label_lines(d, 98., 551., 22., 1004., HANDS[0], &self.error, 3);
+        library::surface(d, 330., 210., 540., 246., GREEN);
+        mid(d, 350., 252., 36., 500., WHITE, "Exit Pulsecut?");
+        b(d, 360., 350., 234., 72., "Cancel", false, Action::Back);
+        b(d, 606., 350., 234., 72., "Quit", true, Action::Quit);
+        label_lines(d, 330., 480., 22., 540., HANDS[0], &self.error, 3);
     }
     pub(super) fn replay_return_label(&self) -> &'static str {
         match self.replay_origin {
@@ -359,7 +361,6 @@ impl App {
 impl App {
     pub(in crate::app) fn score_menu(&mut self, b: &mut Button<'_>, mouse: (f32, f32)) {
         if self.boards.in_detail() {
-            brand(&mut self.draw);
             self.boards.draw_detail(&mut self.draw, &self.hub, b, mouse);
         } else {
             self.opening_menu(b);

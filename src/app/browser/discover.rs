@@ -20,7 +20,7 @@ pub(in crate::app) struct Discover {
     page: usize,
     start: usize,
     top: f32,
-    pub(in crate::app) drag: Option<(usize, f32)>,
+    pub(in crate::app) drag: Option<(usize, scroll::Grip)>,
     art_due: Option<Instant>,
     panel: usize,
     /// The page that opened the presets, which they return to.
@@ -98,13 +98,12 @@ impl Discover {
         if max <= 0. {
             return;
         }
-        let diff = 131. + 678. * self.top / max - y;
-        self.drag = Some((hand, if diff.abs() < 25. { diff } else { 0. }));
+        self.drag = Some((hand, scroll::Grip::begin(y, self.top, max, 106., 728.)));
         self.drag_to(y)
     }
     pub(in crate::app) fn drag_to(&mut self, y: f32) {
-        if let Some((_, offset)) = self.drag {
-            self.position((y + offset - 131.) / 678. * self.rows.len().saturating_sub(SIZE) as f32)
+        if let Some((_, grip)) = self.drag {
+            self.position(grip.position(y, 106., 728.));
         }
     }
     /// Show the charts of the selected song with the chosen one in view.
@@ -613,7 +612,12 @@ impl App {
                 728.,
                 "",
                 a.drag.is_some(),
-                Action::Rail(a.top / (a.rows.len() - SIZE) as f32),
+                Action::Rail(
+                    a.drag
+                        .map_or(a.top / (a.rows.len() - SIZE) as f32, |(_, grip)| {
+                            grip.fraction(a.top)
+                        }),
+                ),
             );
         }
         let Some(x) = a.rows.get(a.sel) else {
@@ -713,6 +717,9 @@ impl Discover {
     }
     pub(in crate::app) fn top(&self) -> f32 {
         self.top
+    }
+    pub(in crate::app) fn limits(&self, lower: usize) -> [usize; 2] {
+        [self.advanced[lower], self.advanced[lower + 1]]
     }
     /// Select the song with the most charts and return the position of the songs.
     pub(in crate::app) fn check_charts(&mut self) -> f32 {

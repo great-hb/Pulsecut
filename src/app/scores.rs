@@ -2,15 +2,57 @@
 use super::*;
 use keyboard::Button;
 use serde_json::json;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+};
 
-/// Overview shows this many fields and Stats lists the rest.
-const FIELDS: usize = 12;
-const FIELD_TOP: f32 = 219.;
-const FIELD_STEP: f32 = 64.;
+/// Values stand in three columns. A score shows five rows of them at a time.
+const COLUMNS: usize = 3;
+const LINES: usize = 5;
+const FIELD_STEP: f32 = 72.;
+/// Where the pages of a score start, below its head and tabs.
+const TOP: f32 = 246.;
 const VIEWS: [&str; 4] = ["Overview", "Stats", "Grid", "Graph"];
+/// What describes a run, in the order Overview shows it. Stats lists the rest.
+const OVERVIEW: &[&str] = &[
+    "Misses",
+    "Missed notes",
+    "Bad cuts",
+    "Bomb cuts",
+    "Bomb hits",
+    "Walls hit",
+    "Wall hits",
+    "Max combo",
+    "115 streak",
+    "Best 115 streak",
+    "Full combo",
+    "FC accuracy",
+    "Full combo accuracy",
+    "FC PP",
+    "AP when weighted",
+    "Pauses",
+    "Headset",
+    "Controller",
+    "Left controller",
+    "Right controller",
+    "Player rank",
+    "Rank when set",
+    "Personal best",
+    "Plays",
+    "Play count",
+    "XP earned",
+    "Outcome",
+];
+/// Left, top, width and height of the graph.
+const PLOT: [f32; 4] = [110., 300., 1054., 266.];
 const FLAG_SLOT: usize = 23;
 const FLAGS: &[u8] = include_bytes!("../../assets/flags.bin");
 const FLAG_SIZE: usize = 2 + 32 * 20 * 4;
+static COUNTRIES: LazyLock<HashMap<[u8; 2], usize>> = LazyLock::new(|| {
+    let flags = FLAGS.chunks_exact(FLAG_SIZE).enumerate();
+    flags.map(|(i, flag)| ([flag[0], flag[1]], i)).collect()
+});
 const GOLD: C = [1., 0.79, 0.37, 1.];
 #[derive(Clone, Copy)]
 pub(super) enum ScoreAction {
@@ -42,15 +84,21 @@ const SCOPES: [(&str, &str); 4] = [
     ("clan", "Clan"),
     ("clans", "Clan standings"),
 ];
-#[derive(Clone, Copy)]
+/// The scopes a service offers on its filter page.
+pub(super) fn scopes(tab: usize) -> &'static [usize] {
+    match tab {
+        hub::HB => &[0],
+        1 => &[0, 3],
+        _ => &[0, 1],
+    }
+}
 enum Panel {
     Filters,
-    Map,
+    Map(MapDetails),
     Row(usize),
 }
 #[derive(Default)]
 pub(super) struct Boards {
-    pub(super) second_set: bool,
     filters: [Filter; hub::HB],
     provider: usize,
     panel: Option<Panel>,
@@ -62,13 +110,95 @@ pub(super) struct Boards {
     detail: Option<Receiver<Result<Value>>>,
     score_njs: Option<f32>,
     message: String,
-    pictures: Option<Receiver<Result<Vec<u8>>>>,
+    portraits: Portraits,
+    /// How many scores had their pictures requested.
+    asked: usize,
     started: bool,
-    avatars: Vec<bool>,
-    flags: Vec<Option<usize>>,
-    loaded_flags: std::collections::HashSet<usize>,
+    loaded_flags: HashSet<usize>,
     grid_mode: usize,
     distribution: bool,
+}
+
+/// Profile pictures. They stay in memory and take one of the image slots
+/// while they are in view.
+#[derive(Default)]
+struct Portraits {
+    /// Without pixels while a picture loads and when it can't be shown.
+    known: HashMap<String, Vec<u8>>,
+    wanted: Vec<String>,
+    arriving: Option<Receiver<(String, Vec<u8>)>>,
+    /// The picture in each slot and when it was last drawn.
+    slots: [(String, u64); FLAG_SLOT - 1],
+    clock: u64,
+}
+impl Portraits {
+    fn request(&mut self, url: &str) {
+        if !url.is_empty() && !self.known.contains_key(url) {
+            self.known.insert(url.to_owned(), Vec::new());
+            self.wanted.push(url.to_owned());
+        }
+    }
+    /// A new board comes first, and failed pictures get another try.
+    fn next_board(&mut self) {
+        self.wanted.clear();
+        self.known.retain(|_, pixels| !pixels.is_empty());
+    }
+    fn loading(&self) -> bool {
+        self.arriving.is_some() || !self.wanted.is_empty()
+    }
+    fn poll(&mut self) {
+        if let Some(rx) = &self.arriving {
+            loop {
+                match rx.try_recv() {
+                    Ok((url, pixels)) => self.known.insert(url, pixels),
+                    Err(mpsc::TryRecvError::Empty) => return,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                };
+            }
+            self.arriving = None;
+        }
+        // The latest requests are the ones in view.
+        let mut batch = Vec::new();
+        while batch.len() < 12 {
+            let Some(url) = self.wanted.pop() else { break };
+            if self.known.get(&url).is_none_or(Vec::is_empty) {
+                batch.push(url);
+            }
+        }
+        if batch.is_empty() {
+            return;
+        }
+        if self.known.len() > 256 {
+            // Drawing asks again for a picture that comes back into view.
+            let held: HashSet<_> = self.slots.iter().map(|(url, _)| url).collect();
+            self.known
+                .retain(|url, pixels| pixels.is_empty() || held.contains(url));
+        }
+        let (tx, rx) = mpsc::channel();
+        self.arriving = Some(rx);
+        thread::spawn(move || hub::avatars(batch, &tx));
+    }
+    /// The image slot with this picture, once it is loaded.
+    fn slot(&mut self, d: &mut Draw, url: &str) -> Option<usize> {
+        if url.is_empty() {
+            return None;
+        }
+        self.request(url);
+        let at = match self.slots.iter().position(|(held, _)| held == url) {
+            Some(at) => at,
+            None => {
+                let pixels = self.known.get(url).filter(|p| !p.is_empty())?;
+                // The picture drawn longest ago makes room.
+                let at = (0..self.slots.len()).min_by_key(|&i| self.slots[i].1)?;
+                d.upload_image(1 + at, 64, 64, pixels);
+                self.slots[at].0 = url.to_owned();
+                at
+            }
+        };
+        self.clock += 1;
+        self.slots[at].1 = self.clock;
+        Some(1 + at)
+    }
 }
 
 fn display(value: &Value) -> String {
@@ -175,15 +305,28 @@ fn dates_read_the_same_for_every_service() {
         assert_eq!(dated(&json!(raw)), raw);
     }
 }
+/// What a score earned and in which points.
+fn worth(v: &Value) -> Option<(String, &'static str)> {
+    if v.get("ap").is_some() {
+        Some((stat(&v["ap"], 2, ""), "AP"))
+    } else {
+        v["pp"].as_f64().filter(|&p| p > 0.)?;
+        Some((stat(&v["pp"], 2, ""), "pp"))
+    }
+}
 pub(super) fn points(v: &Value) -> String {
     if v["combo"].is_number() && v.get("pp").is_none() && v.get("ap").is_none() {
         format!("{} combo", v["combo"])
-    } else if v.get("ap").is_some() {
-        stat(&v["ap"], 2, " AP")
-    } else if v["pp"].as_f64().is_some_and(|p| p > 0.) {
-        stat(&v["pp"], 2, " pp")
     } else {
-        String::new()
+        worth(v).map_or_else(String::new, |(value, unit)| format!("{value} {unit}"))
+    }
+}
+/// The result with modifiers, where a service has one.
+pub(super) fn result(v: &Value) -> &Value {
+    if v["modified"].is_number() {
+        &v["modified"]
+    } else {
+        &v["score"]
     }
 }
 pub(super) fn digits(n: &Value) -> String {
@@ -214,7 +357,11 @@ impl App {
             }
             Map => {
                 b.close();
-                b.panel = Some(Panel::Map);
+                let song = self
+                    .filter
+                    .get(self.sel)
+                    .map_or("", |&i| self.songs[i].title.as_str());
+                b.panel = Some(Panel::Map(MapDetails::new(&self.hub.board["info"], song)));
             }
             Row(i) => {
                 let Ok(row) = self.hub.row(i) else { return };
@@ -284,8 +431,29 @@ impl App {
     }
 }
 
+/// A filter to type, with its name on the left and its value on the right.
+fn entry(
+    d: &mut Draw,
+    b: &mut Button<'_>,
+    [x, y, w, h]: [f32; 4],
+    name: &str,
+    value: &str,
+    on: bool,
+    input: Input,
+) {
+    b(d, x, y, w, h, "", on, Action::Input(input));
+    let top = y + h * 0.5 - 25. * 0.54;
+    browser::line(d, x + 19., top, 25., w * 0.5, WHITE, name);
+    let (value, tint) = if value.is_empty() {
+        ("Not set", MUTED)
+    } else {
+        (value, GREEN)
+    };
+    browser::ending(d, x + w - 19., top, 25., w * 0.5 - 38., tint, value);
+}
+
 /// Shown while a profile picture loads and for players without one.
-fn no_avatar(d: &mut Draw, x: f32, y: f32, size: f32) {
+pub(super) fn no_avatar(d: &mut Draw, [x, y, size]: [f32; 3]) {
     let radius = browser::corner(size);
     browser::round(d, x, y, size, size, radius, 0.008, browser::SURFACE);
     let (cx, cy) = (x + size * 0.5, y + size * 0.5);
@@ -293,19 +461,6 @@ fn no_avatar(d: &mut Draw, x: f32, y: f32, size: f32) {
 }
 
 impl Boards {
-    // A provider page has ten scores. Keep the whole response, so moving
-    // between the two larger sets in VR needs no additional request.
-    pub(super) fn turn(&mut self, h: &Hub, step: i32) -> bool {
-        let second = self.second_set && h.rows.len() > 5;
-        if step < 0 && second || step > 0 && !second && h.rows.len() > 5 {
-            self.second_set = !second;
-            return true;
-        }
-        false
-    }
-    pub(super) fn last_set(&mut self) {
-        self.second_set = true;
-    }
     pub(super) fn field(&self, k: Input) -> String {
         let f = &self.filters[self.provider];
         match k {
@@ -363,29 +518,25 @@ impl Boards {
         self.view = next.unwrap_or(self.view);
     }
     pub(super) fn loading_images(&self) -> bool {
-        self.pictures.is_some()
+        self.portraits.loading()
     }
     #[cfg(test)]
     pub(super) fn fetching_stats(&self) -> bool {
         self.detail.is_some()
     }
-    pub(super) fn prepare(&mut self, tab: usize, seek: bool) -> Value {
+    /// Get ready for the scores of another chart or service.
+    pub(super) fn prepare(&mut self, tab: usize) {
         self.close();
-        self.second_set = false;
-        self.pictures = None;
-        self.avatars.clear();
-        self.flags.clear();
+        self.portraits.next_board();
+        self.asked = 0;
         self.started = false;
-        if !matches!(tab, 1..=hub::HB) {
-            return Value::Null;
+        if matches!(tab, 1..=hub::HB) {
+            self.provider = tab - 1;
         }
-        self.provider = tab - 1;
-        let options = self.options(tab, seek);
-        options
     }
-    pub(super) fn options(&self, tab: usize, seek: bool) -> Value {
+    pub(super) fn options(&self, tab: usize) -> Value {
         let f = &self.filters[tab - 1];
-        let mut options = json!({"scope":SCOPES[f.scope].0,"seek":seek});
+        let mut options = json!({"scope":SCOPES[f.scope].0});
         if !f.country.is_empty() {
             options["country"] = json!(f.country);
         }
@@ -405,60 +556,28 @@ impl Boards {
         }
         options
     }
-    pub(super) fn poll(&mut self, h: &Hub, d: &mut Draw) {
+    pub(super) fn poll(&mut self, h: &Hub) {
         if !matches!(h.tab, 1..=hub::HB) {
             return;
         }
         if !self.started && h.board.is_object() {
             self.started = true;
-            let f = &mut self.filters[self.provider];
             let choices = rows(&h.board[if h.tab == 1 { "contexts" } else { "realms" }]);
             if !choices.is_empty() {
-                f.contexts = choices
+                self.filters[self.provider].contexts = choices
                     .iter()
                     .map(|c| (display(&c[0]), display(&c[1])))
                     .collect();
             }
-            let players = h.rows.iter();
-            self.flags = players
-                .clone()
-                .map(|row| {
-                    let country = row["country"].as_str()?.to_ascii_uppercase();
-                    let (i, flag) = FLAGS
-                        .chunks_exact(FLAG_SIZE)
-                        .enumerate()
-                        .find(|(_, p)| &p[..2] == country.as_bytes())?;
-                    if self.loaded_flags.insert(i) {
-                        d.upload_image(FLAG_SLOT + i, 32, 20, &flag[2..]);
-                    }
-                    Some(FLAG_SLOT + i)
-                })
-                .collect();
-            let urls: Vec<_> = players.map(|v| display(&v["avatar"])).collect();
-            if urls.iter().any(|u| !u.is_empty()) {
-                self.pictures = Some(spawn(move || Ok(hub::avatars(urls))));
+        }
+        if self.asked != h.rows.len() {
+            self.asked = h.rows.len();
+            // The last request is served first, so ask from the bottom up.
+            for row in h.rows.iter().rev() {
+                self.portraits.request(row["avatar"].as_str().unwrap_or(""));
             }
         }
-        if let Some(rx) = &self.pictures {
-            match rx.try_recv() {
-                Ok(Ok(pixels)) => {
-                    self.avatars = pixels
-                        .chunks_exact(64 * 64 * 4)
-                        .enumerate()
-                        .map(|(i, p)| {
-                            let ok = p.iter().any(|&x| x != 0);
-                            if ok {
-                                d.upload_image(1 + i, 64, 64, p);
-                            }
-                            ok
-                        })
-                        .collect();
-                    self.pictures = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                _ => self.pictures = None,
-            }
-        }
+        self.portraits.poll();
         if let Some(rx) = &self.detail {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return,
@@ -471,22 +590,48 @@ impl Boards {
             self.detail = None;
         }
     }
-    pub(super) fn scope(&self) -> &'static str {
-        SCOPES[self.filters[self.provider].scope].1
+    pub(super) fn scope(&self, tab: usize) -> &'static str {
+        SCOPES[self.filters[tab - 1].scope].1
     }
-    pub(super) fn avatar(&self, d: &mut Draw, index: usize, x: f32, y: f32, size: f32) {
-        if self.avatars.get(index) == Some(&true) {
-            d.image(1 + index, [x, y, size, size], browser::corner(size));
-        } else {
-            no_avatar(d, x, y, size);
-        }
-    }
-    /// Draw the flag of a row. Returns false when there is none.
-    pub(super) fn flag(&self, d: &mut Draw, index: usize, x: f32, y: f32) -> bool {
-        let Some(Some(slot)) = self.flags.get(index) else {
+    /// Draw the part of a profile picture in view. Returns false while there is none.
+    pub(super) fn avatar(
+        &mut self,
+        d: &mut Draw,
+        v: &Value,
+        [x, y, size]: [f32; 3],
+        part: [f32; 2],
+    ) -> bool {
+        let url = v["avatar"].as_str().unwrap_or("");
+        let Some(slot) = self.portraits.slot(d, url) else {
             return false;
         };
-        d.image(*slot, [x, y, 32., 20.], 3.);
+        if part[0] < part[1] {
+            d.image_slice(slot, [x, y, size, size], part, browser::corner(size));
+        }
+        true
+    }
+    /// Draw the part of a player's flag in view. Returns false when there is none.
+    pub(super) fn flag(
+        &mut self,
+        d: &mut Draw,
+        v: &Value,
+        [x, y]: [f32; 2],
+        part: [f32; 2],
+    ) -> bool {
+        let country = v["country"].as_str().unwrap_or("").to_ascii_uppercase();
+        let Some(&i) = <[u8; 2]>::try_from(country.as_bytes())
+            .ok()
+            .and_then(|code| COUNTRIES.get(&code))
+        else {
+            return false;
+        };
+        if self.loaded_flags.insert(i) {
+            let pixels = &FLAGS[i * FLAG_SIZE + 2..(i + 1) * FLAG_SIZE];
+            d.upload_image(FLAG_SLOT + i, 32, 20, pixels);
+        }
+        if part[0] < part[1] {
+            d.image_slice(FLAG_SLOT + i, [x, y, 32., 20.], part, 3.);
+        }
         true
     }
 }
@@ -499,266 +644,249 @@ impl Boards {
         b: &mut Button<'_>,
         pointer: (f32, f32),
     ) {
-        let Some(panel) = self.panel else { return };
-        let bl = h.tab == 1;
-        let service = hub::BOARD_NAMES[h.tab];
-        browser::mid(
-            d,
-            268.,
-            19.,
-            30.,
-            664.,
-            WHITE,
-            match panel {
-                Panel::Row(_) => "Score details",
-                Panel::Filters | Panel::Map => service,
-            },
-        );
-        b(
-            d,
-            953.,
-            15.,
-            216.,
-            53.,
-            "Back to songs",
-            false,
-            Action::Back,
-        );
+        let Some(panel) = &self.panel else { return };
+        let title = match panel {
+            Panel::Row(_) => "Score details".to_owned(),
+            Panel::Map(_) => format!("{} map details", hub::BOARD_NAMES[h.tab]),
+            Panel::Filters => format!("{} filters", hub::BOARD_NAMES[h.tab]),
+        };
+        browser::header(d, b, &title, "Back to songs");
         match panel {
-            Panel::Filters => {
-                let f = &self.filters[self.provider];
-                let scopes: &[usize] = match h.tab {
-                    hub::HB => &[0],
-                    1 => &[0, 3],
-                    _ => &[0, 1],
-                };
-                let pitch = 1138. / scopes.len() as f32;
-                for (i, &scope) in scopes.iter().enumerate() {
-                    b(
-                        d,
-                        36. + i as f32 * pitch,
-                        94.,
-                        pitch - 10.,
-                        56.,
-                        SCOPES[scope].1,
-                        scope == f.scope,
-                        action(ScoreAction::Scope(scope)),
-                    );
-                }
-                if h.tab == hub::HB {
-                    return;
-                }
-                if h.tab == hub::ACC {
-                    let country = if f.country.is_empty() {
-                        "Choose country"
-                    } else {
-                        &f.country
-                    };
-                    label(d, 36., 202., 21., 550., GREEN, "Country");
-                    b(
-                        d,
-                        36.,
-                        242.,
-                        550.,
-                        60.,
-                        country,
-                        f.scope == 1,
-                        Action::Input(Input::Country),
-                    );
-                    return;
-                }
-                label(
-                    d,
-                    36.,
-                    176.,
-                    18.,
-                    1080.,
-                    GREEN,
-                    if bl { "Leaderboard context" } else { "Realm" },
-                );
-                // Every filter stays in view, with more in each row when needed.
-                let columns = f.contexts.len().div_ceil(if bl { 4 } else { 1 }).max(3);
-                let pitch = 1140. / columns as f32;
-                for (k, (id, name)) in f.contexts.iter().enumerate() {
-                    b(
-                        d,
-                        36. + (k % columns) as f32 * pitch,
-                        210. + (k / columns) as f32 * 56.,
-                        pitch - 14.,
-                        46.,
-                        name,
-                        id == &f.context || (k == 0 && f.context.is_empty()),
-                        action(ScoreAction::Context(k)),
-                    );
-                }
-                if f.contexts.is_empty() {
-                    label(d, 36., 225., 19., 1060., WHITE, "No filters available");
-                }
-                if bl {
-                    b(
-                        d,
-                        416.,
-                        486.,
-                        366.,
-                        47.,
-                        &format!(
-                            "Clan    {}",
-                            if f.clan.is_empty() {
-                                "Enter tag"
-                            } else {
-                                &f.clan
-                            }
-                        ),
-                        f.scope == 2,
-                        Action::Input(Input::Clan),
-                    );
-                } else {
-                    b(
-                        d,
-                        416.,
-                        486.,
-                        366.,
-                        47.,
-                        &format!(
-                            "Country    {}",
-                            if f.country.is_empty() {
-                                "Choose"
-                            } else {
-                                &f.country
-                            }
-                        ),
-                        !f.country.is_empty(),
-                        Action::Input(Input::Country),
-                    );
-                    b(
-                        d,
-                        796.,
-                        486.,
-                        366.,
-                        47.,
-                        "Hide No Arrows",
-                        f.hide_na,
-                        action(ScoreAction::HideNa),
-                    );
-                }
+            Panel::Filters => self.draw_filters(d, h, b),
+            Panel::Map(map) => {
+                map.heading(d);
+                show_fields(d, b, &mut self.scroll, &map.fields, 154., 7, false);
             }
-            Panel::Map => {
-                label(d, 36., 98., 27., 900., WHITE, "Map details");
-                summary(d, &h.board, 36., 147., 1120.);
-                show_fields(d, b, &mut self.scroll, rows(&h.board["info"]), false);
-            }
-            Panel::Row(i) => {
-                let Ok(v) = h.row(i) else { return };
-                self.avatar(d, i, 36., 90., 64.);
-                let rank = format!("#{}", display(&v["rank"]));
-                browser::line(d, 114., 92., 26., 130., GOLD, &rank);
-                let x = 128. + d.measure(&rank, 26.).min(130.);
-                browser::line(d, x, 92., 26., 806. - x, WHITE, &display(&v["name"]));
-                let flag = self.flag(d, i, 817., 95.);
-                let at = if flag { 858. } else { 817. };
-                browser::line(d, at, 96., 18., 105., MUTED, &display(&v["country"]));
-                for (x, w, text, color) in [
-                    (114., 185., digits(&v["modified"]), WHITE),
-                    (309., 150., stat(&v["accuracy"], 3, "%"), GREEN),
-                    (469., 155., points(v), GOLD),
-                    (634., 173., display(&v["mods"]), WHITE),
-                    (817., 265., dated(&v["date"]), MUTED),
-                ] {
-                    if !text.is_empty() {
-                        browser::round(d, x, 128., w, 35., 9., 0.001, browser::SLAB);
-                        browser::mid(d, x, 135., 18., w, color, &text);
-                    }
-                }
-                if self.filters[self.provider].scope == 3 {
-                    show_fields(d, b, &mut self.scroll, rows(&v["info"]), false);
-                    label(
-                        d,
-                        36.,
-                        635.,
-                        17.,
-                        750.,
-                        MUTED,
-                        &format!("Updated {} UTC", dated(&v["timestamp"])),
-                    );
-                    b(
-                        d,
-                        863.,
-                        618.,
-                        305.,
-                        46.,
-                        "View member scores",
-                        true,
-                        action(ScoreAction::Members(i)),
-                    );
-                    return;
-                }
-                let fields = self.score_fields(v, &self.data);
-                let linked = !matches!(h.tab, hub::HB | hub::ACC) || v["replay"].is_string();
-                self.views = [true, fields.len() > FIELDS, linked, linked];
-                if !self.views[self.view] {
-                    self.view = 0;
-                }
-                for (k, title) in VIEWS.into_iter().enumerate() {
-                    if self.views[k] {
-                        b(
-                            d,
-                            36. + k as f32 * 285.,
-                            170.,
-                            if k == 3 { 277. } else { 271. },
-                            44.,
-                            title,
-                            self.view == k,
-                            action(ScoreAction::View(k)),
-                        );
-                    }
-                }
-                let first = fields.len().min(FIELDS);
-                match self.view {
-                    0 => show_fields(d, b, &mut self.scroll, &fields[..first], false),
-                    1 => show_fields(d, b, &mut self.scroll, &fields[first..], true),
-                    view => {
-                        self.scroll.fit(0, FIELDS / 2, FIELD_TOP, FIELD_STEP);
-                        if self.detail.is_some() {
-                            label(d, 40., 293., 22., 980., GREEN, "Loading score statistics…");
-                        } else if view == 2 {
-                            draw_grid(d, b, &self.data, self.grid_mode);
-                        } else {
-                            draw_graph(d, b, &self.data, self.hands, self.distribution, pointer);
-                        }
-                    }
-                }
-                let watchable = browser::has_replay(v);
+            Panel::Row(i) => self.draw_score(d, h, b, *i, pointer),
+        }
+    }
+    fn draw_filters(&self, d: &mut Draw, h: &Hub, b: &mut Button<'_>) {
+        let bl = h.tab == 1;
+        let f = &self.filters[self.provider];
+        let scopes = scopes(h.tab);
+        let pitch = 1138. / scopes.len() as f32;
+        for (i, &scope) in scopes.iter().enumerate() {
+            // Scores of a country need a country first.
+            let pick = if scope == 1 && f.country.is_empty() {
+                Action::Input(Input::Country)
+            } else {
+                action(ScoreAction::Scope(scope))
+            };
+            b(
+                d,
+                36. + i as f32 * pitch,
+                94.,
+                pitch - 10.,
+                56.,
+                SCOPES[scope].1,
+                scope == f.scope,
+                pick,
+            );
+        }
+        if h.tab == hub::HB {
+            return;
+        }
+        let mut y = 176.;
+        if h.tab != hub::ACC {
+            let title = if bl { "Leaderboard context" } else { "Realm" };
+            label(d, 36., y, 18., 1080., GREEN, title);
+            // Every filter stays in view, with more in each row when needed.
+            let columns = f.contexts.len().div_ceil(if bl { 4 } else { 1 }).max(3);
+            let pitch = 1142. / columns as f32;
+            y += 34.;
+            for (k, (id, name)) in f.contexts.iter().enumerate() {
                 b(
                     d,
-                    909.,
-                    618.,
-                    259.,
+                    36. + (k % columns) as f32 * pitch,
+                    y + (k / columns) as f32 * 56.,
+                    pitch - 14.,
                     46.,
-                    if h.busy() {
-                        "Opening replay…"
-                    } else if watchable {
-                        "Watch replay"
-                    } else {
-                        "No replay available"
-                    },
-                    watchable,
-                    if watchable && !h.busy() {
-                        Action::Watch(i)
-                    } else {
-                        Action::None
-                    },
+                    name,
+                    id == &f.context || (k == 0 && f.context.is_empty()),
+                    action(ScoreAction::Context(k)),
                 );
-                let status = if !h.status.is_empty() {
-                    &h.status[..]
-                } else if self.detail.is_some() {
-                    "Loading statistics…"
-                } else {
-                    &self.message[..]
-                };
-                label_lines(d, 36., 632., 17., 850., MUTED, status, 2);
+            }
+            if f.contexts.is_empty() {
+                label(d, 36., y + 15., 19., 1060., WHITE, "No filters available");
+            }
+            y += 56. * f.contexts.len().div_ceil(columns).max(1) as f32 + 16.;
+        }
+        label(d, 36., y, 18., 1080., GREEN, "More filters");
+        let (y, pitch) = (y + 34., 1142. / 3.);
+        let place = [36., y, pitch - 14., 60.];
+        if bl {
+            entry(d, b, place, "Clan", &f.clan, f.scope == 2, Input::Clan);
+            return;
+        }
+        entry(
+            d,
+            b,
+            place,
+            "Country",
+            &f.country,
+            f.scope == 1,
+            Input::Country,
+        );
+        if h.tab != hub::ACC {
+            let place = [36. + pitch, y, pitch - 14., 60.];
+            let hide = action(ScoreAction::HideNa);
+            browser::toggle(d, b, place, "Hide No Arrows", f.hide_na, hide);
+        }
+    }
+    /// The player on the left and the result on the right.
+    fn draw_head(&mut self, d: &mut Draw, v: &Value) {
+        let picture = [36., 92., 76.];
+        if !self.avatar(d, v, picture, [0., 1.]) {
+            no_avatar(d, picture);
+        }
+        let mut figures = vec![("Score".to_owned(), digits(result(v)), WHITE)];
+        if v["accuracy"].is_number() {
+            figures.push(("Accuracy".into(), stat(&v["accuracy"], 3, "%"), GREEN));
+        }
+        if let Some((value, unit)) = worth(v) {
+            figures.push((unit.to_uppercase(), value, GOLD));
+        }
+        const FIGURE: f32 = 176.;
+        let right = 1164. - FIGURE * figures.len() as f32;
+        for (i, (name, value, color)) in figures.iter().enumerate() {
+            let x = right + FIGURE * i as f32;
+            if i > 0 {
+                rect(d, x - 1., 102., 2., 56., 0., browser::HAIRLINE);
+            }
+            browser::mid(d, x, 98., 18., FIGURE, MUTED, name);
+            browser::mid(d, x, 123., 32., FIGURE, *color, value);
+        }
+        let left = 130.;
+        let name = display(&v["name"]);
+        let mods = display(&v["mods"]);
+        let tag = if mods.is_empty() {
+            0.
+        } else {
+            (d.measure(&mods, 16.) + 24.).min(230.)
+        };
+        let room = right - left - 24. - if tag > 0. { tag + 14. } else { 0. };
+        let w = (d.measure(&name, 30.) + 2.).min(room);
+        browser::line(d, left, 96., 30., w, WHITE, &name);
+        if tag > 0. {
+            browser::pill(d, left + w + 14., 98., tag, 28., MUTED, &mods);
+        }
+        let rank = format!("#{}", digits(&v["rank"]));
+        browser::line(d, left, 138., 23., 150., GOLD, &rank);
+        let mut x = left + d.measure(&rank, 23.) + 18.;
+        if self.flag(d, v, [x, 141.], [0., 1.]) {
+            x += 42.;
+        }
+        for text in [display(&v["country"]), dated(&v["date"])] {
+            if !text.is_empty() {
+                let w = d.measure(&text, 20.);
+                browser::line(d, x, 140., 20., w + 3., MUTED, &text);
+                x += w + 22.;
             }
         }
     }
+    fn draw_score(
+        &mut self,
+        d: &mut Draw,
+        h: &Hub,
+        b: &mut Button<'_>,
+        i: usize,
+        pointer: (f32, f32),
+    ) {
+        let Ok(v) = h.row(i) else { return };
+        self.draw_head(d, v);
+        if self.filters[self.provider].scope == 3 {
+            show_fields(d, b, &mut self.scroll, rows(&v["info"]), 194., LINES, false);
+            footnote(d, &format!("Updated {} UTC", dated(&v["timestamp"])));
+            b(
+                d,
+                859.,
+                618.,
+                305.,
+                54.,
+                "View member scores",
+                true,
+                action(ScoreAction::Members(i)),
+            );
+            return;
+        }
+        let [run, more] = self.score_fields(v, &self.data);
+        let linked = !matches!(h.tab, hub::HB | hub::ACC) || v["replay"].is_string();
+        self.views = [true, !more.is_empty(), linked, linked];
+        if !self.views[self.view] {
+            self.view = 0;
+        }
+        for (k, title) in VIEWS.into_iter().enumerate() {
+            if self.views[k] {
+                b(
+                    d,
+                    36. + k as f32 * 285.,
+                    186.,
+                    273.,
+                    48.,
+                    title,
+                    self.view == k,
+                    action(ScoreAction::View(k)),
+                );
+            }
+        }
+        match self.view {
+            0 => show_fields(d, b, &mut self.scroll, &run, TOP, LINES, false),
+            1 => show_fields(d, b, &mut self.scroll, &more, TOP, LINES, true),
+            view => {
+                self.scroll.fit(0, LINES, TOP, FIELD_STEP);
+                if self.detail.is_some() {
+                    message(d, "Loading score statistics…");
+                } else if view == 2 {
+                    draw_grid(d, b, &self.data, self.grid_mode);
+                } else {
+                    draw_graph(d, b, &self.data, self.hands, self.distribution, pointer);
+                }
+            }
+        }
+        let watchable = hub::has_replay(v);
+        b(
+            d,
+            905.,
+            618.,
+            259.,
+            54.,
+            if h.busy() {
+                "Opening replay…"
+            } else if watchable {
+                "Watch replay"
+            } else {
+                "No replay available"
+            },
+            watchable,
+            if watchable && !h.busy() {
+                Action::Watch(i)
+            } else {
+                Action::None
+            },
+        );
+        footnote(
+            d,
+            if !h.status.is_empty() {
+                &h.status
+            } else if self.detail.is_some() {
+                "Loading statistics…"
+            } else {
+                &self.message
+            },
+        );
+    }
+}
+/// A note beside the button at the bottom of a score.
+fn footnote(d: &mut Draw, text: &str) {
+    if d.measure(text, 19.) <= 790. {
+        browser::line(d, 36., 634.5, 19., 800., MUTED, text);
+    } else {
+        label_lines(d, 36., 625., 17., 800., MUTED, text, 2);
+    }
+}
+/// Fills a page of a score that has nothing else to show.
+fn message(d: &mut Draw, text: &str) {
+    browser::mid(d, 36., 410., 25., 1128., MUTED, text);
 }
 fn reaction_ms(row: &Value, data: &Value, speed: f32) -> Option<u32> {
     let distance = data["jump"].as_f64()? as f32;
@@ -798,49 +926,49 @@ fn loading_reaction_time_keeps_existing_stats_in_place() {
         score_njs: Some(15.),
         ..Default::default()
     };
-    let info: Vec<_> = (0..15).map(|i| json!(["Stat", i])).collect();
-    let row = json!({"id":"42","info":info,"replay":"ss:42"});
+    let row = json!({"id":"42","playerId":"7","score":90,"modified":99,"replay":"ss:42","info":[
+        ["Weight",1],["Headset","Quest 2"],["Modifiers","FS"],["Misses",2],["Platform","steam"]]});
     let (_tx, rx) = mpsc::channel();
     b.detail = Some(rx);
-    let before = b.score_fields(&row, &Value::Null);
-    assert_eq!(before[FIELDS], json!(["Jump distance (JD)", "…"]));
-    assert_eq!(before[FIELDS + 1], json!(["Reaction time (JD)", "…"]));
+    let [run, before] = b.score_fields(&row, &Value::Null);
+    let expected = json!([["Base score", "90"], ["Misses", 2], ["Headset", "Quest 2"]]);
+    assert_eq!(json!(run), expected);
+    let pending = json!([["Jump distance (JD)", "…"], ["Reaction time (JD)", "…"]]);
+    assert_eq!(json!(before[..2]), pending);
     b.detail = None;
-    let detail = json!({"jump":24., "info":[["Jump distance (m)", "24"],["Jump distance","24"],["New data",5]]});
-    let after = b.score_fields(&row, &detail);
-    assert_eq!(after[FIELDS], json!(["Jump distance (JD)", "24 m"]));
-    assert_eq!(after.len(), before.len() + 1);
-    assert_eq!(after[FIELDS + 1], json!(["Reaction time (JD)", "800 ms"]));
-    assert_eq!(&before[..FIELDS], &after[..FIELDS]);
-    assert_eq!(&before[FIELDS + 2..], &after[FIELDS + 2..before.len()]);
-    let missing = b.score_fields(&row, &Value::Null);
-    assert_eq!(missing[FIELDS][1], "Unavailable");
+    let detail = json!({"jump":24., "info":[["Jump distance (m)","24"],["Jump distance","24"],["Misses",2],["New data",5]]});
+    let [same, after] = b.score_fields(&row, &detail);
+    assert_eq!(same, run);
+    let loaded = json!([
+        ["Jump distance (JD)", "24 m"],
+        ["Reaction time (JD)", "800 ms"]
+    ]);
+    assert_eq!(json!(after[..2]), loaded);
+    assert_eq!(after[2..before.len()], before[2..]);
+    assert_eq!(json!(after[before.len()..]), json!([["New data", 5]]));
+    let [_, missing] = b.score_fields(&row, &Value::Null);
+    assert_eq!(missing[0][1], "Unavailable");
     assert_eq!(missing.len(), before.len());
 }
 
 impl Boards {
-    fn score_fields(&self, v: &Value, data: &Value) -> Vec<Value> {
-        let mut fields = vec![
-            json!(["Base score", digits(&v["score"])]),
-            json!(["Player ID", v["playerId"]]),
-        ];
-        if let Some(stamp) = v["timestamp"].as_str().filter(|s| !s.is_empty()) {
-            fields.push(json!(["Played (UTC)", stamp]));
+    /// The values for Overview and for Stats. Overview only uses what came with
+    /// the leaderboard, so it stays put while the details load.
+    fn score_fields(&self, v: &Value, data: &Value) -> [Vec<Value>; 2] {
+        let info = rows(&v["info"]);
+        let mut run = Vec::new();
+        if result(v) != &v["score"] {
+            run.push(json!(["Base score", digits(&v["score"])]));
         }
-        for entry in rows(&v["info"]).iter().chain(rows(&data["info"])) {
-            if self.score_njs.is_some()
-                && matches!(
-                    entry[0].as_str(),
-                    Some("Jump distance (m)" | "Jump distance")
-                )
-            {
-                continue;
-            }
-            if entry.is_array() && !fields.contains(entry) {
-                fields.push(entry.clone());
-            }
+        if self.provider + 1 == hub::HB {
+            run.extend(info.iter().cloned());
+        } else {
+            let find = |name: &&str| info.iter().find(|entry| entry[0] == **name);
+            let shown = OVERVIEW.iter().filter_map(find);
+            run.extend(shown.filter(|entry| !worthless(entry)).cloned());
         }
-        // Reserve both cells together so the rest of Stats stays put as details arrive.
+        let mut more = Vec::new();
+        // Both cells are there from the start, so the rest of Stats stays put.
         if let Some(speed) = self.score_njs {
             let pending = if self.detail.is_some() {
                 "…"
@@ -850,49 +978,133 @@ impl Boards {
             let distance = data["jump"]
                 .as_f64()
                 .filter(|x| *x > 0.)
-                .map(|x| {
-                    format!(
-                        "{} m",
-                        format!("{x:.3}")
-                            .trim_end_matches('0')
-                            .trim_end_matches('.')
-                    )
-                })
-                .unwrap_or_else(|| pending.into());
-            let value = reaction_ms(v, data, speed)
-                .map(|ms| format!("{ms} ms"))
-                .unwrap_or_else(|| pending.into());
-            if fields.len() < FIELDS {
-                fields.resize(FIELDS, Value::Null);
-            }
-            fields.insert(FIELDS, json!(["Jump distance (JD)", distance]));
-            fields.insert(FIELDS + 1, json!(["Reaction time (JD)", value]));
+                .map_or_else(|| pending.into(), |x| format!("{} m", display(&json!(x))));
+            let reaction = reaction_ms(v, data, speed)
+                .map_or_else(|| pending.into(), |ms: u32| format!("{ms} ms"));
+            more.push(json!(["Jump distance (JD)", distance]));
+            more.push(json!(["Reaction time (JD)", reaction]));
         }
-        fields
+        for (name, value) in [
+            ("Player ID", &v["playerId"]),
+            ("Played (UTC)", &v["timestamp"]),
+        ] {
+            if !display(value).is_empty() {
+                more.push(json!([name, value]));
+            }
+        }
+        for entry in info.iter().chain(rows(&data["info"])) {
+            let shown = match entry[0].as_str() {
+                // The head of the page has these.
+                Some("Modified score" | "Modifiers" | "Mods" | "Country" | "Date") => true,
+                Some("Jump distance (m)" | "Jump distance") => self.score_njs.is_some(),
+                Some(_) => worthless(entry),
+                None => true,
+            };
+            let known = |list: &[Value]| list.iter().any(|e| e[0] == entry[0]);
+            if !shown && !known(&run) && !known(&more) {
+                more.push(entry.clone());
+            }
+        }
+        [run, more]
     }
 }
-/// Labelled values in two columns of one continuous list. Stats keeps room
+/// A map without points has none for a full combo either.
+fn worthless(entry: &Value) -> bool {
+    entry[0] == "FC PP" && entry[1] == "0.00"
+}
+/// Separate the chart identity from the provider's remaining fields once,
+/// when opening Map details. Hitbloq omits the song title.
+struct MapDetails {
+    song: String,
+    mode: String,
+    difficulty: String,
+    fields: Vec<Value>,
+}
+impl MapDetails {
+    fn new(info: &Value, fallback: &str) -> Self {
+        let mut map = Self {
+            song: fallback.to_owned(),
+            mode: String::new(),
+            difficulty: String::new(),
+            fields: Vec::new(),
+        };
+        for pair in rows(info) {
+            let text = pair[1].as_str().unwrap_or("").trim();
+            match pair[0].as_str() {
+                Some("Song") => {
+                    if !text.is_empty() {
+                        map.song = text.to_owned();
+                    }
+                }
+                Some("Mode") if !text.is_empty() => map.mode = browser::mode_name(text).into(),
+                Some("Difficulty") => map.difficulty = text.replace("ExpertPlus", "Expert+"),
+                _ => map.fields.push(pair.clone()),
+            }
+        }
+        map
+    }
+    fn heading(&self, d: &mut Draw) {
+        let mut right = 1164.;
+        for (text, color) in [(&self.difficulty, GREEN), (&self.mode, MUTED)] {
+            if !text.is_empty() {
+                let w = (d.measure(text, 22.) + 30.).min(248.);
+                browser::pill(d, right - w, 97., w, 40., color, text);
+                right -= w + 12.;
+            }
+        }
+        browser::Icon::Music.draw(d, 51., 117., 26., GREEN);
+        let w = right - 86.;
+        let size = ((w - 3.) / d.measure(&self.song, 1.).max(1.)).clamp(20., 30.);
+        browser::line(d, 79., 117. - size * 0.54, size, w, WHITE, &self.song);
+    }
+}
+#[test]
+fn map_details_keep_the_chart_in_the_heading_once() {
+    let info = json!([
+        ["Mode", "OneSaber"],
+        ["Difficulty", "ExpertPlus"],
+        ["Pools", "Tech"]
+    ]);
+    let map = MapDetails::new(&info, "Local title");
+    assert_eq!(map.song, "Local title");
+    assert_eq!(map.mode, "One saber");
+    assert_eq!(map.difficulty, "Expert+");
+    assert_eq!(map.fields, [json!(["Pools", "Tech"])]);
+    let info = json!([
+        ["Song", "Online title"],
+        ["Artist", "A"],
+        ["Scores", "1,200"]
+    ]);
+    let map = MapDetails::new(&info, "Local title");
+    assert_eq!(map.song, "Online title");
+    assert_eq!(
+        map.fields,
+        [json!(["Artist", "A"]), json!(["Scores", "1,200"])]
+    );
+}
+/// Labelled values in three columns of one continuous list. Stats keeps room
 /// for the scroll bar, so its columns stay put while more values arrive.
 fn show_fields(
     d: &mut Draw,
     b: &mut Button<'_>,
     scroll: &mut browser::Scroll,
     entries: &[Value],
+    top: f32,
+    lines: usize,
     room: bool,
 ) {
-    let lines = scroll.fit(entries.len().div_ceil(2), FIELDS / 2, FIELD_TOP, FIELD_STEP);
-    let w = if room || scroll.moves() { 540. } else { 560. };
-    for i in lines {
-        let Some([y, high, height]) = scroll.row(i, 59.) else {
+    let height = FIELD_STEP - 8.;
+    let visible = scroll.fit(entries.len().div_ceil(COLUMNS), lines, top, FIELD_STEP);
+    let w = if room || scroll.moves() { 354. } else { 368. };
+    for i in visible {
+        let Some([y, high, part]) = scroll.row(i, height) else {
             continue;
         };
-        for (column, pair) in entries.iter().skip(i * 2).take(2).enumerate() {
-            if pair.is_null() {
-                continue;
-            }
+        let cells = entries.iter().skip(i * COLUMNS).take(COLUMNS);
+        for (column, pair) in cells.enumerate() {
             let x = 36. + column as f32 * (w + 12.);
-            browser::round(d, x, high, w, height, 10., 0., browser::SLAB);
-            scroll.clip(d, y, 59., |d| {
+            browser::round(d, x, high, w, part, 12., 0., browser::SLAB);
+            scroll.clip(d, y, height, |d| {
                 let name = display(&pair[0]);
                 let text = if name.ends_with("(UTC)")
                     || matches!(name.as_str(), "Date" | "Ranked" | "Ranked since")
@@ -901,36 +1113,30 @@ fn show_fields(
                 } else {
                     display(&pair[1])
                 };
-                let size = if d.measure(&text, 20. * UNIT) > (w - 30.) * UNIT {
-                    15.
+                let inner = w - 36.;
+                let size = [23., 19.]
+                    .into_iter()
+                    .find(|&size| d.measure(&text, size) <= inner);
+                if let Some(size) = size {
+                    browser::line(d, x + 18., y + 10., 17., inner, MUTED, &name);
+                    let below = y + 43. - size * 0.54;
+                    browser::line(d, x + 18., below, size, inner + 3., WHITE, &text);
                 } else {
-                    20.
-                };
-                // Two lines fill the card, one stands in its middle.
-                let two = d.measure(&text, size * UNIT) > (w - 24.) * UNIT;
-                let top = if two { y } else { y + 5. };
-                label(d, x + 12., top + 5., 15., w - 24., MUTED, &name);
-                label_lines(d, x + 12., top + 23., size, w - 24., WHITE, &text, 2);
+                    browser::line(d, x + 18., y + 5., 15., inner, MUTED, &name);
+                    label_lines(d, x + 18., y + 23., 15., inner, WHITE, &text, 2);
+                }
             });
         }
     }
     scroll.bar(d, b);
 }
 fn draw_grid(d: &mut Draw, b: &mut Button<'_>, data: &Value, mode: usize) {
-    label(d, 36., 232., 18., 990., MUTED, "Cut accuracy");
     let grid = &data["grid"];
     if rows(grid).len() != 12 {
-        label(
-            d,
-            36.,
-            300.,
-            20.,
-            900.,
-            WHITE,
-            "No grid data for this score.",
-        );
+        message(d, "No grid data for this score.");
         return;
     }
+    label(d, 36., 256., 19., 800., MUTED, "Cut accuracy");
     let mut cells = &data["cells"];
     if rows(&data["groups"]).len() == 5 {
         let name = [
@@ -943,10 +1149,10 @@ fn draw_grid(d: &mut Draw, b: &mut Button<'_>, data: &Value, mode: usize) {
         ][mode];
         b(
             d,
-            907.,
-            220.,
+            904.,
+            246.,
             260.,
-            38.,
+            40.,
             name,
             true,
             action(ScoreAction::GridMode),
@@ -973,15 +1179,15 @@ fn draw_grid(d: &mut Draw, b: &mut Button<'_>, data: &Value, mode: usize) {
         .fold(1., f64::min);
     let high = values.iter().copied().fold(0., f64::max);
     for (i, v) in values.into_iter().enumerate() {
-        let x = 36. + (i % 4) as f32 * 285.;
-        let y = 272. + (i / 4) as f32 * 110.;
+        let x = 36. + (i % 4) as f32 * 284.;
+        let y = 298. + (i / 4) as f32 * 104.;
         let weight = ((v - low) / (high - low).max(0.0001)).clamp(0., 1.) as f32;
         browser::round(
             d,
             x,
             y,
             276.,
-            102.,
+            96.,
             14.,
             0.,
             if v > 0. {
@@ -995,25 +1201,30 @@ fn draw_grid(d: &mut Draw, b: &mut Button<'_>, data: &Value, mode: usize) {
                 browser::SLAB
             },
         );
-        let s = if v > 0. {
-            format!("{:.2}%", v * 100.)
-        } else {
-            "–".into()
-        };
-        label(d, x + 24., y + 20., 27., 226., WHITE, &s);
         if v > 0. {
+            label(
+                d,
+                x + 24.,
+                y + 18.,
+                28.,
+                226.,
+                WHITE,
+                &format!("{:.2}%", v * 100.),
+            );
             let cuts = cells[i]["count"]
                 .as_u64()
                 .map_or(String::new(), |n| format!("    {n} cuts"));
             label(
                 d,
                 x + 24.,
-                y + 60.,
+                y + 57.,
                 18.,
-                226.,
+                236.,
                 WHITE,
                 &format!("{:.2} pts{cuts}", v * 115.),
             );
+        } else {
+            browser::mid(d, x, y + 33., 28., 276., MUTED, "–");
         }
     }
 }
@@ -1028,10 +1239,10 @@ fn draw_graph(
     if rows(&data["leftDistribution"]).len() == 16 {
         b(
             d,
-            688.,
-            220.,
+            684.,
+            246.,
             237.,
-            36.,
+            40.,
             if distribution {
                 "Show timeline"
             } else {
@@ -1041,16 +1252,17 @@ fn draw_graph(
             action(ScoreAction::Distribution),
         );
         if distribution {
-            label(d, 36., 232., 19., 490., WHITE, "Center score distribution");
+            const BASE: f32 = 562.;
+            label(d, 36., 256., 19., 460., MUTED, "Center score distribution");
             for (j, (key, name)) in [("leftDistribution", "Left"), ("rightDistribution", "Right")]
                 .into_iter()
                 .enumerate()
             {
-                label(d, 511. + j as f32 * 78., 232., 18., 70., HANDS[j], name);
+                label(d, 511. + j as f32 * 78., 256., 19., 70., HANDS[j], name);
                 for (i, val) in rows(&data[key]).iter().enumerate().take(16) {
-                    let x = 38. + i as f32 * 70.;
-                    let y = 547. - val.as_f64().unwrap_or_default().clamp(0., 1.) as f32 * 230.;
-                    rect(d, x + 6. + j as f32 * 28., y, 24., 547. - y, 0., HANDS[j]);
+                    let x = 38. + i as f32 * 71.;
+                    let y = BASE - val.as_f64().unwrap_or_default().clamp(0., 1.) as f32 * 225.;
+                    rect(d, x + 6. + j as f32 * 28., y, 24., BASE - y, 0., HANDS[j]);
                     label(
                         d,
                         x + 8.,
@@ -1061,7 +1273,7 @@ fn draw_graph(
                         &format!("{:.1}%", val.as_f64().unwrap_or_default() * 100.),
                     );
                     if j == 0 {
-                        label(d, x + 20., 561., 17., 56., WHITE, &i.to_string());
+                        browser::mid(d, x + 6., 574., 17., 52., WHITE, &i.to_string());
                     }
                 }
             }
@@ -1070,22 +1282,6 @@ fn draw_graph(
     }
     let separate = !rows(&data["graphLeft"]).is_empty() || !rows(&data["graphRight"]).is_empty();
     let hands = separate && (hands || rows(&data["graph"]).is_empty());
-    if separate {
-        b(
-            d,
-            935.,
-            220.,
-            233.,
-            36.,
-            if hands {
-                "Show overall"
-            } else {
-                "Show per hand"
-            },
-            hands,
-            action(ScoreAction::Hands),
-        );
-    }
     let series = if hands {
         vec![("graphLeft", HANDS[0]), ("graphRight", HANDS[1])]
     } else {
@@ -1096,44 +1292,45 @@ fn draw_graph(
         .flat_map(|(k, _)| rows(&data[k]).iter().filter_map(Value::as_f64));
     let lo = values.clone().fold(1.0, f64::min).min(0.99);
     if values.count() == 0 {
-        label(
-            d,
-            36.,
-            300.,
-            20.,
-            900.,
-            WHITE,
-            "No timeline data for this score.",
-        );
+        message(d, "No timeline data for this score.");
         return;
     }
-    if hands {
-        label(d, 36., 232., 18., 130., HANDS[0], "Left hand");
-        label(d, 172., 232., 18., 130., HANDS[1], "Right hand");
-    } else {
-        label(d, 36., 232., 18., 580., GREEN, "Accuracy over the song");
+    if separate {
+        b(
+            d,
+            931.,
+            246.,
+            233.,
+            40.,
+            if hands {
+                "Show overall"
+            } else {
+                "Show per hand"
+            },
+            hands,
+            action(ScoreAction::Hands),
+        );
     }
+    if hands {
+        label(d, 36., 256., 19., 130., HANDS[0], "Left hand");
+        label(d, 172., 256., 19., 130., HANDS[1], "Right hand");
+    } else {
+        label(d, 36., 256., 19., 580., MUTED, "Accuracy over the song");
+    }
+    let [left, top, w, h] = PLOT;
     let low = (lo * 100.).floor() / 100.;
     for i in 0..=4 {
         let t = i as f32 * 0.25;
         label(
             d,
             36.,
-            268. + t * 286.,
-            15.,
+            top + t * h - 8.6,
+            16.,
             69.,
             MUTED,
             &format!("{:.1}%", 100. - t as f64 * (1. - low) * 100.),
         );
-        rect(
-            d,
-            110.,
-            274. + t * 286.,
-            1040.,
-            2.,
-            0.,
-            [0.13, 0.18, 0.25, 1.],
-        );
+        rect(d, left, top + t * h - 1., w, 2., 0., [0.13, 0.18, 0.25, 1.]);
     }
     let time = |fraction: f32| {
         let seconds = (data["endTime"].as_f64().unwrap_or(0.) * fraction as f64).round() as u32;
@@ -1143,14 +1340,15 @@ fn draw_graph(
             format!("{:.0}%", fraction * 100.)
         }
     };
-    let hover = (110.0..=1150.).contains(&pointer.0) && (275.0..=561.).contains(&pointer.1);
-    let fraction = ((pointer.0 - 110.) / 1040.).clamp(0., 1.);
+    let hover = (left..=left + w).contains(&pointer.0) && (top..=top + h).contains(&pointer.1);
+    let fraction = ((pointer.0 - left) / w).clamp(0., 1.);
     let (start, end) = (time(0.), time(1.));
-    let end_x = 1150. - d.measure(&end, 16.);
-    label(d, 110., 574., 16., 180., MUTED, &start);
-    label(d, end_x, 574., 16., 90., MUTED, &end);
+    let end_x = left + w - d.measure(&end, 17.);
+    let below = top + h + 11.;
+    label(d, left, below + 0.5, 17., 180., MUTED, &start);
+    label(d, end_x, below + 0.5, 17., 90., MUTED, &end);
     if hover {
-        rect(d, pointer.0 - 1., 275., 2., 286., 0.009, WHITE);
+        rect(d, pointer.0 - 1., top, 2., h, 0.009, WHITE);
         // The values follow the line and stay clear of the times at both ends.
         let mut shown = vec![(time(fraction), WHITE)];
         for (key, color) in &series {
@@ -1162,10 +1360,10 @@ fn draw_graph(
         }
         let widths: Vec<_> = shown.iter().map(|(text, _)| d.measure(text, 18.)).collect();
         let total = widths.iter().sum::<f32>() + 18. * (shown.len() - 1) as f32;
-        let first = 134. + d.measure(&start, 16.);
+        let first = left + 24. + d.measure(&start, 17.);
         let mut x = (pointer.0 - total / 2.).clamp(first, (end_x - 24. - total).max(first));
         for ((text, color), w) in shown.iter().zip(widths) {
-            label(d, x, 572., 18., w + 4., *color, text);
+            label(d, x, below, 18., w + 4., *color, text);
             x += w + 18.;
         }
     }
@@ -1177,8 +1375,8 @@ fn draw_graph(
                 prev = None;
                 continue;
             };
-            let x = 110. + i as f32 / samples.len().saturating_sub(1).max(1) as f32 * 1040.;
-            let y = 275. + ((1. - n) / (1. - low)).clamp(0., 1.) as f32 * 286.;
+            let x = left + i as f32 / samples.len().saturating_sub(1).max(1) as f32 * w;
+            let y = top + ((1. - n) / (1. - low)).clamp(0., 1.) as f32 * h;
             let pt = panel(x, y, 0.007);
             if let Some(last) = prev {
                 d.bar(last, pt, 2.5 * UNIT, color);

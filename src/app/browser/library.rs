@@ -27,7 +27,9 @@ pub(in crate::app) struct Library {
     pub(in crate::app) pending: Option<Instant>,
     pub(in crate::app) standby: [Hub; hub::HB],
     pub(super) workers: hub::BoardWorkers,
-    pub(super) local_page: usize,
+    /// The place in each leaderboard.
+    pub(in crate::app) ranking: [Scroll; hub::BOARD_NAMES.len()],
+    pub(in crate::app) over_ranking: bool,
 }
 impl Library {
     pub(in crate::app) fn changed(&mut self) {
@@ -35,7 +37,7 @@ impl Library {
             board.reset();
         }
         self.pending = Some(Instant::now());
-        self.local_page = 0;
+        self.ranking.iter_mut().for_each(Scroll::reset);
     }
     pub(in crate::app) fn keep_board(&mut self) {
         self.pending = None;
@@ -169,6 +171,15 @@ pub(super) fn surface(d: &mut Draw, x: f32, y: f32, w: f32, h: f32, color: C) {
     gradient(d, [x + 22., y + 1.5, 70., 3.], 0., -0.020, BG, color);
     gradient(d, [x + 92., y + 1.5, w - 114., 3.], 0., -0.020, color, BG);
 }
+/// The tint of a score change, which costs score or adds some.
+fn change_tint(change: &str) -> C {
+    if change.starts_with('+') {
+        GREEN
+    } else {
+        [1., 0.58, 0.62, 1.]
+    }
+}
+
 impl App {
     pub(in crate::app) fn library_menu(&mut self, b: &mut Button<'_>, cursor: (f32, f32)) {
         if self.discover.open {
@@ -199,25 +210,22 @@ impl App {
         let d = &mut self.draw;
         surface(d, -86., -3., 1372., 104., GREEN);
         wordmark(d, -56., -58., 36., "PULSECUT");
-        let (left, pitch) = if self.vr { (212., 155.) } else { (246., 280.) };
-        for (i, (name, a)) in [
+        // Equal buttons fill the row beside the name.
+        let (mut x, places) = if self.vr { (212., 5.) } else { (246., 4.) };
+        let pitch = (1265. - x) / places;
+        for (name, a) in [
             ("Discover", Action::Discover("search", 0)),
             ("Replays", Action::Tab(hub::REPLAYS)),
             ("Settings", Action::Options(Section::Audio)),
             ("Reset view", Action::ResetView),
-        ]
-        .into_iter()
-        .take(if self.vr { 4 } else { 3 })
-        .enumerate()
-        {
-            // The longest name needs more room for the same text size.
-            let w = if i == 3 { 172. } else { pitch - 11. };
-            b(d, left + pitch * i as f32, -90., w, 64., name, false, a);
+            ("Exit", Action::ExitMenu),
+        ] {
+            // Only the headset has a view to reset.
+            if self.vr || name != "Reset view" {
+                b(d, x, -90., pitch - 10., 64., name, false, a);
+                x += pitch;
+            }
         }
-        if self.vr {
-            mirror(d, b, 861., -90., 215., 64., self.prefs.mirror);
-        }
-        b(d, 1091., -90., 164., 64., "Exit", false, Action::ExitMenu);
         if self.library.drawer != Some(Drawer::Playlists) {
             surface(d, -86., 111., 727., 589., GREEN);
             surface(d, 655., 111., 631., 589., ACCENT);
@@ -262,27 +270,35 @@ impl App {
         let end_x = if q { 425. } else { 496. };
         let count_w = d.measure(&count_label, 20.) + 29.;
         let width = end_x - count_w - 10.;
+        const SEARCH: f32 = 125.;
+        const MIDDLE: f32 = SEARCH + 26.;
         b(
             d,
             -64.,
-            119.,
+            SEARCH,
             end_x + 64.,
             52.,
             "",
             editing || q,
             Action::Input(Input::Search),
         );
-        Icon::Search.draw(d, -34., 145., 25., if editing || q { GREEN } else { MUTED });
+        Icon::Search.draw(
+            d,
+            -34.,
+            MIDDLE,
+            25.,
+            if editing || q { GREEN } else { MUTED },
+        );
         if editing || q {
             // Keep the end of a long query and the insertion point in view.
             let mut text = self.query.as_str();
             while !text.is_empty() && d.measure(text, 24.) > width - 9. {
                 text = &text[text.chars().next().unwrap().len_utf8()..];
             }
-            line(d, -8., 129., 24., width, WHITE, text);
+            line(d, -8., MIDDLE - 13., 24., width, WHITE, text);
             if editing {
                 let caret = d.measure(text, 24.) - 5.;
-                rect(d, caret, 132., 2., 26., 0.009, GREEN);
+                rect(d, caret, MIDDLE - 13., 2., 26., 0.009, GREEN);
             }
         } else {
             let hint = if f.playlist.is_some() {
@@ -293,12 +309,20 @@ impl App {
                 "Search songs"
             };
             let size = (width / d.measure(hint, 1.).max(1.)).clamp(20., 25.);
-            line(d, -8., 145. - size * 0.54, size, width, WHITE, hint);
+            line(d, -8., MIDDLE - size * 0.54, size, width, WHITE, hint);
         }
-        mid(d, end_x - count_w, 134., 20., count_w, MUTED, &count_label);
+        mid(
+            d,
+            end_x - count_w,
+            MIDDLE - 11.,
+            20.,
+            count_w,
+            MUTED,
+            &count_label,
+        );
         if q {
-            b(d, 434., 119., 62., 52., "", false, Action::ClearSearch);
-            Icon::Close.draw(d, 465., 145., 25., WHITE);
+            b(d, 434., SEARCH, 62., 52., "", false, Action::ClearSearch);
+            Icon::Close.draw(d, 465., MIDDLE, 25., WHITE);
         }
         let (action, icon) = if away {
             (Action::Locate, Icon::Locate)
@@ -308,7 +332,7 @@ impl App {
         b(
             d,
             505.,
-            119.,
+            SEARCH,
             112.,
             52.,
             "",
@@ -318,7 +342,7 @@ impl App {
         icon.draw(
             d,
             561.,
-            145.,
+            MIDDLE,
             29.,
             if count < 2 {
                 QUIET
@@ -461,7 +485,7 @@ impl App {
         dropdown(
             d,
             b,
-            [-64., 180., 306., 56.],
+            [-64., 184., 306., 54.],
             if f.native {
                 "Playlist order"
             } else {
@@ -470,13 +494,13 @@ impl App {
             sort_open,
             Action::SortMenu,
         );
-        b(d, 251., 180., 72., 56., "", false, Action::Reverse);
+        b(d, 251., 184., 72., 54., "", false, Action::Reverse);
         Icon::Sort(if f.native {
             f.reverse_playlist
         } else {
             self.descending
         })
-        .draw(d, 287., 208., 30., WHITE);
+        .draw(d, 287., 211., 30., WHITE);
         let filters = f.choices.iter().filter(|&&c| c != 0).count();
         let text = if filters > 0 {
             format!("Filters ({filters})")
@@ -486,9 +510,9 @@ impl App {
         b(
             d,
             332.,
-            180.,
+            184.,
             285.,
-            56.,
+            54.,
             &text,
             filters > 0 || self.library.drawer == Some(Drawer::Filters),
             Action::Library(BrowseAction::Open(Drawer::Filters)),
@@ -537,16 +561,16 @@ impl App {
             .and_then(|p| self.covers.tint(p))
             .unwrap_or(ACCENT);
         let rich = std::array::from_fn(|i| if i == 3 { 1. } else { BG[i] + 0.33 * tint[i] });
-        gradient(d, [665., 123., 611., 182.], 11., -0.016, rich, BG);
-        cover(d, &self.covers, s, X, 130., 168.);
+        gradient(d, [X, 125., W, 180.], 16., -0.016, rich, BG);
+        cover(d, &self.covers, s, X + 10., 135., 160.);
         // The whole cover plays or stops the preview.
         let preview = self.preview_audio.is_some();
         if preview || self.pcm.is_some() || self.preview_cache.get(s).is_some() {
-            b(d, X, 130., 168., 168., "", preview, Action::Preview);
+            b(d, X + 10., 135., 160., 160., "", preview, Action::Preview);
         }
         let fav = self.prefs.favorites.contains(&s.audio);
-        b(d, 1199., 131., 65., 63., "", false, Action::Favorite);
-        Icon::Star(fav).draw(d, 1231.5, 162., 34., if fav { GOLD } else { WHITE });
+        b(d, 1189., 135., 65., 63., "", false, Action::Favorite);
+        Icon::Star(fav).draw(d, 1221.5, 166., 34., if fav { GOLD } else { WHITE });
         let title = s.title.trim();
         let size = (317. / d.measure(title, 1.).max(1.)).clamp(27., 35.);
         let wrap = d.measure(title, size) > 318.;
@@ -557,28 +581,28 @@ impl App {
                 .rfind(' ')
                 .filter(|&at| at > cut.len() / 2)
                 .unwrap_or(cut.len());
-            line(d, 866., 129., size, 323., WHITE, title[..split].trim_end());
+            line(d, 863., 131., size, 323., WHITE, title[..split].trim_end());
             line(
                 d,
-                866.,
-                162.,
+                863.,
+                164.,
                 size,
                 323.,
                 WHITE,
                 title[split..].trim_start(),
             );
         } else {
-            line(d, 866., 140., size, 323., WHITE, title);
+            line(d, 863., 142., size, 323., WHITE, title);
         }
         let artist = s.artist.trim();
         let mapper = diff.mapper.trim();
         for (y, icon, name, color) in [
-            (204., Icon::Music, artist, GREEN),
-            (238., Icon::Edit, mapper, MUTED),
+            (205., Icon::Music, artist, GREEN),
+            (237., Icon::Edit, mapper, MUTED),
         ] {
             if !name.is_empty() {
-                icon.draw(d, 878., y + 14., 22., color);
-                line(d, 899., y, 22., 365., color, name);
+                icon.draw(d, 875., y + 13., 22., color);
+                line(d, 896., y, 22., 358., color, name);
             }
         }
         let c = self.chart.as_ref();
@@ -593,10 +617,10 @@ impl App {
         };
         line(
             d,
-            866.,
-            272.,
+            863.,
+            270.,
             20.,
-            394.,
+            391.,
             MUTED,
             &format!(
                 "{duration}      {:.0} BPM{}",
@@ -619,25 +643,22 @@ impl App {
             }
         }
         let current = mode(&diff.label);
-        if modes.len() > 1 {
-            // Longer names get wider tabs, so none are cut off.
-            let titles: Vec<_> = modes
-                .iter()
-                .map(|&k| mode_name(mode(&s.diffs[k].label)))
-                .collect();
-            let gap = if modes.len() > 5 { 4. } else { 8. };
-            let widths: Vec<_> = titles.iter().map(|t| d.measure(t, 18.)).collect();
-            let spare = (W + gap - widths.iter().sum::<f32>()) / modes.len() as f32 - gap;
-            let mut x = X;
-            for ((&k, title), text) in modes.iter().zip(titles).zip(widths) {
-                let w = text + spare;
-                let active = mode(&s.diffs[k].label) == current;
-                b(d, x, 314., w, 54., title, active, Action::Mode(k));
-                x += w + gap;
-            }
-        } else {
-            mid(d, X, 327., 23., W, MUTED, mode_name(current));
+        let titles: Vec<_> = modes
+            .iter()
+            .map(|&k| mode_name(mode(&s.diffs[k].label)))
+            .collect();
+        let gap = if modes.len() > 5 { 4. } else { 8. };
+        let widths: Vec<_> = titles.iter().map(|t| d.measure(t, 20.)).collect();
+        // Longer names get wider tabs. They only move closer in a full row.
+        let spare = ((W + gap - widths.iter().sum::<f32>()) / modes.len() as f32 - gap).min(46.);
+        let mut x = X;
+        for ((&k, title), text) in modes.iter().zip(titles).zip(widths) {
+            let w = text + spare;
+            let active = mode(&s.diffs[k].label) == current;
+            b(d, x, 317., w, 50., title, active, Action::Mode(k));
+            x += w + gap;
         }
+        round(d, X, 461., W, 72., 14., -0.002, SLAB);
         for (i, (name, value)) in [
             (
                 "Notes",
@@ -655,10 +676,10 @@ impl App {
         {
             let x = X + W / 4. * i as f32;
             if i > 0 {
-                rect(d, x - 1., 515., 2., 39., 0., EDGE);
+                rect(d, x - 1., 478., 2., 38., 0.002, EDGE);
             }
-            mid(d, x, 505., 20., W / 4., MUTED, name);
-            mid(d, x, 530., 25., W / 4., WHITE, &value);
+            mid(d, x, 472., 18., W / 4., MUTED, name);
+            mid(d, x, 494., 25., W / 4., WHITE, &value);
         }
         let choices = sorting::mode_charts(s, self.diff);
         let suggestions = self.sort_data.suggestions(index, &self.library.filters);
@@ -669,30 +690,23 @@ impl App {
         let offset = at / 5 * 5;
         let count = (choices.len() - offset).min(5);
         let extra = choices.len() > 5;
-        let pitch = (W + 8.) / count as f32;
+        // A few tiles keep a sensible width at the left.
+        let pitch = ((W + 8.) / count as f32).min(198.);
         for (i, (k, v)) in choices.iter().skip(offset).take(count).enumerate() {
             let x = X + pitch * i as f32;
             b(
                 d,
                 x,
-                397.,
+                379.,
                 pitch - 8.,
-                78.,
+                70.,
                 difficulty(&v.label),
                 *k == self.diff,
                 Action::Diff(*k),
             );
+            // The selected playlist asks for this difficulty.
             if suggestions.contains(k) {
-                round(
-                    d,
-                    x + (pitch - 8.) * 0.5 - 4.,
-                    403.,
-                    8.,
-                    8.,
-                    4.,
-                    0.009,
-                    GREEN,
-                );
+                Icon::List.draw(d, x + pitch - 21., 391., 15., GREEN);
             }
             let color = match difficulty(&v.label) {
                 "Easy" => [0.34, 0.91, 0.65, 1.],
@@ -706,7 +720,7 @@ impl App {
             round(
                 d,
                 x + (pitch - 8. - width) * 0.5,
-                463.,
+                437.,
                 width,
                 5.,
                 2.,
@@ -718,7 +732,7 @@ impl App {
             b(
                 d,
                 X,
-                564.,
+                549.,
                 72.,
                 44.,
                 "‹",
@@ -728,7 +742,7 @@ impl App {
             b(
                 d,
                 X + W - 72.,
-                564.,
+                549.,
                 72.,
                 44.,
                 "›",
@@ -738,19 +752,20 @@ impl App {
             mid(
                 d,
                 X + 66.,
-                579.,
+                559.,
                 22.,
                 W - 132.,
                 MUTED,
                 &format!("{} of {}", at + 1, choices.len()),
             );
         } else if let Some(v) = self.rows.first().filter(|_| self.prefs.board != 0) {
-            Icon::Trophy.draw(d, X + 19., 590., 24., GOLD);
-            line(d, X + 42., 576., 21., 138., MUTED, "Local best");
+            round(d, X, 545., W, 52., 14., -0.002, SLAB);
+            Icon::Trophy.draw(d, X + 28., 571., 24., GOLD);
+            line(d, X + 51., 560., 21., 138., WHITE, "Local best");
             mid(
                 d,
                 X + 185.,
-                575.,
+                558.5,
                 23.,
                 177.,
                 WHITE,
@@ -759,14 +774,14 @@ impl App {
             mid(
                 d,
                 X + 369.,
-                575.,
+                558.5,
                 23.,
                 140.,
                 GOLD,
                 &format!("{:.2}%", v["accuracy"].as_f64().unwrap_or(0.)),
             );
             if recording_path(&self.recording_dir, v).is_some() {
-                play_button(d, b, X + 512., 562., 75., 45., Action::WatchLocal(0));
+                play_button(d, b, X + W - 79., 549., 75., 44., Action::WatchLocal(0));
             }
         }
         let broken = !playable && self.chart.is_none() && self.loading_chart.is_none();
@@ -939,17 +954,32 @@ impl App {
                     (
                         "Speed",
                         m.speed,
-                        ["Normal", "Faster +8%", "Super fast +10%", "Slower −30%"],
+                        [
+                            ("Normal", ""),
+                            ("Faster", "+8%"),
+                            ("Super fast", "+10%"),
+                            ("Slower", "−30%"),
+                        ],
                     ),
                     (
                         "Energy",
                         m.life,
-                        ["Normal", "No fail", "One life", "Four lives"],
+                        [
+                            ("Normal", ""),
+                            ("No fail", "−50% at zero energy"),
+                            ("One life", ""),
+                            ("Four lives", ""),
+                        ],
                     ),
                     (
                         "Visibility",
                         m.vision,
-                        ["Normal", "Fade +7%", "Ghost +11%", "No arrows −30%"],
+                        [
+                            ("Normal", ""),
+                            ("Fade", "+7%"),
+                            ("Ghost", "+11%"),
+                            ("No arrows", "−30%"),
+                        ],
                     ),
                 ]
                 .into_iter()
@@ -957,27 +987,26 @@ impl App {
                 {
                     let y = 104. + row as f32 * 85.;
                     label(d, left + 4., y + 17., 26., 150., LILAC, name);
-                    for (i, name) in choices.iter().enumerate() {
-                        b(
-                            d,
-                            left + 158. + 200. * i as f32,
-                            y,
-                            192.,
-                            65.,
-                            name,
-                            value == i,
-                            Action::ModChoice(row, i),
-                        );
+                    for (i, (name, change)) in choices.into_iter().enumerate() {
+                        let x = left + 158. + 200. * i as f32;
+                        let on = value == i;
+                        b(d, x, y, 192., 65., "", on, Action::ModChoice(row, i));
+                        let top = if change.is_empty() { 20. } else { 9.5 };
+                        let tint = if on { GREEN } else { WHITE };
+                        mid(d, x, y + top, 23., 192., tint, name);
+                        if !change.is_empty() {
+                            mid(d, x, y + 36.5, 17., 192., change_tint(change), change);
+                        }
                     }
                 }
                 rect(d, left, 366., LW, 2., -0.005, EDGE);
-                for (i, (name, on)) in [
-                    ("No bombs  −10%", m.no_bombs),
-                    ("No walls  −5%", m.no_walls),
-                    ("Strict angles", m.strict),
-                    ("Small notes", m.small),
-                    ("Pro hitboxes", m.pro),
-                    ("Autoplay", m.auto),
+                for (i, (name, change, on)) in [
+                    ("No bombs", "−10%", m.no_bombs),
+                    ("No walls", "−5%", m.no_walls),
+                    ("Strict angles", "", m.strict),
+                    ("Small notes", "", m.small),
+                    ("Pro hitboxes", "", m.pro),
+                    ("Autoplay", "", m.auto),
                 ]
                 .into_iter()
                 .enumerate()
@@ -987,7 +1016,7 @@ impl App {
                     b(d, x, y, 310., 76., "", on, Action::Mod(i + 3));
                     round(
                         d,
-                        x + 18.,
+                        x + 20.,
                         y + 23.,
                         30.,
                         30.,
@@ -996,29 +1025,33 @@ impl App {
                         if on { GREEN } else { QUIET },
                     );
                     if on {
-                        Icon::Check.draw(d, x + 33., y + 38., 24., INK);
+                        Icon::Check.draw(d, x + 35., y + 38., 24., INK);
                     } else {
-                        round(d, x + 21., y + 26., 24., 24., 5., 0.011, SURFACE);
+                        round(d, x + 22., y + 25., 26., 26., 5., 0.011, SURFACE);
                     }
                     line(
                         d,
-                        x + 64.,
-                        y + 22.,
+                        x + 66.,
+                        y + 24.5,
                         25.,
                         237.,
                         if on { GREEN } else { WHITE },
                         name,
                     );
+                    if !change.is_empty() {
+                        let w = d.measure(change, 20.);
+                        let tint = change_tint(change);
+                        line(d, x + 290. - w, y + 27., 20., w + 3., tint, change);
+                    }
                 }
                 let active = m.labels() != Mods::default().labels();
-                // Centered on the Reset button, with room for the note when it shows.
-                let cy = if m.life == 1 { 610. } else { 627.5 };
-                label(
+                round(d, left, 591., 630., 73., 14., -0.002, SLAB);
+                line(
                     d,
-                    left + 4.,
-                    cy - 14.,
-                    26.,
-                    303.,
+                    left + 24.,
+                    614.,
+                    25.,
+                    360.,
                     MUTED,
                     if m.auto {
                         "Autoplay"
@@ -1026,26 +1059,17 @@ impl App {
                         "Score multiplier"
                     },
                 );
-                label(
+                let total = format!("{}%", m.factor(false));
+                let w = d.measure(&total, 38.);
+                line(
                     d,
-                    left + 299.,
-                    cy - 22.7,
-                    42.,
-                    230.,
+                    left + 606. - w,
+                    607.,
+                    38.,
+                    w + 4.,
                     if active { GREEN } else { WHITE },
-                    &format!("{}%", m.factor(false)),
+                    &total,
                 );
-                if m.life == 1 {
-                    label(
-                        d,
-                        left + 4.,
-                        639.,
-                        21.,
-                        602.,
-                        MUTED,
-                        "At zero energy     −50%",
-                    );
-                }
                 b(
                     d,
                     left + 640.,

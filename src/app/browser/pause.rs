@@ -1,5 +1,12 @@
 use super::*;
 
+/// The left edge and the distance of equal buttons across the pause panel.
+fn share(count: usize) -> (f32, f32) {
+    // One button alone stays in the middle.
+    let pitch = (906. / count as f32).min(453.);
+    (606. - pitch * count as f32 * 0.5, pitch)
+}
+
 impl App {
     pub(in crate::app) fn pause_menu(&mut self, b: &mut Button<'_>) {
         let song = &self.songs[self.filter[self.sel]];
@@ -14,10 +21,13 @@ impl App {
         let movie = self.movie.as_ref();
         let duration = movie.map_or(self.duration, Movie::end).max(0.1);
         let t = self.time.clamp(0., duration);
-        let y = if movie.is_some() { 19. } else { 68. };
-        // Keep the primary controls in one row, within reach of either pointer.
-        round(d, 108., y, 984., 490., 32., -0.033, DARK);
-        gradient(d, [144., y + 95., 912., 2.], 1., -0.016, ACCENT, SURFACE);
+        // A replay has its own row of controls, and the headset adds another one.
+        let (y, h) = if movie.is_some() && self.vr {
+            (19., 637.)
+        } else {
+            (68., 565.)
+        };
+        library::surface(d, 108., y, 984., h, GREEN);
         for x in [158., 177.] {
             round(d, x, y + 35., 10., 32., 4., 0.002, GREEN);
         }
@@ -34,9 +44,6 @@ impl App {
                 "Paused"
             },
         );
-        if self.vr {
-            mirror(d, b, 824., y + 21., 223., 57., self.prefs.mirror);
-        }
         cover(d, &self.covers, song, 153., y + 124., 178.);
         line(d, 365., y + 119., 39., 679., WHITE, &song.title);
         line(d, 365., y + 173., 25., 675., MUTED, &song.artist);
@@ -104,101 +111,54 @@ impl App {
         };
         b(d, 701., y + 361., 346., 88., resume, true, Action::Pause);
         if let Some(m) = movie {
-            let extra = if m.profile.is_some() { 0. } else { 63. };
-            b(
-                d,
-                112.,
-                529.,
-                145. + extra,
-                60.,
-                "−10 sec",
-                false,
-                Action::Scrub(-10),
-            );
-            b(
-                d,
-                269. + extra,
-                529.,
-                145. + extra,
-                60.,
-                "+10 sec",
-                false,
-                Action::Scrub(10),
-            );
-            b(
-                d,
-                426. + 2. * extra,
-                529.,
-                168. + extra,
-                60.,
-                &format!("Speed {}×", m.speed),
-                false,
-                Action::Rate,
-            );
-            b(
-                d,
-                606. + 3. * extra,
-                529.,
-                230. + extra,
-                60.,
-                if m.fixed {
-                    "Fixed camera"
-                } else {
-                    "Head camera"
-                },
-                m.fixed,
-                Action::View,
-            );
-            if m.profile.is_some() {
-                b(
-                    d,
-                    848.,
-                    529.,
-                    240.,
-                    60.,
-                    if self.embedded {
-                        "Replay HSV"
-                    } else {
-                        "My HSV"
-                    },
-                    self.embedded,
-                    Action::Style,
-                );
+            let count = if m.profile.is_some() { 5 } else { 4 };
+            let (left, pitch) = share(count);
+            let speed = format!("Speed {}×", m.speed);
+            let camera = if m.fixed { "Fixed view" } else { "Head view" };
+            let style = if self.embedded {
+                "Replay HSV"
+            } else {
+                "My HSV"
+            };
+            for (i, (title, active, a)) in [
+                ("−10 sec", false, Action::Scrub(-10)),
+                ("+10 sec", false, Action::Scrub(10)),
+                (&speed, false, Action::Rate),
+                (camera, m.fixed, Action::View),
+                (style, self.embedded, Action::Style),
+            ]
+            .into_iter()
+            .take(count)
+            .enumerate()
+            {
+                let x = left + pitch * i as f32;
+                b(d, x, y + 470., pitch - 12., 58., title, active, a);
             }
         }
-        // Both extra controls share one centered row during a run.
-        let practice = movie.is_none();
-        if practice {
-            b(
-                d,
-                if self.vr { 245. } else { 427. },
-                570.,
-                346.,
-                58.,
-                if self.training {
-                    "Practice settings"
-                } else {
-                    "Practice from here"
-                },
-                false,
-                if self.training {
-                    Action::Options(Section::Practice)
-                } else {
-                    Action::PracticeHere
-                },
-            );
+        let run = movie.is_none();
+        let top = y + if run { 469. } else { 541. };
+        let (mut x, pitch) = share(usize::from(run) + 2 * usize::from(self.vr));
+        if run {
+            let (title, a) = if self.training {
+                ("Practice settings", Action::Options(Section::Practice))
+            } else {
+                ("Practice from here", Action::PracticeHere)
+            };
+            b(d, x, top, pitch - 12., 60., title, false, a);
+            x += pitch;
         }
         if self.vr {
             b(
                 d,
-                if practice { 609. } else { 427. },
-                if movie.is_some() { 600. } else { 570. },
-                346.,
-                58.,
+                x,
+                top,
+                pitch - 12.,
+                60.,
                 "Reset view",
                 false,
                 Action::ResetView,
             );
+            mirror(d, b, x + pitch, top, pitch - 12., 60., self.prefs.mirror);
         }
         mid(d, 90., 665., 19., 1020., HANDS[0], &self.error);
     }

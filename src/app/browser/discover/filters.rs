@@ -82,6 +82,34 @@ pub(super) const LABELS: [&str; PICKS + 4] = [
 pub(super) const MAX: [usize; PICKS + 4] = [
     6, 2, 2, 6, 8, 5, 5, 1, 1, 1, 80, 80, 80, 80, 60, 60, 125, 125, 100, 200, 107, 7, 1, 4, 1, 2,
 ];
+/// Lower limits, each followed by the upper limit of the same range.
+pub(super) const RANGES: [(usize, &str); 4] = [
+    (16, "Stars"),
+    (14, "Notes per second"),
+    (12, "Note jump speed"),
+    (10, "Length"),
+];
+/// Whether a choice is an upper limit. Zero leaves it open.
+fn upper(i: usize) -> bool {
+    matches!(i, 11 | 13 | 15 | 17)
+}
+/// A range in words, or nothing while both ends are open.
+pub(super) fn range(v: &[usize; 22], lo: usize) -> Option<String> {
+    let hi = lo + 1;
+    Some(match (v[lo], v[hi]) {
+        (0, 0) => return None,
+        (a, 0) => format!("From {}", value(lo, a)),
+        (0, b) => format!("Up to {}", value(hi, b)),
+        (a, b) => format!("{} to {}", value(lo, a), value(hi, b)),
+    })
+}
+/// A slider with a handle for each end of a range.
+pub(super) fn span(b: &mut Button<'_>, d: &mut Draw, v: &[usize; 22], lo: usize, at: [f32; 4]) {
+    let place = |i: usize| v[i] as f32 / MAX[i] as f32;
+    let high = if v[lo + 1] == 0 { 1. } else { place(lo + 1) };
+    let slide = Action::Track(Track::Range(lo, place(lo)), high);
+    b(d, at[0], at[1], at[2], at[3], "", false, slide);
+}
 pub(super) fn value(i: usize, v: usize) -> String {
     let opts: &[&str] = match i {
         0 => SORT,
@@ -160,22 +188,10 @@ fn summary((v, genres, uploader): &Preset) -> Vec<(&'static str, String)> {
             out.push((LABELS[i], value(i, v[i])));
         }
     }
-    for (lo, name) in [
-        (16, "Stars"),
-        (14, "Notes per second"),
-        (12, "Note jump speed"),
-        (10, "Length"),
-    ] {
-        let hi = lo + 1;
-        out.push((
-            name,
-            match (v[lo], v[hi]) {
-                (0, 0) => continue,
-                (a, 0) => format!("From {}", value(lo, a)),
-                (0, b) => format!("Up to {}", value(hi, b)),
-                (a, b) => format!("{} – {}", value(lo, a), value(hi, b)),
-            },
-        ));
+    for (lo, name) in RANGES {
+        if let Some(text) = range(v, lo) {
+            out.push((name, text));
+        }
     }
     for (i, name) in [(18, "Rating"), (19, "Votes")] {
         if v[i] > 0 {
@@ -213,6 +229,34 @@ fn summary((v, genres, uploader): &Preset) -> Vec<(&'static str, String)> {
     }
     out
 }
+#[test]
+fn range_limits_stop_at_each_other() {
+    let mut a = Discover {
+        panel: 1,
+        ..Default::default()
+    };
+    a.slide(17, 0.4);
+    a.slide(16, 0.9);
+    assert_eq!(a.advanced[16..18], [50, 50]);
+    a.slide(17, 0.);
+    assert_eq!(a.advanced[16..18], [50, 50]);
+    // The right end takes the upper limit away, and so does one step past it.
+    a.slide(17, 1.);
+    assert_eq!(a.advanced[16..18], [50, 0]);
+    for (op, limit) in [
+        ("inc", 0),
+        ("dec", 125),
+        ("dec", 124),
+        ("inc", 125),
+        ("inc", 0),
+    ] {
+        a.filter_action(op, 17);
+        assert_eq!(a.advanced[16..18], [50, limit]);
+    }
+    a.slide(16, 0.);
+    a.filter_action("dec", 16);
+    assert_eq!(a.advanced, [0; 22]);
+}
 impl Discover {
     /// Whether anything narrows the search. The order of the songs and the
     /// source of their stars do not.
@@ -231,18 +275,32 @@ impl Discover {
         }
     }
     pub(in crate::app) fn slide(&mut self, i: usize, f: f32) {
-        if self.panel == 0 && matches!(i, 13 | 15 | 17) {
-            let n = (f * MAX[i] as f32).round() as usize;
-            self.advanced[i] = if n >= MAX[i] { 0 } else { n.max(1) };
-            self.limit_range(i);
+        let shown = match self.panel {
+            0 => 12..18,
+            1 => 10..21,
+            _ => return,
+        };
+        if !shown.contains(&i) {
+            return;
+        }
+        let v = &mut self.advanced;
+        let n = (f * MAX[i] as f32).round() as usize;
+        // A handle stops at the other one, and the right end means no limit.
+        v[i] = if upper(i) {
+            let n = n.max(v[i - 1]).max(1);
+            if n < MAX[i] {
+                n
+            } else {
+                0
+            }
+        } else if i < 18 && v[i + 1] != 0 {
+            n.min(v[i + 1])
+        } else {
+            n
+        };
+        if self.panel == 0 {
             self.delay();
-            return;
         }
-        if self.panel != 1 {
-            return;
-        }
-        self.advanced[i] = (f * MAX[i] as f32).round() as usize;
-        self.limit_range(i);
     }
     fn limit_range(&mut self, i: usize) {
         if (10..18).contains(&i) {
@@ -326,8 +384,15 @@ impl Discover {
                 }
             }
             "inc" | "dec" => {
-                let v = self.advanced[i];
-                self.advanced[i] = (v + if op == "dec" { MAX[i] } else { 1 }) % (MAX[i] + 1);
+                // Above the highest limit there is none, and nothing wraps around.
+                self.advanced[i] = match (self.advanced[i], op == "inc", upper(i)) {
+                    (0, true, true) => 0,
+                    (0, false, true) => MAX[i],
+                    (v, true, true) => (v + 1) % (MAX[i] + 1),
+                    (v, false, true) => (v - 1).max(1),
+                    (v, true, false) => (v + 1).min(MAX[i]),
+                    (v, false, false) => v.saturating_sub(1),
+                };
                 self.limit_range(i);
             }
             "toggle" => {
@@ -481,11 +546,24 @@ impl Discover {
             line(d, x + 36., -9., 29., 540., tint, title);
             rect(d, x + 36., 49., 572., 2., 0., layout::EDGE);
         }
-        let columns: [&[usize]; 3] = [
-            &[0, 1, 2, 3, 9, 4, 5, 6],
-            &[10, 11, 12, 13, 14, 15, 16, 17],
-            &[21, 7, 8, 18, 19, 20],
-        ];
+        for (j, (lo, name)) in RANGES.into_iter().enumerate() {
+            let (x, y) = (314., 78. + j as f32 * 188.);
+            line(d, x, y, 24., 572., SOFT, name);
+            span(b, d, &self.advanced, lo, [x, y + 32., 572., 54.]);
+            for (i, x, open, limit) in [
+                (lo, x, "No minimum", "From"),
+                (lo + 1, x + 294., "No maximum", "Up to"),
+            ] {
+                let (text, c) = match self.advanced[i] {
+                    0 => (open.into(), SOFT),
+                    v => (format!("{limit} {}", value(i, v)), LILAC),
+                };
+                b(d, x, y + 94., 62., 64., "−", false, act("dec", i));
+                mid(d, x + 64., y + 113., 23., 150., c, &text);
+                b(d, x + 216., y + 94., 62., 64., "+", false, act("inc", i));
+            }
+        }
+        let columns: [&[usize]; 3] = [&[0, 1, 2, 3, 9, 4, 5, 6], &[], &[21, 7, 8, 18, 19, 20]];
         for (col, items) in columns.into_iter().enumerate() {
             let x = -354. + col as f32 * 668.;
             for (j, &i) in items.iter().enumerate() {
@@ -497,7 +575,7 @@ impl Discover {
                     toggle(d, b, at, &value(i, v), v == 1, act("toggle", i));
                     continue;
                 }
-                if !(10..=20).contains(&i) {
+                if !(18..=20).contains(&i) {
                     picker(d, b, self, i, x + 205., y, 367.);
                     continue;
                 }

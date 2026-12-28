@@ -369,6 +369,7 @@ impl Position {
 pub struct Audio {
     worker_tx: SyncSender<SongCommand>,
     worker: Option<thread::JoinHandle<()>>,
+    preview_gain: Option<Arc<AtomicU32>>,
     position: Arc<Position>,
     wall_target: Arc<AtomicU32>,
     rate: f32,
@@ -575,11 +576,14 @@ impl Audio {
         let worker_position = Arc::clone(&position);
         let wall_target = Arc::new(AtomicU32::new(0));
         let beats = Arc::new(Mutex::new(Beats::default()));
+        let gain = safe_gain(settings.volume);
+        let preview_gain =
+            matches!(playback, Playback::Preview).then(|| Arc::new(AtomicU32::new(gain.to_bits())));
         let source = Source {
             pcm,
             cursor: offset,
-            looping: matches!(playback, Playback::Preview),
-            gain: safe_gain(settings.volume),
+            preview_gain: preview_gain.clone(),
+            gain,
             hz,
             dsp: WallDsp::new(),
             wall_target: Arc::clone(&wall_target),
@@ -609,6 +613,7 @@ impl Audio {
         Ok(Self {
             worker_tx,
             worker: Some(worker),
+            preview_gain,
             position,
             wall_target,
             rate,
@@ -624,6 +629,13 @@ impl Audio {
 
     pub fn route_name(&self) -> &str {
         &self.route_name
+    }
+
+    /// Coalesce slider events without reopening the device or seeking the clip.
+    pub fn set_preview_volume(&self, volume: f32) {
+        if let Some(target) = &self.preview_gain {
+            target.store(safe_gain(volume).to_bits(), Ordering::Relaxed);
+        }
     }
 
     /// Muffle music while the player is inside a wall. The change is applied to
@@ -739,7 +751,8 @@ struct Source {
     pcm: Arc<Vec<u8>>,
     /// Byte of the song after the last block.
     cursor: usize,
-    looping: bool,
+    /// Only looping previews accept live music volume changes.
+    preview_gain: Option<Arc<AtomicU32>>,
     gain: f32,
     /// Samples of the song that the output plays in a second.
     hz: u32,
@@ -755,21 +768,21 @@ impl Source {
     /// because the sounds of its last notes can still follow.
     fn fill(&mut self, out: &mut [f32]) {
         self.block.resize(out.len(), 0);
-        if self.looping {
+        if let Some(target) = &self.preview_gain {
             preview_buffer(&self.pcm, &mut self.cursor, &mut self.block);
-        } else {
-            let rest = self.pcm.get(self.cursor..).unwrap_or_default();
-            let bytes = rest.len().min(out.len() * size_of::<i16>());
-            let inside = self.wall_target.load(Ordering::Relaxed) != 0;
-            self.dsp
-                .process(&rest[..bytes], &mut self.block, inside, self.hz);
+            let next = f32::from_bits(target.load(Ordering::Relaxed));
+            preview_level(&self.block, out, self.gain, next);
+            self.gain = next;
+            return;
         }
+        let rest = self.pcm.get(self.cursor..).unwrap_or_default();
+        let bytes = rest.len().min(out.len() * size_of::<i16>());
+        let inside = self.wall_target.load(Ordering::Relaxed) != 0;
+        self.dsp
+            .process(&rest[..bytes], &mut self.block, inside, self.hz);
         // Windows limits the sum of all sounds, so nothing has to be cut off here.
         for (out, sample) in out.iter_mut().zip(&self.block) {
             *out = *sample as f32 * self.gain / 32768.;
-        }
-        if self.looping {
-            return;
         }
         // Hit sounds join after the filter, so a wall only muffles the music.
         if let Ok(mut beats) = self.beats.lock() {
@@ -779,6 +792,31 @@ impl Source {
         }
         self.cursor += out.len() * size_of::<i16>();
     }
+}
+
+/// Fade over one output block (10 ms) so the slider doesn't make clicks.
+fn preview_level(samples: &[i16], out: &mut [f32], start: f32, end: f32) {
+    let frames = out.len() / 2;
+    let step = (end - start) / frames.max(1) as f32;
+    for (i, (dst, src)) in out
+        .chunks_exact_mut(2)
+        .zip(samples.chunks_exact(2))
+        .enumerate()
+    {
+        let gain = (start + step * (i + 1) as f32) / 32768.;
+        dst[0] = src[0] as f32 * gain;
+        dst[1] = src[1] as f32 * gain;
+    }
+}
+
+#[test]
+fn preview_level_ramps_in_stereo_and_reaches_the_requested_volume() {
+    let mut out = [0.; 8];
+    let pcm = [16384; 8];
+    preview_level(&pcm, &mut out, 0., 1.);
+    assert_eq!(out, [0.125, 0.125, 0.25, 0.25, 0.375, 0.375, 0.5, 0.5]);
+    preview_level(&pcm, &mut out, 1., 0.);
+    assert_eq!(out, [0.375, 0.375, 0.25, 0.25, 0.125, 0.125, 0., 0.]);
 }
 
 fn song_worker(
@@ -1629,7 +1667,7 @@ mod tests {
             let mut source = Source {
                 pcm: Arc::new(pcm),
                 cursor: 480 * 4,
-                looping,
+                preview_gain: looping.then(|| Arc::new(AtomicU32::new(0.5f32.to_bits()))),
                 gain: 0.5,
                 hz,
                 dsp: WallDsp::new(),
