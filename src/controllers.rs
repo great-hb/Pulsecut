@@ -349,8 +349,8 @@ mod tests {
     }
     #[test]
     fn independent_hands_persist_and_missing_tracking_does_not_fall_back() -> Result<()> {
-        let path =
-            std::env::temp_dir().join(format!("pulsecut-control-test-{}.json", std::process::id()));
+        let dir = crate::online::Temporary::new();
+        let path = dir.join("controllers.json");
         let mut editor = Editor::new(path.clone());
         let grip = [None, Some(Pose::default())];
         // Defaults match Beat Saber: 1 cm in, 4.5 cm down, 10 cm ahead,
@@ -374,7 +374,6 @@ mod tests {
         assert!(!editor.changed());
         assert_eq!(Settings::load(&path)?, editor.draft);
         editor.edit(Edit::Save)?;
-        fs::remove_file(path)?;
         Ok(())
     }
     #[test]

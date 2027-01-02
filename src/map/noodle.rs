@@ -53,16 +53,12 @@ impl Rotation {
         if v == V::ZERO {
             return Self::default();
         }
-        // Mirror Unity's Z axis and compose Unity Euler angles in Z, X, Y order.
-        let (x, a) = (-v.0.to_radians() * 0.5).sin_cos();
-        let (y, b) = (-v.1.to_radians() * 0.5).sin_cos();
-        let (z, c) = (v.2.to_radians() * 0.5).sin_cos();
-        Self([
-            b * x * c + y * a * z,
-            y * a * c - b * x * z,
-            b * a * z - y * x * c,
-            b * a * c + y * x * z,
-        ])
+        // Mirror Unity's Z axis.
+        Self(super::euler_zxy(
+            (-v.0.to_radians() * 0.5).sin_cos(),
+            (-v.1.to_radians() * 0.5).sin_cos(),
+            (v.2.to_radians() * 0.5).sin_cos(),
+        ))
     }
     fn inv(self) -> Self {
         let [x, y, z, w] = self.0;
@@ -956,10 +952,9 @@ impl<'a> Loader<'a> {
                             Place | Near | Spin | Time => !path,
                             _ => true,
                         };
-                        let v = &d[key];
-                        if !used || v.is_null() && d.get(key).is_none() {
+                        let Some(v) = d.get(key).filter(|_| used) else {
                             continue;
-                        }
+                        };
                         let curve = Curve::parse(v, prop, &defs);
                         if !v.is_null() && curve.is_none() {
                             continue;
@@ -1030,14 +1025,7 @@ impl<'a> Loader<'a> {
             vec![]
         };
         let rgba = get(c, "color|_color");
-        let tint = (list(rgba).len() >= 3).then(|| {
-            [
-                num(&rgba[0], 1.),
-                num(&rgba[1], 1.),
-                num(&rgba[2], 1.),
-                num(&rgba[3], 1.),
-            ]
-        });
+        let tint = (list(rgba).len() >= 3).then(|| [0, 1, 2, 3].map(|i| num(&rgba[i], 1.)));
         if tint.is_none()
             && local.is_empty()
             && tracks.is_empty()
@@ -1070,7 +1058,7 @@ pub(super) struct Animation {
     lone: bool,
     data: Arc<Timeline>,
 }
-pub(super) struct Frame {
+struct Frame {
     tint: Option<[f32; 4]>,
     transform: Transform,
     absolute: Option<V>,
@@ -1579,10 +1567,9 @@ mod checks {
     #[test]
     fn arcs_move_with_their_own_track() {
         let chart = |custom: &str, events: &str| {
-            let text = format!(
+            chart_from_json(&format!(
                 r#"{{"colorNotes":[{{"b":4,"x":1}}],"sliders":[{{"b":4,"x":1,"tb":6,"tx":2,"mu":1,"tmu":1,"customData":{{{custom}}}}}],"customData":{{"customEvents":[{events}]}}}}"#
-            );
-            chart_needing(&text, "Noodle Extensions")
+            ))
         };
         let eye = V(0., 1.6, 0.);
         let motion = |c: &Chart, t: f32| {

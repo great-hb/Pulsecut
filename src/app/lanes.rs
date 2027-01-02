@@ -83,11 +83,7 @@ impl App {
     }
     pub(super) fn draw_lanes(&mut self, dt: f32) {
         let editing = self.editing_practice();
-        let Some((target, rate, _)) = self.practice_plan() else {
-            self.lanes = None;
-            return;
-        };
-        let Some(c) = self.chart.as_mut() else {
+        let (Some((target, rate, _)), Some(c)) = (self.practice_plan(), self.chart.as_mut()) else {
             self.lanes = None;
             return;
         };
@@ -145,7 +141,7 @@ impl App {
                 if z < -24. {
                     break;
                 }
-                if z <= start && (z - start).abs() > 0.05 {
+                if start - z > 0.05 {
                     line(d, z, 0.01 - z * 0.006, [0.16, 0.34, 0.48, 0.8]);
                 }
             }

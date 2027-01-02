@@ -1,5 +1,3 @@
-#![cfg(target_os = "windows")]
-
 //! Small, dynamically loaded OpenXR + WGL backend.
 //!
 //! The module intentionally owns the OpenXR session and submits one OpenGL
@@ -8,18 +6,23 @@
 
 mod devices;
 mod floor;
-use crate::draw::msaa::Destination;
+use crate::draw::msaa::{
+    Destination, Gl, GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT, GL_DEPTH_COMPONENT24,
+    GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE, GL_RENDERBUFFER, GL_RGBA8, GL_SRGB8_ALPHA8,
+};
 use crate::math::{Pose, V};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use floor::Floor;
-use std::ffi::{c_char, c_void, CStr, CString, OsStr};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::mem::transmute_copy;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 use winapi::shared::minwindef::HMODULE;
 use winapi::shared::windef::{HDC, HGLRC};
-use winapi::um::libloaderapi::{FreeLibrary, GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use winapi::um::wingdi::{wglGetCurrentContext, wglGetCurrentDC, wglGetProcAddress};
+use winapi::um::libloaderapi::{FreeLibrary, GetProcAddress, LoadLibraryW};
+use winapi::um::wingdi::{wglGetCurrentContext, wglGetCurrentDC};
 
 type Handle = *mut c_void;
 type Path = u64;
@@ -40,6 +43,7 @@ const XR_TYPE_SESSION_BEGIN_INFO: i32 = 10;
 const XR_TYPE_VIEW_STATE: i32 = 11;
 const XR_TYPE_FRAME_END_INFO: i32 = 12;
 const XR_TYPE_EVENT_DATA_BUFFER: i32 = 16;
+const XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING: i32 = 17;
 const XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: i32 = 18;
 const XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: i32 = 40;
 const XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED: i32 = 52;
@@ -112,14 +116,13 @@ const TOUCH_PROFILE_PATHS: [&str; 8] = [
     "/interaction_profiles/meta/touch_controller_plus",
 ];
 
-const GL_FRAMEBUFFER: u32 = 0x8D40;
-const GL_RENDERBUFFER: u32 = 0x8D41;
-const GL_RENDERBUFFER_BINDING: u32 = 0x8CA7;
-const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
-const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
-const GL_DEPTH_COMPONENT24: u32 = 0x81A6;
 const GL_TEXTURE_2D: u32 = 0x0DE1;
-const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+
+#[link(name = "opengl32")]
+extern "system" {
+    fn glFlush();
+    fn glViewport(x: i32, y: i32, width: i32, height: i32);
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -316,12 +319,6 @@ struct XrEventDataReferenceSpaceChangePending {
     change_time: i64,
     pose_valid: u32,
     pose_in_previous_space: XrPosef,
-}
-#[repr(C)]
-struct XrEventDataInteractionProfileChanged {
-    ty: i32,
-    next: *const c_void,
-    session: Handle,
 }
 #[repr(C)]
 struct XrInteractionProfileState {
@@ -655,21 +652,6 @@ type StopHapticFeedback =
     unsafe extern "system" fn(Handle, *const XrHapticActionInfo) -> ResultCode;
 type LocateSpace =
     unsafe extern "system" fn(Handle, Handle, i64, *mut XrSpaceLocation) -> ResultCode;
-type DestroyActionSet = unsafe extern "system" fn(Handle) -> ResultCode;
-
-type GlGetIntegerv = unsafe extern "system" fn(u32, *mut i32);
-type GlBindFramebuffer = unsafe extern "system" fn(u32, u32);
-type GlGenFramebuffers = unsafe extern "system" fn(i32, *mut u32);
-type GlDeleteFramebuffers = unsafe extern "system" fn(i32, *const u32);
-type GlFramebufferTexture2D = unsafe extern "system" fn(u32, u32, u32, u32, i32);
-type GlCheckFramebufferStatus = unsafe extern "system" fn(u32) -> u32;
-type GlGenRenderbuffers = unsafe extern "system" fn(i32, *mut u32);
-type GlBindRenderbuffer = unsafe extern "system" fn(u32, u32);
-type GlRenderbufferStorage = unsafe extern "system" fn(u32, u32, i32, i32);
-type GlFramebufferRenderbuffer = unsafe extern "system" fn(u32, u32, u32, u32);
-type GlDeleteRenderbuffers = unsafe extern "system" fn(i32, *const u32);
-type GlViewport = unsafe extern "system" fn(i32, i32, i32, i32);
-type GlFlush = unsafe extern "system" fn();
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Buttons {
@@ -683,6 +665,7 @@ pub struct Buttons {
     pub y: f32,
 }
 
+#[derive(Default)]
 struct Actions {
     set: Handle,
     aim: Handle,
@@ -692,57 +675,21 @@ struct Actions {
     back: Handle,
     stick: Handle,
     haptic: Handle,
-    left: Path,
-    right: Path,
+    hands: [Path; 2],
     spaces: [Handle; 2],
     grip_spaces: [Handle; 2],
 }
-impl Default for Actions {
-    fn default() -> Self {
-        Self {
-            set: null_mut(),
-            aim: null_mut(),
-            grip: null_mut(),
-            select: null_mut(),
-            trigger: null_mut(),
-            back: null_mut(),
-            stick: null_mut(),
-            haptic: null_mut(),
-            left: 0,
-            right: 0,
-            spaces: [null_mut(); 2],
-            grip_spaces: [null_mut(); 2],
-        }
-    }
-}
+
 struct Swapchain {
     handle: Handle,
     images: Vec<XrSwapchainImageOpenGLKHR>,
-    width: u32,
-    height: u32,
+    width: i32,
+    height: i32,
     srgb: bool,
     // Images already attached and found framebuffer-complete. Attachments
     // never change afterwards, so later frames skip the status query, which
     // waits for the driver to process all queued commands.
     complete: Vec<bool>,
-}
-
-struct Gl {
-    get_integer: GlGetIntegerv,
-    bind_framebuffer: GlBindFramebuffer,
-    gen_framebuffers: GlGenFramebuffers,
-    delete_framebuffers: GlDeleteFramebuffers,
-    framebuffer_texture_2d: GlFramebufferTexture2D,
-    check_framebuffer: GlCheckFramebufferStatus,
-    gen_renderbuffers: GlGenRenderbuffers,
-    bind_renderbuffer: GlBindRenderbuffer,
-    renderbuffer_storage: GlRenderbufferStorage,
-    framebuffer_renderbuffer: GlFramebufferRenderbuffer,
-    delete_renderbuffers: GlDeleteRenderbuffers,
-    viewport: GlViewport,
-    flush: GlFlush,
-    framebuffer: u32,
-    depth: [u32; 2],
 }
 
 // Hold both eye images through rendering, including early error returns.
@@ -773,13 +720,15 @@ impl Drop for ReadyEye {
     }
 }
 
+#[derive(Default)]
 pub struct Xr {
     pub device: Device,
+    /// Whether each hand holds an Oculus or Meta Touch controller.
+    pub touch_hands: [bool; 2],
     loader: HMODULE,
     gipa: Option<GetInstanceProcAddr>,
     instance: Handle,
-    procs:
-        std::cell::RefCell<std::collections::HashMap<&'static [u8], unsafe extern "system" fn()>>,
+    procs: RefCell<HashMap<&'static CStr, unsafe extern "system" fn()>>,
     system_id: u64,
     session: Handle,
     stage: Handle,
@@ -788,37 +737,18 @@ pub struct Xr {
     head: Handle,
     actions: Actions,
     touch_profiles: Vec<Path>,
-    active_touch_hands: [bool; 2],
     profiles_dirty: bool,
     swapchains: Vec<Swapchain>,
     gl: Option<Gl>,
+    framebuffer: u32,
+    depth: [u32; 2],
     session_running: bool,
     exit_requested: bool,
 }
 
 impl Xr {
     pub fn new() -> Result<Self> {
-        let mut xr = Self {
-            device: Device::default(),
-            loader: null_mut(),
-            gipa: None,
-            procs: Default::default(),
-            instance: null_mut(),
-            system_id: 0,
-            session: null_mut(),
-            stage: null_mut(),
-            local: null_mut(),
-            floor: Floor::default(),
-            head: null_mut(),
-            actions: Actions::default(),
-            touch_profiles: Vec::new(),
-            active_touch_hands: [false; 2],
-            profiles_dirty: true,
-            swapchains: Vec::new(),
-            gl: None,
-            session_running: false,
-            exit_requested: false,
-        };
+        let mut xr = Self::default();
         xr.initialize().context("initializing OpenXR")?;
         Ok(xr)
     }
@@ -837,36 +767,22 @@ impl Xr {
         if self.loader.is_null() {
             bail!("could not load OpenXR loader from {:?}", loader_path);
         }
-        let raw = unsafe {
-            GetProcAddress(
-                self.loader,
-                b"xrGetInstanceProcAddr\0".as_ptr() as *const c_char,
-            )
-        };
+        let raw = unsafe { GetProcAddress(self.loader, c"xrGetInstanceProcAddr".as_ptr()) };
         if raw.is_null() {
             bail!("OpenXR loader has no xrGetInstanceProcAddr export");
         }
         self.gipa = Some(unsafe { transmute_copy(&raw) });
 
-        let enumerate: EnumExtensions =
-            unsafe { self.load_global(b"xrEnumerateInstanceExtensionProperties\0")? };
-        let mut count = 0;
-        check(
-            unsafe { enumerate(null(), 0, &mut count, null_mut()) },
-            "xrEnumerateInstanceExtensionProperties(count)",
-        )?;
-        let mut extensions = vec![
+        let list: EnumExtensions = unsafe { self.load(c"xrEnumerateInstanceExtensionProperties")? };
+        let extensions = enumerate(
+            "xrEnumerateInstanceExtensionProperties",
             XrExtensionProperties {
                 ty: XR_TYPE_EXTENSION_PROPERTIES,
                 next: null_mut(),
                 extension_name: [0; 128],
-                extension_version: 0
-            };
-            count as usize
-        ];
-        check(
-            unsafe { enumerate(null(), count, &mut count, extensions.as_mut_ptr()) },
-            "xrEnumerateInstanceExtensionProperties",
+                extension_version: 0,
+            },
+            |len, count, items| unsafe { list(null(), len, count, items) },
         )?;
         let supports = |name: &CStr| {
             extensions
@@ -877,7 +793,7 @@ impl Xr {
             bail!("OpenXR runtime does not advertise XR_KHR_opengl_enable");
         }
 
-        let create: CreateInstance = unsafe { self.load_global(b"xrCreateInstance\0")? };
+        let create: CreateInstance = unsafe { self.load(c"xrCreateInstance")? };
         let mut app = XrApplicationInfo {
             application_name: [0; 128],
             application_version: 1,
@@ -915,7 +831,7 @@ impl Xr {
             "xrCreateInstance",
         )?;
 
-        let get_system: GetSystem = unsafe { self.load(b"xrGetSystem\0")? };
+        let get_system: GetSystem = unsafe { self.load(c"xrGetSystem")? };
         let si = XrSystemGetInfo {
             ty: XR_TYPE_SYSTEM_GET_INFO,
             next: null(),
@@ -927,7 +843,7 @@ impl Xr {
         )?;
         self.device = self.query_device();
         let get_reqs: GetOpenGLRequirements =
-            unsafe { self.load(b"xrGetOpenGLGraphicsRequirementsKHR\0")? };
+            unsafe { self.load(c"xrGetOpenGLGraphicsRequirementsKHR")? };
         let mut reqs = XrGraphicsRequirementsOpenGLKHR {
             ty: XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR,
             next: null_mut(),
@@ -938,25 +854,11 @@ impl Xr {
             unsafe { get_reqs(self.instance, self.system_id, &mut reqs) },
             "xrGetOpenGLGraphicsRequirementsKHR",
         )?;
-        let hdc = unsafe { wglGetCurrentDC() };
-        let glrc = unsafe { wglGetCurrentContext() };
-        if hdc.is_null() || glrc.is_null() {
-            bail!("Xr::new requires a current WGL context");
-        }
-        let opengl_name: Vec<u16> = OsStr::new("opengl32.dll")
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        let opengl_module = unsafe { GetModuleHandleW(opengl_name.as_ptr()) };
-        if opengl_module.is_null() {
-            bail!("opengl32.dll is not loaded despite the current WGL context");
-        }
-        self.gl = Some(unsafe { load_gl(opengl_module)? });
         let binding = XrGraphicsBindingOpenGLWin32KHR {
             ty: XR_TYPE_GRAPHICS_BINDING_OPENGL_WIN32_KHR,
             next: null(),
-            hdc,
-            glrc,
+            hdc: unsafe { wglGetCurrentDC() },
+            glrc: unsafe { wglGetCurrentContext() },
         };
         let sci = XrSessionCreateInfo {
             ty: XR_TYPE_SESSION_CREATE_INFO,
@@ -964,7 +866,7 @@ impl Xr {
             create_flags: 0,
             system_id: self.system_id,
         };
-        let create_session: CreateSession = unsafe { self.load(b"xrCreateSession\0")? };
+        let create_session: CreateSession = unsafe { self.load(c"xrCreateSession")? };
         check(
             unsafe { create_session(self.instance, &sci, &mut self.session) },
             "xrCreateSession",
@@ -976,125 +878,79 @@ impl Xr {
         Ok(())
     }
 
-    unsafe fn load_global<T: Copy>(&self, name: &'static [u8]) -> Result<T> {
-        let gipa = self
-            .gipa
-            .ok_or_else(|| anyhow!("OpenXR loader not initialized"))?;
-        let mut out: VoidFn = None;
-        check(
-            gipa(null_mut(), name.as_ptr() as *const c_char, &mut out),
-            "xrGetInstanceProcAddr(global)",
-        )?;
-        let out = out.ok_or_else(|| {
-            anyhow!(
-                "OpenXR function {} is unavailable",
-                CStr::from_bytes_with_nul_unchecked(name).to_string_lossy()
-            )
-        })?;
-        Ok(transmute_copy(&out))
-    }
-
-    unsafe fn load<T: Copy>(&self, name: &'static [u8]) -> Result<T> {
+    unsafe fn load<T: Copy>(&self, name: &'static CStr) -> Result<T> {
         if let Some(addr) = self.procs.borrow().get(name) {
             return Ok(transmute_copy(addr));
         }
-        let gipa = self
-            .gipa
-            .ok_or_else(|| anyhow!("OpenXR loader not initialized"))?;
+        let gipa = self.gipa.context("OpenXR loader not initialized")?;
         let mut out: VoidFn = None;
         check(
-            gipa(self.instance, name.as_ptr() as *const c_char, &mut out),
+            gipa(self.instance, name.as_ptr(), &mut out),
             "xrGetInstanceProcAddr",
         )?;
-        let out = out.ok_or_else(|| {
-            anyhow!(
-                "OpenXR function {} is unavailable",
-                CStr::from_bytes_with_nul_unchecked(name).to_string_lossy()
-            )
+        let out = out.with_context(|| {
+            format!("OpenXR function {} is unavailable", name.to_string_lossy())
         })?;
         self.procs.borrow_mut().insert(name, out);
         Ok(transmute_copy(&out))
     }
 
     fn create_spaces(&mut self, floor_supported: bool) -> Result<()> {
-        let create: CreateReferenceSpace = unsafe { self.load(b"xrCreateReferenceSpace\0")? };
-        let identity = XrPosef {
-            orientation: XrQuaternionf {
-                x: 0.,
-                y: 0.,
-                z: 0.,
-                w: 1.,
-            },
-            position: XrVector3f::default(),
-        };
-        let mut stage_info = XrReferenceSpaceCreateInfo {
+        let create: CreateReferenceSpace = unsafe { self.load(c"xrCreateReferenceSpace")? };
+        let mut info = XrReferenceSpaceCreateInfo {
             ty: XR_TYPE_REFERENCE_SPACE_CREATE_INFO,
             next: null(),
             reference_space_type: XR_REFERENCE_SPACE_TYPE_STAGE,
-            pose_in_reference_space: identity,
+            pose_in_reference_space: identity_pose(),
         };
-        let mut result = unsafe { create(self.session, &stage_info, &mut self.stage) };
+        let mut result = unsafe { create(self.session, &info, &mut self.stage) };
         if result < 0 && floor_supported {
-            stage_info.reference_space_type = XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT;
-            result = unsafe { create(self.session, &stage_info, &mut self.stage) };
+            info.reference_space_type = XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT;
+            result = unsafe { create(self.session, &info, &mut self.stage) };
         }
         if result < 0 {
-            stage_info.reference_space_type = XR_REFERENCE_SPACE_TYPE_LOCAL;
-            stage_info.pose_in_reference_space.position.y = -1.65;
-            result = unsafe { create(self.session, &stage_info, &mut self.stage) };
+            info.reference_space_type = XR_REFERENCE_SPACE_TYPE_LOCAL;
+            info.pose_in_reference_space.position.y = -1.65;
+            result = unsafe { create(self.session, &info, &mut self.stage) };
         }
         check(result, "xrCreateReferenceSpace(STAGE/LOCAL_FLOOR/LOCAL)")?;
-        self.floor.space = stage_info.reference_space_type;
+        self.floor.space = info.reference_space_type;
+        info.pose_in_reference_space = identity_pose();
         // A second, world-locked origin can reveal a floor jump across sleep.
         // It has no independent information if we're already using LOCAL.
         if self.floor.space != XR_REFERENCE_SPACE_TYPE_LOCAL {
-            let local_info = XrReferenceSpaceCreateInfo {
-                reference_space_type: XR_REFERENCE_SPACE_TYPE_LOCAL,
-                pose_in_reference_space: identity,
-                ..stage_info
-            };
+            info.reference_space_type = XR_REFERENCE_SPACE_TYPE_LOCAL;
             let mut local = null_mut();
-            if unsafe { create(self.session, &local_info, &mut local) } >= 0 {
+            if unsafe { create(self.session, &info, &mut local) } >= 0 {
                 self.local = local;
             }
         }
+        info.reference_space_type = XR_REFERENCE_SPACE_TYPE_VIEW;
         check(
-            unsafe {
-                create(
-                    self.session,
-                    &XrReferenceSpaceCreateInfo {
-                        reference_space_type: XR_REFERENCE_SPACE_TYPE_VIEW,
-                        pose_in_reference_space: identity,
-                        ..stage_info
-                    },
-                    &mut self.head,
-                )
-            },
+            unsafe { create(self.session, &info, &mut self.head) },
             "xrCreateReferenceSpace(VIEW)",
-        )?;
-        Ok(())
+        )
     }
 
     fn create_actions(&mut self) -> Result<()> {
-        let string_to_path: StringToPath = unsafe { self.load(b"xrStringToPath\0")? };
-        let to_path = |this: &Self, text: &str| -> Result<Path> {
-            let c = CString::new(text)?;
+        let instance = self.instance;
+        let string_to_path: StringToPath = unsafe { self.load(c"xrStringToPath")? };
+        let to_path = |text: &str| -> Result<Path> {
+            let text = CString::new(text)?;
             let mut path = 0;
             check(
-                unsafe { string_to_path(this.instance, c.as_ptr(), &mut path) },
+                unsafe { string_to_path(instance, text.as_ptr(), &mut path) },
                 "xrStringToPath",
             )?;
             Ok(path)
         };
-        self.actions.left = to_path(self, "/user/hand/left")?;
-        self.actions.right = to_path(self, "/user/hand/right")?;
+        let hands = [to_path("/user/hand/left")?, to_path("/user/hand/right")?];
+        self.actions.hands = hands;
         self.touch_profiles = TOUCH_PROFILE_PATHS
             .iter()
-            .map(|profile| to_path(self, profile))
-            .collect::<Result<Vec<_>>>()?;
-        let hands = [self.actions.left, self.actions.right];
-        let create_set: CreateActionSet = unsafe { self.load(b"xrCreateActionSet\0")? };
-        let create_action: CreateAction = unsafe { self.load(b"xrCreateAction\0")? };
+            .map(|profile| to_path(profile))
+            .collect::<Result<_>>()?;
+        let create_set: CreateActionSet = unsafe { self.load(c"xrCreateActionSet")? };
         let mut set_info = XrActionSetCreateInfo {
             ty: XR_TYPE_ACTION_SET_CREATE_INFO,
             next: null(),
@@ -1105,181 +961,123 @@ impl Xr {
         copy_cstr(&mut set_info.action_set_name, "pulsecut_gameplay");
         copy_cstr(&mut set_info.localized_action_set_name, "Pulsecut Gameplay");
         check(
-            unsafe { create_set(self.instance, &set_info, &mut self.actions.set) },
+            unsafe { create_set(instance, &set_info, &mut self.actions.set) },
             "xrCreateActionSet",
         )?;
 
-        self.actions.aim = self.make_action(
-            &create_action,
-            "aim_pose",
-            "Aim Pose",
-            XR_ACTION_TYPE_POSE_INPUT,
-            &hands,
-        )?;
-        self.actions.grip = self.make_action(
-            &create_action,
-            "grip_pose",
-            "Grip Pose",
-            XR_ACTION_TYPE_POSE_INPUT,
-            &hands,
-        )?;
-        self.actions.select = self.make_action(
-            &create_action,
-            "select",
-            "Select",
-            XR_ACTION_TYPE_BOOLEAN_INPUT,
-            &hands,
-        )?;
-        self.actions.trigger = self.make_action(
-            &create_action,
-            "trigger_value",
-            "Trigger",
-            XR_ACTION_TYPE_FLOAT_INPUT,
-            &hands,
-        )?;
-        self.actions.back = self.make_action(
-            &create_action,
-            "back",
-            "Back",
-            XR_ACTION_TYPE_BOOLEAN_INPUT,
-            &hands,
-        )?;
-        self.actions.stick = self.make_action(
-            &create_action,
-            "thumbstick",
-            "Thumbstick",
-            XR_ACTION_TYPE_VECTOR2F_INPUT,
-            &hands,
-        )?;
-        // Haptics are optional at runtime; retain the rest of the input setup
-        // if a runtime cannot create this output action.
+        self.actions.aim = self.make_action("aim_pose", "Aim Pose", XR_ACTION_TYPE_POSE_INPUT)?;
+        self.actions.grip =
+            self.make_action("grip_pose", "Grip Pose", XR_ACTION_TYPE_POSE_INPUT)?;
+        self.actions.select = self.make_action("select", "Select", XR_ACTION_TYPE_BOOLEAN_INPUT)?;
+        self.actions.trigger =
+            self.make_action("trigger_value", "Trigger", XR_ACTION_TYPE_FLOAT_INPUT)?;
+        self.actions.back = self.make_action("back", "Back", XR_ACTION_TYPE_BOOLEAN_INPUT)?;
+        self.actions.stick =
+            self.make_action("thumbstick", "Thumbstick", XR_ACTION_TYPE_VECTOR2F_INPUT)?;
+        // The rest of the input works without vibration, so a runtime may refuse it.
         self.actions.haptic = self
             .make_action(
-                &create_action,
                 "hand_haptics",
                 "Hand Haptics",
                 XR_ACTION_TYPE_VIBRATION_OUTPUT,
-                &hands,
             )
             .unwrap_or(null_mut());
 
-        let mut bindings = Vec::with_capacity(12);
-        let binding_path = |s: &str| to_path(self, s);
-        for suffix in ["left", "right"] {
-            bindings.push(XrActionSuggestedBinding {
-                action: self.actions.grip,
-                binding: binding_path(&format!("/user/hand/{suffix}/input/grip/pose"))?,
-            });
-            bindings.push(XrActionSuggestedBinding {
-                action: self.actions.aim,
-                binding: binding_path(&format!("/user/hand/{suffix}/input/aim/pose"))?,
-            });
-            bindings.push(XrActionSuggestedBinding {
-                action: self.actions.trigger,
-                binding: binding_path(&format!("/user/hand/{suffix}/input/trigger/value"))?,
-            });
-            bindings.push(XrActionSuggestedBinding {
-                action: self.actions.stick,
-                binding: binding_path(&format!("/user/hand/{suffix}/input/thumbstick"))?,
-            });
-            if !self.actions.haptic.is_null() {
-                bindings.push(XrActionSuggestedBinding {
-                    action: self.actions.haptic,
-                    binding: binding_path(&format!("/user/hand/{suffix}/output/haptic"))?,
-                });
-            }
-        }
-        bindings.push(XrActionSuggestedBinding {
-            action: self.actions.back,
-            binding: binding_path("/user/hand/left/input/menu/click")?,
-        });
-        bindings.push(XrActionSuggestedBinding {
-            action: self.actions.back,
-            binding: binding_path("/user/hand/right/input/b/click")?,
-        });
+        let Actions {
+            aim,
+            grip,
+            select,
+            trigger,
+            back,
+            stick,
+            haptic,
+            ..
+        } = self.actions;
+        let bind = |inputs: &[(Handle, &str)]| -> Result<Vec<XrActionSuggestedBinding>> {
+            let known = inputs.iter().filter(|(action, _)| !action.is_null());
+            known
+                .map(|&(action, input)| {
+                    let binding = to_path(&format!("/user/hand/{input}"))?;
+                    Ok(XrActionSuggestedBinding { action, binding })
+                })
+                .collect()
+        };
+        let touch = bind(&[
+            (grip, "left/input/grip/pose"),
+            (aim, "left/input/aim/pose"),
+            (trigger, "left/input/trigger/value"),
+            (stick, "left/input/thumbstick"),
+            (haptic, "left/output/haptic"),
+            (grip, "right/input/grip/pose"),
+            (aim, "right/input/aim/pose"),
+            (trigger, "right/input/trigger/value"),
+            (stick, "right/input/thumbstick"),
+            (haptic, "right/output/haptic"),
+            (back, "left/input/menu/click"),
+            (back, "right/input/b/click"),
+        ])?;
+        let simple = bind(&[
+            (aim, "left/input/aim/pose"),
+            (aim, "right/input/aim/pose"),
+            (grip, "left/input/grip/pose"),
+            (grip, "right/input/grip/pose"),
+            (select, "left/input/select/click"),
+            (select, "right/input/select/click"),
+            (back, "left/input/menu/click"),
+            (haptic, "left/output/haptic"),
+            (haptic, "right/output/haptic"),
+        ])?;
         let suggest: SuggestBindings =
-            unsafe { self.load(b"xrSuggestInteractionProfileBindings\0")? };
+            unsafe { self.load(c"xrSuggestInteractionProfileBindings")? };
+        let simple_controller = to_path("/interaction_profiles/khr/simple_controller")?;
+        let profiles = self.touch_profiles.iter().map(|&profile| (profile, &touch));
         let mut accepted = false;
-        for profile in TOUCH_PROFILE_PATHS.iter().copied().chain(std::iter::once(
-            "/interaction_profiles/khr/simple_controller",
-        )) {
-            let profile_path = binding_path(profile)?;
-            let mut profile_bindings = bindings.clone();
-            if profile.ends_with("simple_controller") {
-                profile_bindings.clear();
-                for (action, path_text) in [
-                    (self.actions.aim, "/user/hand/left/input/aim/pose"),
-                    (self.actions.aim, "/user/hand/right/input/aim/pose"),
-                    (self.actions.grip, "/user/hand/left/input/grip/pose"),
-                    (self.actions.grip, "/user/hand/right/input/grip/pose"),
-                    (self.actions.select, "/user/hand/left/input/select/click"),
-                    (self.actions.select, "/user/hand/right/input/select/click"),
-                    (self.actions.back, "/user/hand/left/input/menu/click"),
-                ] {
-                    profile_bindings.push(XrActionSuggestedBinding {
-                        action,
-                        binding: binding_path(path_text)?,
-                    });
-                }
-                if !self.actions.haptic.is_null() {
-                    for suffix in ["left", "right"] {
-                        profile_bindings.push(XrActionSuggestedBinding {
-                            action: self.actions.haptic,
-                            binding: binding_path(&format!("/user/hand/{suffix}/output/haptic"))?,
-                        });
-                    }
-                }
-            }
-            let info = XrInteractionProfileSuggestedBinding {
-                ty: XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING,
-                next: null(),
-                interaction_profile: profile_path,
-                count_suggested_bindings: profile_bindings.len() as u32,
-                suggested_bindings: profile_bindings.as_ptr(),
+        for (profile, bindings) in profiles.chain([(simple_controller, &simple)]) {
+            let suggest = |bindings: &[XrActionSuggestedBinding]| {
+                let info = XrInteractionProfileSuggestedBinding {
+                    ty: XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING,
+                    next: null(),
+                    interaction_profile: profile,
+                    count_suggested_bindings: bindings.len() as u32,
+                    suggested_bindings: bindings.as_ptr(),
+                };
+                unsafe { suggest(instance, &info) >= 0 }
             };
-            if unsafe { suggest(self.instance, &info) } >= 0 {
-                accepted = true;
-            } else if !self.actions.haptic.is_null() {
+            accepted |= suggest(bindings) || {
                 // Some runtimes reject a profile when they lack its output
                 // binding. Retry the same input profile without haptics.
-                profile_bindings.retain(|binding| binding.action != self.actions.haptic);
-                let fallback = XrInteractionProfileSuggestedBinding {
-                    count_suggested_bindings: profile_bindings.len() as u32,
-                    suggested_bindings: profile_bindings.as_ptr(),
-                    ..info
-                };
-                if unsafe { suggest(self.instance, &fallback) } >= 0 {
-                    accepted = true;
-                }
-            }
+                let mut inputs = bindings.clone();
+                inputs.retain(|binding| binding.action != haptic);
+                inputs.len() < bindings.len() && suggest(&inputs)
+            };
         }
         if !accepted {
             bail!("OpenXR runtime rejected Oculus Touch and simple-controller bindings");
         }
 
-        let create_space: CreateActionSpace = unsafe { self.load(b"xrCreateActionSpace\0")? };
-        for i in 0..2 {
+        let create_space: CreateActionSpace = unsafe { self.load(c"xrCreateActionSpace")? };
+        for (i, hand) in hands.into_iter().enumerate() {
             let info = XrActionSpaceCreateInfo {
                 ty: XR_TYPE_ACTION_SPACE_CREATE_INFO,
                 next: null(),
-                action: self.actions.aim,
-                subaction_path: hands[i],
+                action: aim,
+                subaction_path: hand,
                 pose_in_action_space: identity_pose(),
             };
             check(
                 unsafe { create_space(self.session, &info, &mut self.actions.spaces[i]) },
                 "xrCreateActionSpace(aim)",
             )?;
-            let grip_info = XrActionSpaceCreateInfo {
-                action: self.actions.grip,
+            let info = XrActionSpaceCreateInfo {
+                action: grip,
                 ..info
             };
             check(
-                unsafe { create_space(self.session, &grip_info, &mut self.actions.grip_spaces[i]) },
+                unsafe { create_space(self.session, &info, &mut self.actions.grip_spaces[i]) },
                 "xrCreateActionSpace(grip)",
             )?;
         }
-        let attach: AttachActionSets = unsafe { self.load(b"xrAttachSessionActionSets\0")? };
+        let attach: AttachActionSets = unsafe { self.load(c"xrAttachSessionActionSets")? };
         let info = XrSessionActionSetsAttachInfo {
             ty: XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO,
             next: null(),
@@ -1290,17 +1088,13 @@ impl Xr {
             unsafe { attach(self.session, &info) },
             "xrAttachSessionActionSets",
         )?;
+        self.profiles_dirty = true;
         Ok(())
     }
 
-    fn make_action(
-        &self,
-        create: &CreateAction,
-        name: &str,
-        localized: &str,
-        action_type: i32,
-        hands: &[Path; 2],
-    ) -> Result<Handle> {
+    fn make_action(&self, name: &str, localized: &str, action_type: i32) -> Result<Handle> {
+        let create: CreateAction = unsafe { self.load(c"xrCreateAction")? };
+        let hands = &self.actions.hands;
         let mut info = XrActionCreateInfo {
             ty: XR_TYPE_ACTION_CREATE_INFO,
             next: null(),
@@ -1321,84 +1115,55 @@ impl Xr {
     }
 
     fn create_swapchains(&mut self) -> Result<()> {
-        let enum_views: EnumerateViewConfigViews =
-            unsafe { self.load(b"xrEnumerateViewConfigurationViews\0")? };
+        let list_views: EnumerateViewConfigViews =
+            unsafe { self.load(c"xrEnumerateViewConfigurationViews")? };
+        let mut views = [XrViewConfigurationView {
+            ty: XR_TYPE_VIEW_CONFIGURATION_VIEW,
+            next: null_mut(),
+            recommended_image_rect_width: 0,
+            max_image_rect_width: 0,
+            recommended_image_rect_height: 0,
+            max_image_rect_height: 0,
+            recommended_swapchain_sample_count: 1,
+            max_swapchain_sample_count: 1,
+        }; 2];
         let mut count = 0;
         check(
             unsafe {
-                enum_views(
+                list_views(
                     self.instance,
                     self.system_id,
                     XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
-                    0,
-                    &mut count,
-                    null_mut(),
-                )
-            },
-            "xrEnumerateViewConfigurationViews(count)",
-        )?;
-        if count < 2 {
-            bail!("OpenXR runtime reported fewer than two stereo views");
-        }
-        let mut views = vec![
-            XrViewConfigurationView {
-                ty: XR_TYPE_VIEW_CONFIGURATION_VIEW,
-                next: null_mut(),
-                recommended_image_rect_width: 0,
-                max_image_rect_width: 0,
-                recommended_image_rect_height: 0,
-                max_image_rect_height: 0,
-                recommended_swapchain_sample_count: 1,
-                max_swapchain_sample_count: 1
-            };
-            count as usize
-        ];
-        check(
-            unsafe {
-                enum_views(
-                    self.instance,
-                    self.system_id,
-                    XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
-                    count,
+                    views.len() as u32,
                     &mut count,
                     views.as_mut_ptr(),
                 )
             },
             "xrEnumerateViewConfigurationViews",
         )?;
-        let enum_formats: EnumerateSwapchainFormats =
-            unsafe { self.load(b"xrEnumerateSwapchainFormats\0")? };
-        let mut format_count = 0;
-        check(
-            unsafe { enum_formats(self.session, 0, &mut format_count, null_mut()) },
-            "xrEnumerateSwapchainFormats(count)",
-        )?;
-        let mut formats = vec![0i64; format_count as usize];
-        check(
-            unsafe {
-                enum_formats(
-                    self.session,
-                    format_count,
-                    &mut format_count,
-                    formats.as_mut_ptr(),
-                )
-            },
+        let list_formats: EnumerateSwapchainFormats =
+            unsafe { self.load(c"xrEnumerateSwapchainFormats")? };
+        let formats = enumerate(
             "xrEnumerateSwapchainFormats",
+            0,
+            |len, count, items| unsafe { list_formats(self.session, len, count, items) },
         )?;
-        let format = [0x8C43i64, 0x8058i64]
+        let srgb = i64::from(GL_SRGB8_ALPHA8);
+        let format = [srgb, i64::from(GL_RGBA8)]
             .into_iter()
-            .find(|f| formats.contains(f))
-            .ok_or_else(|| anyhow!("runtime offers neither GL_SRGB8_ALPHA8 nor GL_RGBA8"))?;
-        let create: CreateSwapchain = unsafe { self.load(b"xrCreateSwapchain\0")? };
-        let enumerate: EnumerateSwapchainImages =
-            unsafe { self.load(b"xrEnumerateSwapchainImages\0")? };
-        for view in views.iter().take(2) {
+            .find(|format| formats.contains(format))
+            .context("runtime offers neither GL_SRGB8_ALPHA8 nor GL_RGBA8")?;
+        let create: CreateSwapchain = unsafe { self.load(c"xrCreateSwapchain")? };
+        let list_images: EnumerateSwapchainImages =
+            unsafe { self.load(c"xrEnumerateSwapchainImages")? };
+        for view in views {
             let width = view.recommended_image_rect_width;
             let height = view.recommended_image_rect_height;
-            if width == 0 || height == 0 {
-                bail!("OpenXR reported a zero-sized eye image");
-            }
-            let ci = XrSwapchainCreateInfo {
+            ensure!(
+                width > 0 && height > 0,
+                "OpenXR reported a zero-sized eye image"
+            );
+            let info = XrSwapchainCreateInfo {
                 ty: XR_TYPE_SWAPCHAIN_CREATE_INFO,
                 next: null(),
                 create_flags: 0,
@@ -1412,129 +1177,83 @@ impl Xr {
                 array_size: 1,
                 mip_count: 1,
             };
-            let mut swapchain = null_mut();
+            let mut handle = null_mut();
             check(
-                unsafe { create(self.session, &ci, &mut swapchain) },
+                unsafe { create(self.session, &info, &mut handle) },
                 "xrCreateSwapchain",
             )?;
-            let mut image_count = 0;
-            check(
-                unsafe { enumerate(swapchain, 0, &mut image_count, null_mut()) },
-                "xrEnumerateSwapchainImages(count)",
-            )?;
-            let mut images = vec![
+            let images = enumerate(
+                "xrEnumerateSwapchainImages",
                 XrSwapchainImageOpenGLKHR {
                     ty: XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR,
                     next: null_mut(),
-                    image: 0
-                };
-                image_count as usize
-            ];
-            check(
-                unsafe {
-                    enumerate(
-                        swapchain,
-                        image_count,
-                        &mut image_count,
-                        images.as_mut_ptr() as *mut c_void,
-                    )
+                    image: 0,
                 },
-                "xrEnumerateSwapchainImages",
+                |len, count, items| unsafe { list_images(handle, len, count, items.cast()) },
             )?;
             self.swapchains.push(Swapchain {
-                handle: swapchain,
+                handle,
                 complete: vec![false; images.len()],
                 images,
-                width,
-                height,
-                srgb: format == 0x8C43,
+                width: width as i32,
+                height: height as i32,
+                srgb: format == srgb,
             });
         }
-        if let Some(gl) = self.gl.as_mut() {
-            let mut old_renderbuffer = 0;
-            unsafe {
-                (gl.get_integer)(GL_RENDERBUFFER_BINDING, &mut old_renderbuffer);
+        let gl = unsafe { Gl::load() }.context("OpenGL entry point missing")?;
+        unsafe {
+            (gl.gen_framebuffers)(1, &mut self.framebuffer);
+            (gl.gen_renderbuffers)(2, self.depth.as_mut_ptr());
+            ensure!(
+                self.framebuffer != 0 && !self.depth.contains(&0),
+                "could not allocate OpenGL framebuffer/depth renderbuffers"
+            );
+            for (eye, depth) in self.swapchains.iter().zip(self.depth) {
+                (gl.bind_renderbuffer)(GL_RENDERBUFFER, depth);
+                (gl.renderbuffer_storage_multisample)(
+                    GL_RENDERBUFFER,
+                    0,
+                    GL_DEPTH_COMPONENT24,
+                    eye.width,
+                    eye.height,
+                );
             }
-            for i in 0..2 {
-                let sc = &self.swapchains[i];
-                unsafe {
-                    (gl.bind_renderbuffer)(GL_RENDERBUFFER, gl.depth[i]);
-                    (gl.renderbuffer_storage)(
-                        GL_RENDERBUFFER,
-                        GL_DEPTH_COMPONENT24,
-                        sc.width as i32,
-                        sc.height as i32,
-                    );
-                }
-            }
-            unsafe {
-                (gl.bind_renderbuffer)(GL_RENDERBUFFER, old_renderbuffer as u32);
-            }
+            (gl.bind_renderbuffer)(GL_RENDERBUFFER, 0);
         }
+        self.gl = Some(gl);
         Ok(())
     }
 
-    /// Requests vibration on one controller hand. `hand` is 0 for left and 1
-    /// for right. Zero amplitude or duration stops that hand's current pulse.
-    /// Unsupported output and runtime errors are ignored.
-    pub fn haptic(&self, hand: usize, duration_seconds: f32, amplitude: f32, frequency_hz: f32) {
-        if hand >= 2
-            || !self.session_running
-            || self.session.is_null()
-            || self.actions.haptic.is_null()
-        {
+    /// Vibrates the controller of one hand, 0 for left and 1 for right. Zero
+    /// strength stops its current pulse. Errors are ignored, because the game
+    /// works without vibration.
+    pub fn haptic(&self, hand: usize, seconds: f32, strength: f32) {
+        if !self.session_running || self.actions.haptic.is_null() {
             return;
         }
-        let action_info = XrHapticActionInfo {
+        let action = XrHapticActionInfo {
             ty: XR_TYPE_HAPTIC_ACTION_INFO,
             next: null(),
             action: self.actions.haptic,
-            subaction_path: if hand == 0 {
-                self.actions.left
-            } else {
-                self.actions.right
-            },
+            subaction_path: self.actions.hands[hand],
         };
-        if amplitude == 0.0 || duration_seconds == 0.0 {
-            if let Ok(stop) = unsafe { self.load::<StopHapticFeedback>(b"xrStopHapticFeedback\0") }
-            {
-                let _ = unsafe { stop(self.session, &action_info) };
+        if strength == 0. {
+            if let Ok(stop) = unsafe { self.load::<StopHapticFeedback>(c"xrStopHapticFeedback") } {
+                unsafe { stop(self.session, &action) };
             }
             return;
         }
-        if !amplitude.is_finite() || amplitude < 0.0 {
-            return;
-        }
-        let amplitude = amplitude.clamp(0.0, 1.0);
-        let Some(duration) = haptic_duration_ns(duration_seconds) else {
-            return;
-        };
         let vibration = XrHapticVibration {
             ty: XR_TYPE_HAPTIC_VIBRATION,
             next: null(),
-            duration,
-            frequency: if frequency_hz.is_finite() && frequency_hz > 0.0 {
-                frequency_hz
-            } else {
-                XR_FREQUENCY_UNSPECIFIED
-            },
-            amplitude,
+            duration: (seconds as f64 * 1e9).round() as i64,
+            // Unity's frequencies are normalized and OpenXR's are in hertz.
+            frequency: XR_FREQUENCY_UNSPECIFIED,
+            amplitude: strength,
         };
-        if let Ok(apply) = unsafe { self.load::<ApplyHapticFeedback>(b"xrApplyHapticFeedback\0") } {
-            let _ = unsafe {
-                apply(
-                    self.session,
-                    &action_info,
-                    &vibration as *const XrHapticVibration as *const XrHapticBaseHeader,
-                )
-            };
+        if let Ok(apply) = unsafe { self.load::<ApplyHapticFeedback>(c"xrApplyHapticFeedback") } {
+            unsafe { apply(self.session, &action, (&raw const vibration).cast()) };
         }
-    }
-
-    /// Returns whether each hand currently uses an Oculus or Meta Touch
-    /// interaction profile. The cached value is refreshed on profile changes.
-    pub fn touch_hands(&self) -> [bool; 2] {
-        self.active_touch_hands
     }
 
     fn query_device(&self) -> Device {
@@ -1552,14 +1271,14 @@ impl Xr {
         }
         let mut device = Device::default();
         unsafe {
-            if let Ok(get) = self.load::<SystemFn>(b"xrGetSystemProperties\0") {
+            if let Ok(get) = self.load::<SystemFn>(c"xrGetSystemProperties") {
                 let mut props: XrSystemProperties = std::mem::zeroed();
                 props.ty = XR_TYPE_SYSTEM_PROPERTIES;
                 if get(self.instance, self.system_id, &mut props) >= 0 {
                     device.headset = label(&props.name);
                 }
             }
-            if let Ok(get) = self.load::<InstanceFn>(b"xrGetInstanceProperties\0") {
+            if let Ok(get) = self.load::<InstanceFn>(c"xrGetInstanceProperties") {
                 let mut props: XrInstanceProperties = std::mem::zeroed();
                 props.ty = XR_TYPE_INSTANCE_PROPERTIES;
                 if get(self.instance, &mut props) >= 0 {
@@ -1579,25 +1298,29 @@ impl Xr {
     pub fn frame(
         &mut self,
         update: impl FnOnce(&Self, [Option<Pose>; 2], Pose, Buttons),
-        mut draw: impl FnMut(Pose, [f32; 4], i32, i32, Destination),
+        draw: impl FnMut(Pose, [f32; 4], i32, i32, Destination),
     ) -> Result<bool> {
-        if self.exit_requested {
-            return Ok(false);
-        }
         self.poll_events()?;
         if self.exit_requested {
             return Ok(false);
         }
         if !self.session_running {
             std::thread::sleep(std::time::Duration::from_millis(10));
-            update(self, [None, None], Pose::default(), Buttons::default());
+            update(self, [None; 2], Pose::default(), Buttons::default());
             return Ok(true);
         }
 
-        let wait: WaitFrame = unsafe { self.load(b"xrWaitFrame\0")? };
-        let begin: BeginFrame = unsafe { self.load(b"xrBeginFrame\0")? };
-        let end: EndFrame = unsafe { self.load(b"xrEndFrame\0")? };
-        let locate_views: LocateViews = unsafe { self.load(b"xrLocateViews\0")? };
+        let wait: WaitFrame = unsafe { self.load(c"xrWaitFrame")? };
+        let begin: BeginFrame = unsafe { self.load(c"xrBeginFrame")? };
+        let end: EndFrame = unsafe { self.load(c"xrEndFrame")? };
+        let wait_info = XrFrameWaitInfo {
+            ty: XR_TYPE_FRAME_WAIT_INFO,
+            next: null(),
+        };
+        let begin_info = XrFrameBeginInfo {
+            ty: XR_TYPE_FRAME_BEGIN_INFO,
+            next: null(),
+        };
         let mut state = XrFrameState {
             ty: XR_TYPE_FRAME_STATE,
             next: null_mut(),
@@ -1606,154 +1329,116 @@ impl Xr {
             should_render: 0,
         };
         check(
-            unsafe {
-                wait(
-                    self.session,
-                    &XrFrameWaitInfo {
-                        ty: XR_TYPE_FRAME_WAIT_INFO,
-                        next: null(),
-                    },
-                    &mut state,
-                )
-            },
+            unsafe { wait(self.session, &wait_info, &mut state) },
             "xrWaitFrame",
         )?;
-        check(
-            unsafe {
-                begin(
-                    self.session,
-                    &XrFrameBeginInfo {
-                        ty: XR_TYPE_FRAME_BEGIN_INFO,
-                        next: null(),
-                    },
-                )
-            },
-            "xrBeginFrame",
-        )?;
+        check(unsafe { begin(self.session, &begin_info) }, "xrBeginFrame")?;
+        // Every frame that began has to end. One that failed shows nothing.
+        let time = state.predicted_display_time;
+        let views = self.draw_eyes(time, state.should_render != 0, update, draw);
+        let shown = views.as_ref().ok().and_then(Option::as_ref);
+        let layer = shown.map(|views| XrCompositionLayerProjection {
+            ty: XR_TYPE_COMPOSITION_LAYER_PROJECTION,
+            next: null(),
+            layer_flags: 0,
+            space: self.stage,
+            view_count: views.len() as u32,
+            views: views.as_ptr(),
+        });
+        let layer_ptr: *const c_void = layer
+            .as_ref()
+            .map_or(null(), |layer| std::ptr::from_ref(layer).cast());
+        let end_info = XrFrameEndInfo {
+            ty: XR_TYPE_FRAME_END_INFO,
+            next: null(),
+            display_time: time,
+            environment_blend_mode: XR_ENVIRONMENT_BLEND_MODE_OPAQUE,
+            layer_count: u32::from(layer.is_some()),
+            layers: &layer_ptr,
+        };
+        let ended = unsafe { end(self.session, &end_info) };
+        views?;
+        check(ended, "xrEndFrame")?;
+        Ok(true)
+    }
 
+    /// Reads the tracking, lets the game go on and draws both eyes. Returns
+    /// nothing when the runtime wants no pictures or doesn't know the view.
+    fn draw_eyes(
+        &mut self,
+        time: i64,
+        visible: bool,
+        update: impl FnOnce(&Self, [Option<Pose>; 2], Pose, Buttons),
+        draw: impl FnMut(Pose, [f32; 4], i32, i32, Destination),
+    ) -> Result<Option<[XrCompositionLayerProjectionView; 2]>> {
         // Block on compositor-owned images before locating any tracked spaces.
         // Keep a single display time for input, scoring, recording and both eyes.
-        let mut eyes = if state.should_render != 0 {
-            match self.ready_eyes() {
-                Ok(pair) => Some(pair),
-                Err(error) => {
-                    let _ =
-                        unsafe { end(self.session, &empty_end_info(state.predicted_display_time)) };
-                    return Err(error);
-                }
-            }
-        } else {
-            None
+        let eyes = visible.then(|| self.ready_eyes()).transpose()?;
+        let locate: LocateViews = unsafe { self.load(c"xrLocateViews")? };
+        let info = XrViewLocateInfo {
+            ty: XR_TYPE_VIEW_LOCATE_INFO,
+            next: null(),
+            view_configuration_type: XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+            display_time: time,
+            space: self.stage,
         };
-        let mut located = [XrView {
+        let mut state = XrViewState {
+            ty: XR_TYPE_VIEW_STATE,
+            next: null_mut(),
+            view_state_flags: 0,
+        };
+        let mut count = 0;
+        let mut views = [XrView {
             ty: XR_TYPE_VIEW,
             next: null_mut(),
             pose: XrPosef::default(),
             fov: XrFovf::default(),
         }; 2];
-        let mut view_state = XrViewState {
-            ty: XR_TYPE_VIEW_STATE,
-            next: null_mut(),
-            view_state_flags: 0,
-        };
-        let mut view_count = 0;
-        let view_info = XrViewLocateInfo {
-            ty: XR_TYPE_VIEW_LOCATE_INFO,
-            next: null(),
-            view_configuration_type: XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
-            display_time: state.predicted_display_time,
-            space: self.stage,
-        };
-        let locate_result = unsafe {
-            locate_views(
-                self.session,
-                &view_info,
-                &mut view_state,
-                2,
-                &mut view_count,
-                located.as_mut_ptr(),
-            )
-        };
-        let views_valid = locate_result >= 0
-            && view_count == 2
-            && view_state.view_state_flags
-                & (XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT)
-                == (XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT);
-        if locate_result < 0 {
-            drop(eyes);
-            let _ = unsafe { end(self.session, &empty_end_info(state.predicted_display_time)) };
-            return Err(xr_error(locate_result, "xrLocateViews"));
-        }
-
-        let (controllers, head_pose, buttons) = match self.locate_input(
-            state.predicted_display_time,
-            state.should_render != 0 && views_valid,
-        ) {
-            Ok(input) => input,
-            Err(error) => {
-                drop(eyes);
-                let _ = unsafe { end(self.session, &empty_end_info(state.predicted_display_time)) };
-                return Err(error);
-            }
-        };
-        update(self, controllers, head_pose, buttons);
-        let result = match eyes.as_mut() {
-            Some(pair) if views_valid => self.render_views(&located, pair, &mut draw),
-            _ => Ok(()),
-        };
-        drop(eyes);
-        let mut projection_views = Vec::new();
-        if result.is_ok() && state.should_render != 0 && views_valid {
-            for (i, view) in located.iter().enumerate() {
-                let sc = &self.swapchains[i];
-                projection_views.push(XrCompositionLayerProjectionView {
-                    ty: XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW,
-                    next: null(),
-                    pose: view.pose,
-                    fov: view.fov,
-                    sub_image: XrSwapchainSubImage {
-                        swapchain: sc.handle,
-                        image_rect: XrRect2Di {
-                            offset: XrOffset2Di { x: 0, y: 0 },
-                            extent: XrExtent2Di {
-                                width: sc.width as i32,
-                                height: sc.height as i32,
-                            },
-                        },
-                        image_array_index: 0,
-                    },
-                });
-            }
-        }
-        let layer = XrCompositionLayerProjection {
-            ty: XR_TYPE_COMPOSITION_LAYER_PROJECTION,
-            next: null(),
-            layer_flags: 0,
-            space: self.stage,
-            view_count: projection_views.len() as u32,
-            views: projection_views.as_ptr(),
-        };
-        let layer_ptr = &layer as *const _ as *const c_void;
-        let end_info = XrFrameEndInfo {
-            ty: XR_TYPE_FRAME_END_INFO,
-            next: null(),
-            display_time: state.predicted_display_time,
-            environment_blend_mode: XR_ENVIRONMENT_BLEND_MODE_OPAQUE,
-            layer_count: if projection_views.is_empty() { 0 } else { 1 },
-            layers: if projection_views.is_empty() {
-                null()
-            } else {
-                &layer_ptr
+        check(
+            unsafe {
+                locate(
+                    self.session,
+                    &info,
+                    &mut state,
+                    2,
+                    &mut count,
+                    views.as_mut_ptr(),
+                )
             },
+            "xrLocateViews",
+        )?;
+        let flags = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
+        let located = count == 2 && state.view_state_flags & flags == flags;
+        let (controllers, head, buttons) = self.locate_input(time, visible && located)?;
+        update(self, controllers, head, buttons);
+        let Some(eyes) = eyes.filter(|_| located) else {
+            return Ok(None);
         };
-        let end_result = unsafe { end(self.session, &end_info) };
-        result?;
-        check(end_result, "xrEndFrame")?;
-        Ok(true)
+        self.render_views(&views, eyes, draw)?;
+        Ok(Some(std::array::from_fn(|i| {
+            let (view, eye) = (views[i], &self.swapchains[i]);
+            XrCompositionLayerProjectionView {
+                ty: XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW,
+                next: null(),
+                pose: view.pose,
+                fov: view.fov,
+                sub_image: XrSwapchainSubImage {
+                    swapchain: eye.handle,
+                    image_rect: XrRect2Di {
+                        offset: XrOffset2Di { x: 0, y: 0 },
+                        extent: XrExtent2Di {
+                            width: eye.width,
+                            height: eye.height,
+                        },
+                    },
+                    image_array_index: 0,
+                },
+            }
+        })))
     }
 
     fn poll_events(&mut self) -> Result<()> {
-        let poll: PollEvent = unsafe { self.load(b"xrPollEvent\0")? };
+        let poll: PollEvent = unsafe { self.load(c"xrPollEvent")? };
         loop {
             let mut event = XrEventDataBuffer {
                 ty: XR_TYPE_EVENT_DATA_BUFFER,
@@ -1765,59 +1450,45 @@ impl Xr {
                 return Ok(());
             }
             check(result, "xrPollEvent")?;
-            if event.ty == 17 {
-                self.exit_requested = true;
-            }
-            if event.ty == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING {
-                let changed = unsafe {
-                    &*(&event as *const _ as *const XrEventDataReferenceSpaceChangePending)
-                };
-                if changed.session == self.session {
-                    self.floor.queue(changed);
+            match event.ty {
+                XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING => self.exit_requested = true,
+                XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED => self.profiles_dirty = true,
+                XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING => {
+                    let changed =
+                        (&raw const event).cast::<XrEventDataReferenceSpaceChangePending>();
+                    self.floor.queue(unsafe { &*changed });
                 }
-            }
-            if event.ty == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED {
-                let changed = unsafe {
-                    &*(&event as *const _ as *const XrEventDataInteractionProfileChanged)
-                };
-                if changed.session == self.session {
-                    self.profiles_dirty = true;
+                XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED => {
+                    let changed = (&raw const event).cast::<XrEventDataSessionStateChanged>();
+                    match unsafe { (*changed).state } {
+                        XR_SESSION_STATE_READY => {
+                            let begin: BeginSession = unsafe { self.load(c"xrBeginSession")? };
+                            let info = XrSessionBeginInfo {
+                                ty: XR_TYPE_SESSION_BEGIN_INFO,
+                                next: null(),
+                                primary_view_configuration_type:
+                                    XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                            };
+                            check(unsafe { begin(self.session, &info) }, "xrBeginSession")?;
+                            self.session_running = true;
+                        }
+                        XR_SESSION_STATE_FOCUSED => {
+                            self.profiles_dirty = true;
+                            self.floor.interrupted();
+                        }
+                        XR_SESSION_STATE_STOPPING => {
+                            let end: EndSession = unsafe { self.load(c"xrEndSession")? };
+                            check(unsafe { end(self.session) }, "xrEndSession")?;
+                            self.session_running = false;
+                            self.touch_hands = [false; 2];
+                        }
+                        XR_SESSION_STATE_EXITING | XR_SESSION_STATE_LOSS_PENDING => {
+                            self.exit_requested = true;
+                        }
+                        _ => {}
+                    }
                 }
-            }
-            if event.ty == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED {
-                let changed =
-                    unsafe { &*(&event as *const _ as *const XrEventDataSessionStateChanged) };
-                if changed.session != self.session {
-                    continue;
-                }
-                match changed.state {
-                    XR_SESSION_STATE_READY => {
-                        let begin: BeginSession = unsafe { self.load(b"xrBeginSession\0")? };
-                        let info = XrSessionBeginInfo {
-                            ty: XR_TYPE_SESSION_BEGIN_INFO,
-                            next: null(),
-                            primary_view_configuration_type:
-                                XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
-                        };
-                        check(unsafe { begin(self.session, &info) }, "xrBeginSession")?;
-                        self.session_running = true;
-                    }
-                    XR_SESSION_STATE_FOCUSED => {
-                        self.profiles_dirty = true;
-                        self.floor.interrupted();
-                    }
-                    XR_SESSION_STATE_STOPPING => {
-                        let end: EndSession = unsafe { self.load(b"xrEndSession\0")? };
-                        check(unsafe { end(self.session) }, "xrEndSession")?;
-                        self.session_running = false;
-                        self.active_touch_hands = [false; 2];
-                    }
-                    XR_SESSION_STATE_EXITING | XR_SESSION_STATE_LOSS_PENDING => {
-                        self.exit_requested = true;
-                        self.active_touch_hands = [false; 2];
-                    }
-                    _ => {}
-                }
+                _ => {}
             }
         }
     }
@@ -1827,7 +1498,7 @@ impl Xr {
         time: i64,
         visible: bool,
     ) -> Result<([Option<Pose>; 2], Pose, Buttons)> {
-        let sync: SyncActions = unsafe { self.load(b"xrSyncActions\0")? };
+        let sync: SyncActions = unsafe { self.load(c"xrSyncActions")? };
         let active = XrActiveActionSet {
             action_set: self.actions.set,
             subaction_path: 0,
@@ -1841,112 +1512,82 @@ impl Xr {
         let result = unsafe { sync(self.session, &info) };
         check(result, "xrSyncActions")?;
         // A focused sync updates both the current profiles and bound inputs.
-        if result == 0 && self.profiles_dirty {
+        let focused = result == 0;
+        if focused && self.profiles_dirty {
             self.refresh_controllers();
             self.profiles_dirty = false;
         }
-        let get_pose: GetActionStatePose = unsafe { self.load(b"xrGetActionStatePose\0")? };
-        let locate: LocateSpace = unsafe { self.load(b"xrLocateSpace\0")? };
+        let locate: LocateSpace = unsafe { self.load(c"xrLocateSpace")? };
+        let locate = |space: Handle| {
+            let mut location = XrSpaceLocation {
+                ty: XR_TYPE_SPACE_LOCATION,
+                next: null_mut(),
+                location_flags: 0,
+                pose: XrPosef::default(),
+            };
+            let result = unsafe { locate(space, self.stage, time, &mut location) };
+            (result, location)
+        };
+        let input = |action: Handle, hand: usize| XrActionStateGetInfo {
+            ty: XR_TYPE_ACTION_STATE_GET_INFO,
+            next: null(),
+            action,
+            subaction_path: self.actions.hands[hand],
+        };
+        let get_pose: GetActionStatePose = unsafe { self.load(c"xrGetActionStatePose")? };
         let poses = |action: Handle, spaces: [Handle; 2]| -> Result<_> {
-            let mut hands = [None, None];
+            let mut hands = [None; 2];
             let mut tracked = [false; 2];
             for i in 0..2 {
-                let get = XrActionStateGetInfo {
-                    ty: XR_TYPE_ACTION_STATE_GET_INFO,
-                    next: null(),
-                    action,
-                    subaction_path: if i == 0 {
-                        self.actions.left
-                    } else {
-                        self.actions.right
-                    },
-                };
                 let mut state = XrActionStatePose {
                     ty: XR_TYPE_ACTION_STATE_POSE,
                     next: null_mut(),
                     is_active: 0,
                 };
                 check(
-                    unsafe { get_pose(self.session, &get, &mut state) },
+                    unsafe { get_pose(self.session, &input(action, i), &mut state) },
                     "xrGetActionStatePose",
                 )?;
-                if state.is_active != 0 {
-                    let mut loc = XrSpaceLocation {
-                        ty: XR_TYPE_SPACE_LOCATION,
-                        next: null_mut(),
-                        location_flags: 0,
-                        pose: XrPosef::default(),
-                    };
-                    check(
-                        unsafe { locate(spaces[i], self.stage, time, &mut loc) },
-                        "xrLocateSpace(controller)",
-                    )?;
-                    if loc.location_flags & POSE_VALID == POSE_VALID {
-                        hands[i] = Some(from_xr_pose(loc.pose));
-                        tracked[i] =
-                            loc.location_flags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT != 0;
-                    }
+                if state.is_active == 0 {
+                    continue;
+                }
+                let (result, location) = locate(spaces[i]);
+                check(result, "xrLocateSpace(controller)")?;
+                if location.location_flags & POSE_VALID == POSE_VALID {
+                    hands[i] = Some(from_xr_pose(location.pose));
+                    tracked[i] =
+                        location.location_flags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT != 0;
                 }
             }
             Ok((hands, tracked))
         };
-        let mut head = Pose::default();
-        let mut head_loc = XrSpaceLocation {
-            ty: XR_TYPE_SPACE_LOCATION,
-            next: null_mut(),
-            location_flags: 0,
-            pose: XrPosef::default(),
-        };
-        check(
-            unsafe { locate(self.head, self.stage, time, &mut head_loc) },
-            "xrLocateSpace(head)",
-        )?;
-        let head_valid = head_loc.location_flags & POSE_VALID == POSE_VALID;
+        let (result, seen) = locate(self.head);
+        check(result, "xrLocateSpace(head)")?;
+        let head_valid = seen.location_flags & POSE_VALID == POSE_VALID;
         let tracked = visible
-            && result == 0
+            && focused
             && head_valid
-            && head_loc.location_flags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT != 0;
+            && seen.location_flags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT != 0;
         let local_y = if tracked && !self.local.is_null() {
-            let mut loc = XrSpaceLocation {
-                ty: XR_TYPE_SPACE_LOCATION,
-                next: null_mut(),
-                location_flags: 0,
-                pose: XrPosef::default(),
-            };
+            let (result, local) = locate(self.local);
             let flags =
                 XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
-            let status = unsafe { locate(self.local, self.stage, time, &mut loc) };
-            (status == 0 && loc.location_flags & flags == flags).then_some(loc.pose.position.y)
+            (result == 0 && local.location_flags & flags == flags).then_some(local.pose.position.y)
         } else {
             None
         };
         self.floor.frame(time, tracked, local_y);
-        if head_valid {
-            head = self.floor.pose(from_xr_pose(head_loc.pose));
-        }
-
-        let get_bool: GetActionStateBoolean = unsafe { self.load(b"xrGetActionStateBoolean\0")? };
-        let get_float: GetActionStateFloat = unsafe { self.load(b"xrGetActionStateFloat\0")? };
-        let get_vec: GetActionStateVector2f = unsafe { self.load(b"xrGetActionStateVector2f\0")? };
-        let mut buttons = Buttons {
-            head_tracked: tracked
-                && head_loc.location_flags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT != 0,
-            ..Default::default()
+        let head = if head_valid {
+            self.floor.pose(from_xr_pose(seen.pose))
+        } else {
+            Pose::default()
         };
-        let mut stick_candidates = [(false, XrVector2f::default()); 2];
-        for i in 0..2 {
-            let subaction = if i == 0 {
-                self.actions.left
-            } else {
-                self.actions.right
-            };
-            let select_info = XrActionStateGetInfo {
-                ty: XR_TYPE_ACTION_STATE_GET_INFO,
-                next: null(),
-                action: self.actions.select,
-                subaction_path: subaction,
-            };
-            let mut select = XrActionStateBoolean {
+
+        let get_bool: GetActionStateBoolean = unsafe { self.load(c"xrGetActionStateBoolean")? };
+        let get_float: GetActionStateFloat = unsafe { self.load(c"xrGetActionStateFloat")? };
+        let get_vec: GetActionStateVector2f = unsafe { self.load(c"xrGetActionStateVector2f")? };
+        let pressed = |action: Handle, hand: usize| -> Result<bool> {
+            let mut state = XrActionStateBoolean {
                 ty: XR_TYPE_ACTION_STATE_BOOLEAN,
                 next: null_mut(),
                 current_state: 0,
@@ -1955,14 +1596,18 @@ impl Xr {
                 is_active: 0,
             };
             check(
-                unsafe { get_bool(self.session, &select_info, &mut select) },
-                "xrGetActionStateBoolean(select)",
+                unsafe { get_bool(self.session, &input(action, hand), &mut state) },
+                "xrGetActionStateBoolean",
             )?;
-            buttons.select[i] = select.is_active != 0 && select.current_state != 0;
-            let trigger_info = XrActionStateGetInfo {
-                action: self.actions.trigger,
-                ..select_info
-            };
+            Ok(state.is_active != 0 && state.current_state != 0)
+        };
+        let mut buttons = Buttons {
+            head_tracked: tracked
+                && seen.location_flags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT != 0,
+            ..Default::default()
+        };
+        let mut sticks = [(false, XrVector2f::default()); 2];
+        for (i, candidate) in sticks.iter_mut().enumerate() {
             let mut trigger = XrActionStateFloat {
                 ty: XR_TYPE_ACTION_STATE_FLOAT,
                 next: null_mut(),
@@ -1972,31 +1617,12 @@ impl Xr {
                 is_active: 0,
             };
             check(
-                unsafe { get_float(self.session, &trigger_info, &mut trigger) },
+                unsafe { get_float(self.session, &input(self.actions.trigger, i), &mut trigger) },
                 "xrGetActionStateFloat(trigger)",
             )?;
-            buttons.select[i] |= trigger.is_active != 0 && trigger.current_state >= 0.5;
-            let back_info = XrActionStateGetInfo {
-                action: self.actions.back,
-                ..select_info
-            };
-            let mut back = XrActionStateBoolean {
-                ty: XR_TYPE_ACTION_STATE_BOOLEAN,
-                next: null_mut(),
-                current_state: 0,
-                changed_since_last_sync: 0,
-                last_change_time: 0,
-                is_active: 0,
-            };
-            check(
-                unsafe { get_bool(self.session, &back_info, &mut back) },
-                "xrGetActionStateBoolean(back)",
-            )?;
-            buttons.back |= back.is_active != 0 && back.current_state != 0;
-            let stick_info = XrActionStateGetInfo {
-                action: self.actions.stick,
-                ..select_info
-            };
+            buttons.select[i] = pressed(self.actions.select, i)?
+                || (trigger.is_active != 0 && trigger.current_state >= 0.5);
+            buttons.back |= pressed(self.actions.back, i)?;
             let mut stick = XrActionStateVector2f {
                 ty: XR_TYPE_ACTION_STATE_VECTOR2F,
                 next: null_mut(),
@@ -2006,15 +1632,15 @@ impl Xr {
                 is_active: 0,
             };
             check(
-                unsafe { get_vec(self.session, &stick_info, &mut stick) },
+                unsafe { get_vec(self.session, &input(self.actions.stick, i), &mut stick) },
                 "xrGetActionStateVector2f(thumbstick)",
             )?;
-            stick_candidates[i] = (stick.is_active != 0, stick.current_state);
+            *candidate = (stick.is_active != 0, stick.current_state);
         }
-        let (hand, selected_stick) = strongest_active_stick(stick_candidates);
+        let (hand, stick) = strongest_active_stick(sticks);
         buttons.stick_hand = hand;
-        buttons.x = selected_stick.x;
-        buttons.y = selected_stick.y;
+        buttons.x = stick.x;
+        buttons.y = stick.y;
         let (hands, _) = poses(self.actions.aim, self.actions.spaces)?;
         let (grips, grip_tracked) = poses(self.actions.grip, self.actions.grip_spaces)?;
         let hands = hands.map(|hand| hand.map(|p| self.floor.pose(p)));
@@ -2024,9 +1650,9 @@ impl Xr {
     }
 
     fn ready_eyes(&self) -> Result<[ReadyEye; 2]> {
-        let acquire: AcquireSwapchainImage = unsafe { self.load(b"xrAcquireSwapchainImage\0")? };
-        let wait: WaitSwapchainImage = unsafe { self.load(b"xrWaitSwapchainImage\0")? };
-        let release: ReleaseSwapchainImage = unsafe { self.load(b"xrReleaseSwapchainImage\0")? };
+        let acquire: AcquireSwapchainImage = unsafe { self.load(c"xrAcquireSwapchainImage")? };
+        let wait: WaitSwapchainImage = unsafe { self.load(c"xrWaitSwapchainImage")? };
+        let release: ReleaseSwapchainImage = unsafe { self.load(c"xrReleaseSwapchainImage")? };
         let ready = |sc: &Swapchain| -> Result<ReadyEye> {
             let mut index = 0;
             let acquired = unsafe {
@@ -2069,23 +1695,20 @@ impl Xr {
     fn render_views(
         &mut self,
         views: &[XrView; 2],
-        eyes: &mut [ReadyEye; 2],
-        draw: &mut impl FnMut(Pose, [f32; 4], i32, i32, Destination),
+        mut eyes: [ReadyEye; 2],
+        mut draw: impl FnMut(Pose, [f32; 4], i32, i32, Destination),
     ) -> Result<()> {
-        let gl = self
-            .gl
-            .as_mut()
-            .ok_or_else(|| anyhow!("OpenGL functions were not initialized"))?;
+        let gl = self.gl.context("OpenGL functions were not initialized")?;
         // Reading GL state back here waits for the driver to catch up,
         // which costs tens of microseconds per frame. The app keeps the
         // window framebuffer bound between frames and every view sets its
         // own viewport, so neither is saved.
         let mut output = Ok(());
-        for i in 0..2 {
+        for (i, view) in views.iter().enumerate() {
             let sc = &mut self.swapchains[i];
             let index = eyes[i].index;
             unsafe {
-                (gl.bind_framebuffer)(GL_FRAMEBUFFER, gl.framebuffer);
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.framebuffer);
                 (gl.framebuffer_texture_2d)(
                     GL_FRAMEBUFFER,
                     GL_COLOR_ATTACHMENT0,
@@ -2097,11 +1720,11 @@ impl Xr {
                     GL_FRAMEBUFFER,
                     GL_DEPTH_ATTACHMENT,
                     GL_RENDERBUFFER,
-                    gl.depth[i],
+                    self.depth[i],
                 );
             }
             if !sc.complete[index] {
-                let status = unsafe { (gl.check_framebuffer)(GL_FRAMEBUFFER) };
+                let status = unsafe { (gl.check_framebuffer_status)(GL_FRAMEBUFFER) };
                 if status != GL_FRAMEBUFFER_COMPLETE {
                     output = Err(anyhow!(
                         "OpenXR eye framebuffer is incomplete (0x{status:04x})"
@@ -2110,24 +1733,21 @@ impl Xr {
                 }
                 sc.complete[index] = true;
             }
-            unsafe {
-                (gl.viewport)(0, 0, sc.width as i32, sc.height as i32);
-            }
-            let v = views[i];
+            unsafe { glViewport(0, 0, sc.width, sc.height) };
             draw(
                 // Adjust only the game camera. The compositor takes the original
                 // view pose in the same space supplied to xrLocateViews.
-                self.floor.pose(from_xr_pose(v.pose)),
+                self.floor.pose(from_xr_pose(view.pose)),
                 [
-                    v.fov.angle_left,
-                    v.fov.angle_right,
-                    v.fov.angle_down,
-                    v.fov.angle_up,
+                    view.fov.angle_left,
+                    view.fov.angle_right,
+                    view.fov.angle_down,
+                    view.fov.angle_up,
                 ],
-                sc.width as i32,
-                sc.height as i32,
+                sc.width,
+                sc.height,
                 Destination::Framebuffer {
-                    id: gl.framebuffer,
+                    id: self.framebuffer,
                     srgb: sc.srgb,
                 },
             );
@@ -2135,97 +1755,51 @@ impl Xr {
         // Submit both eyes at once, then hand them to the runtime.
         unsafe {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-            (gl.flush)();
+            glFlush();
         }
-        for eye in eyes {
-            output = output.and(eye.finish());
+        output?;
+        for eye in &mut eyes {
+            eye.finish()?;
         }
-        output
+        Ok(())
     }
 }
 
 impl Drop for Xr {
     fn drop(&mut self) {
         unsafe {
-            if let Some(gl) = self.gl.as_mut() {
-                if !wglGetCurrentContext().is_null() {
-                    if gl.framebuffer != 0 {
-                        (gl.delete_framebuffers)(1, &gl.framebuffer);
-                    }
-                    (gl.delete_renderbuffers)(2, gl.depth.as_ptr());
-                }
+            if let Some(gl) = self.gl {
+                (gl.delete_framebuffers)(1, &self.framebuffer);
+                (gl.delete_renderbuffers)(2, self.depth.as_ptr());
             }
-            if !self.instance.is_null() {
-                if let Ok(destroy) = self.load::<DestroyHandle>(b"xrDestroySpace\0") {
-                    for space in self
-                        .actions
-                        .spaces
-                        .into_iter()
-                        .chain(self.actions.grip_spaces)
-                    {
-                        if !space.is_null() {
-                            let _ = destroy(space);
-                        }
-                    }
-                    if !self.head.is_null() {
-                        let _ = destroy(self.head);
-                    }
-                    if !self.local.is_null() {
-                        let _ = destroy(self.local);
-                    }
-                    if !self.stage.is_null() {
-                        let _ = destroy(self.stage);
+            // Whatever an early error left out is still null.
+            let destroy = |name: &'static CStr, handles: &[Handle]| {
+                if let Ok(destroy) = self.load::<DestroyHandle>(name) {
+                    for &handle in handles.iter().filter(|handle| !handle.is_null()) {
+                        destroy(handle);
                     }
                 }
-                if let Ok(destroy) = self.load::<DestroyHandle>(b"xrDestroySwapchain\0") {
-                    for swapchain in self.swapchains.drain(..) {
-                        if !swapchain.handle.is_null() {
-                            let _ = destroy(swapchain.handle);
-                        }
-                    }
-                }
-                if !self.session.is_null() {
-                    if let Ok(destroy) = self.load::<DestroyHandle>(b"xrDestroySession\0") {
-                        let _ = destroy(self.session);
-                    }
-                }
-                if !self.actions.set.is_null() {
-                    if let Ok(destroy) = self.load::<DestroyActionSet>(b"xrDestroyActionSet\0") {
-                        let _ = destroy(self.actions.set);
-                    }
-                }
-                if let Ok(destroy) = self.load::<DestroyHandle>(b"xrDestroyInstance\0") {
-                    let _ = destroy(self.instance);
-                }
+            };
+            destroy(c"xrDestroySpace", &self.actions.spaces);
+            destroy(c"xrDestroySpace", &self.actions.grip_spaces);
+            destroy(c"xrDestroySpace", &[self.head, self.local, self.stage]);
+            for swapchain in &self.swapchains {
+                destroy(c"xrDestroySwapchain", &[swapchain.handle]);
             }
-            if !self.loader.is_null() {
-                let _ = FreeLibrary(self.loader);
-                self.loader = null_mut();
-            }
+            destroy(c"xrDestroySession", &[self.session]);
+            destroy(c"xrDestroyActionSet", &[self.actions.set]);
+            destroy(c"xrDestroyInstance", &[self.instance]);
+            FreeLibrary(self.loader);
         }
     }
-}
-
-fn haptic_duration_ns(seconds: f32) -> Option<i64> {
-    if seconds.is_nan() || seconds <= 0.0 {
-        return None;
-    }
-    if seconds.is_infinite() {
-        return Some(XR_INFINITE_DURATION);
-    }
-    let nanoseconds = (seconds as f64 * 1_000_000_000.0).round();
-    Some(nanoseconds.clamp(1.0, i64::MAX as f64) as i64)
 }
 
 fn strongest_active_stick(candidates: [(bool, XrVector2f); 2]) -> (usize, XrVector2f) {
     let mut selected = (0, XrVector2f::default());
     let mut greatest_deflection = -1.0;
     for (hand, (active, stick)) in candidates.into_iter().enumerate() {
-        if !active {
-            continue;
-        }
         let deflection = stick.x * stick.x + stick.y * stick.y;
-        if deflection.is_finite() && deflection > greatest_deflection {
+        if active && deflection > greatest_deflection {
             selected = (hand, stick);
             greatest_deflection = deflection;
         }
@@ -2233,26 +1807,34 @@ fn strongest_active_stick(candidates: [(bool, XrVector2f); 2]) -> (usize, XrVect
     selected
 }
 
-fn is_touch_profile(touch_profiles: &[Path], profile: Path) -> bool {
-    profile != 0 && touch_profiles.contains(&profile)
-}
-
 fn check(code: ResultCode, operation: &str) -> Result<()> {
-    if code < 0 {
-        Err(xr_error(code, operation))
-    } else {
-        Ok(())
+    match code {
+        0.. => Ok(()),
+        -51 => bail!(
+            "{operation}: XR_ERROR_RUNTIME_UNAVAILABLE (-51). \
+             Start the active PC OpenXR runtime and connect the headset."
+        ),
+        -35 => bail!("{operation}: no headset is available to the OpenXR runtime (-35)"),
+        _ => bail!("{operation} failed with OpenXR result {code}"),
     }
 }
-fn xr_error(code: ResultCode, operation: &str) -> anyhow::Error {
-    match code { -51 => anyhow!("{operation}: XR_ERROR_RUNTIME_UNAVAILABLE (-51). Start the active PC OpenXR runtime and connect the headset."), -35 => anyhow!("{operation}: no headset is available to the OpenXR runtime (-35)"), _=> anyhow!("{operation} failed with OpenXR result {code}") }
+
+/// Asks the runtime how many items it has and then for the items.
+fn enumerate<T: Clone>(
+    operation: &str,
+    empty: T,
+    call: impl Fn(u32, *mut u32, *mut T) -> ResultCode,
+) -> Result<Vec<T>> {
+    let mut count = 0;
+    check(call(0, &mut count, null_mut()), operation)?;
+    let mut items = vec![empty; count as usize];
+    check(call(count, &mut count, items.as_mut_ptr()), operation)?;
+    Ok(items)
 }
+
+/// The last character stays zero.
 fn copy_cstr<const N: usize>(dst: &mut [c_char; N], value: &str) {
-    let bytes = value.as_bytes();
-    for (to, from) in dst
-        .iter_mut()
-        .zip(bytes.iter().copied().take(N.saturating_sub(1)))
-    {
+    for (to, from) in dst[..N - 1].iter_mut().zip(value.bytes()) {
         *to = from as c_char;
     }
 }
@@ -2268,105 +1850,39 @@ fn identity_pose() -> XrPosef {
     }
 }
 
+fn from_xr_pose(p: XrPosef) -> Pose {
+    Pose {
+        q: [
+            p.orientation.x,
+            p.orientation.y,
+            p.orientation.z,
+            p.orientation.w,
+        ],
+        p: V(p.position.x, p.position.y, p.position.z),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::{align_of, size_of, MaybeUninit};
-
-    fn offset<T, U>(field: impl FnOnce(*const T) -> *const U) -> usize {
-        let value = MaybeUninit::<T>::uninit();
-        field(value.as_ptr()) as usize - value.as_ptr() as usize
-    }
+    use std::mem::offset_of;
 
     #[test]
-    fn haptic_structs_match_openxr_64_bit_abi() {
-        assert_eq!(XR_TYPE_HAPTIC_ACTION_INFO, 59);
-        assert_eq!(XR_TYPE_HAPTIC_VIBRATION, 13);
-        assert_eq!(XR_ACTION_TYPE_VIBRATION_OUTPUT, 100);
-        assert_eq!(XR_FREQUENCY_UNSPECIFIED, 0.0);
-        #[cfg(target_pointer_width = "64")]
-        {
-            assert_eq!(align_of::<XrHapticActionInfo>(), 8);
-            assert_eq!(size_of::<XrHapticActionInfo>(), 32);
-            assert_eq!(
-                offset::<XrHapticActionInfo, _>(|p| unsafe { std::ptr::addr_of!((*p).next) }),
-                8
-            );
-            assert_eq!(
-                offset::<XrHapticActionInfo, _>(|p| unsafe { std::ptr::addr_of!((*p).action) }),
-                16
-            );
-            assert_eq!(
-                offset::<XrHapticActionInfo, _>(|p| unsafe {
-                    std::ptr::addr_of!((*p).subaction_path)
-                }),
-                24
-            );
+    fn structs_match_openxr_64_bit_abi() {
+        assert_eq!(size_of::<XrHapticActionInfo>(), 32);
+        assert_eq!(offset_of!(XrHapticActionInfo, next), 8);
+        assert_eq!(offset_of!(XrHapticActionInfo, action), 16);
+        assert_eq!(offset_of!(XrHapticActionInfo, subaction_path), 24);
 
-            assert_eq!(align_of::<XrHapticVibration>(), 8);
-            assert_eq!(size_of::<XrHapticVibration>(), 32);
-            assert_eq!(
-                offset::<XrHapticVibration, _>(|p| unsafe { std::ptr::addr_of!((*p).duration) }),
-                16
-            );
-            assert_eq!(
-                offset::<XrHapticVibration, _>(|p| unsafe { std::ptr::addr_of!((*p).frequency) }),
-                24
-            );
-            assert_eq!(
-                offset::<XrHapticVibration, _>(|p| unsafe { std::ptr::addr_of!((*p).amplitude) }),
-                28
-            );
-        }
-        let _: Option<ApplyHapticFeedback> = None;
-        let _: Option<StopHapticFeedback> = None;
-    }
+        assert_eq!(size_of::<XrHapticVibration>(), 32);
+        assert_eq!(offset_of!(XrHapticVibration, duration), 16);
+        assert_eq!(offset_of!(XrHapticVibration, frequency), 24);
+        assert_eq!(offset_of!(XrHapticVibration, amplitude), 28);
 
-    #[test]
-    fn interaction_profile_query_structs_match_openxr_64_bit_abi() {
-        assert_eq!(XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED, 52);
-        assert_eq!(XR_TYPE_INTERACTION_PROFILE_STATE, 53);
-        #[cfg(target_pointer_width = "64")]
-        {
-            assert_eq!(align_of::<XrEventDataInteractionProfileChanged>(), 8);
-            assert_eq!(size_of::<XrEventDataInteractionProfileChanged>(), 24);
-            assert_eq!(
-                offset::<XrEventDataInteractionProfileChanged, _>(|p| unsafe {
-                    std::ptr::addr_of!((*p).session)
-                }),
-                16
-            );
-
-            assert_eq!(align_of::<XrInteractionProfileState>(), 8);
-            assert_eq!(size_of::<XrInteractionProfileState>(), 24);
-            assert_eq!(
-                offset::<XrInteractionProfileState, _>(|p| unsafe {
-                    std::ptr::addr_of!((*p).interaction_profile)
-                }),
-                16
-            );
-        }
-        let _: Option<GetCurrentInteractionProfile> = None;
-    }
-
-    #[test]
-    fn touch_profile_classification_rejects_generic_and_null_profiles() {
-        let touch_profiles = [10, 20, 30];
-        assert!(is_touch_profile(&touch_profiles, 20));
-        assert!(!is_touch_profile(&touch_profiles, 40));
-        assert!(!is_touch_profile(&touch_profiles, 0));
-    }
-
-    #[test]
-    fn haptic_duration_is_converted_to_nanoseconds() {
-        assert_eq!(haptic_duration_ns(0.25), Some(250_000_000));
-        assert_eq!(haptic_duration_ns(0.000_000_000_4), Some(1));
-        assert_eq!(haptic_duration_ns(0.0), None);
-        assert_eq!(haptic_duration_ns(-0.1), None);
-        assert_eq!(haptic_duration_ns(f32::NAN), None);
+        assert_eq!(size_of::<XrInteractionProfileState>(), 24);
         assert_eq!(
-            haptic_duration_ns(f32::INFINITY),
-            Some(XR_INFINITE_DURATION)
+            offset_of!(XrInteractionProfileState, interaction_profile),
+            16
         );
     }
 
@@ -2388,62 +1904,4 @@ mod tests {
         assert_eq!(selected.x, 0.8);
         assert_eq!(selected.y, 0.0);
     }
-}
-fn from_xr_pose(p: XrPosef) -> Pose {
-    Pose {
-        q: [
-            p.orientation.x,
-            p.orientation.y,
-            p.orientation.z,
-            p.orientation.w,
-        ],
-        p: V(p.position.x, p.position.y, p.position.z),
-    }
-}
-fn empty_end_info(time: i64) -> XrFrameEndInfo {
-    XrFrameEndInfo {
-        ty: XR_TYPE_FRAME_END_INFO,
-        next: null(),
-        display_time: time,
-        environment_blend_mode: XR_ENVIRONMENT_BLEND_MODE_OPAQUE,
-        layer_count: 0,
-        layers: null(),
-    }
-}
-
-unsafe fn load_gl(loader: HMODULE) -> Result<Gl> {
-    unsafe fn symbol<T: Copy>(loader: HMODULE, name: &'static [u8]) -> Result<T> {
-        let mut ptr = wglGetProcAddress(name.as_ptr() as *const c_char) as *const c_void;
-        if ptr.is_null() || ptr as usize <= 3 || ptr as isize == -1 {
-            let p = GetProcAddress(loader, name.as_ptr() as *const c_char);
-            if p.is_null() {
-                bail!("OpenGL entry point missing");
-            }
-            ptr = p as *const c_void;
-        }
-        Ok(transmute_copy(&ptr))
-    }
-    let mut gl = Gl {
-        get_integer: symbol(loader, b"glGetIntegerv\0")?,
-        bind_framebuffer: symbol(loader, b"glBindFramebuffer\0")?,
-        gen_framebuffers: symbol(loader, b"glGenFramebuffers\0")?,
-        delete_framebuffers: symbol(loader, b"glDeleteFramebuffers\0")?,
-        framebuffer_texture_2d: symbol(loader, b"glFramebufferTexture2D\0")?,
-        check_framebuffer: symbol(loader, b"glCheckFramebufferStatus\0")?,
-        gen_renderbuffers: symbol(loader, b"glGenRenderbuffers\0")?,
-        bind_renderbuffer: symbol(loader, b"glBindRenderbuffer\0")?,
-        renderbuffer_storage: symbol(loader, b"glRenderbufferStorage\0")?,
-        framebuffer_renderbuffer: symbol(loader, b"glFramebufferRenderbuffer\0")?,
-        delete_renderbuffers: symbol(loader, b"glDeleteRenderbuffers\0")?,
-        viewport: symbol(loader, b"glViewport\0")?,
-        flush: symbol(loader, b"glFlush\0")?,
-        framebuffer: 0,
-        depth: [0; 2],
-    };
-    (gl.gen_framebuffers)(1, &mut gl.framebuffer);
-    (gl.gen_renderbuffers)(2, gl.depth.as_mut_ptr());
-    if gl.framebuffer == 0 || gl.depth[0] == 0 || gl.depth[1] == 0 {
-        bail!("could not allocate OpenGL framebuffer/depth renderbuffers");
-    }
-    Ok(gl)
 }

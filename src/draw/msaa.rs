@@ -4,32 +4,30 @@
 //! context cannot provide a matching, complete multisample target, both calls
 //! safely leave rendering on the caller's framebuffer.
 
-use std::{
-    ffi::{c_char, c_void, CStr},
-    mem::transmute_copy,
-};
-use winapi::um::wingdi::wglGetProcAddress;
+use std::{ffi::CStr, mem::transmute_copy};
+use winapi::um::wingdi::{wglGetCurrentContext, wglGetProcAddress};
 
-const GL_FRAMEBUFFER: u32 = 0x8D40;
+pub(crate) const GL_FRAMEBUFFER: u32 = 0x8D40;
 const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
 const GL_DRAW_FRAMEBUFFER: u32 = 0x8CA9;
 const GL_DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
 const GL_READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
-const GL_RENDERBUFFER: u32 = 0x8D41;
+pub(crate) const GL_RENDERBUFFER: u32 = 0x8D41;
 const GL_RENDERBUFFER_BINDING: u32 = 0x8CA7;
-const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
-const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
-const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
+pub(crate) const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+pub(crate) const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+pub(crate) const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
 const GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING: u32 = 0x8210;
 const GL_SRGB: i32 = 0x8C40;
 const GL_LINEAR: i32 = 0x2601;
-const GL_SRGB8_ALPHA8: u32 = 0x8C43;
-const GL_RGBA8: u32 = 0x8058;
-const GL_DEPTH_COMPONENT24: u32 = 0x81A6;
+pub(crate) const GL_SRGB8_ALPHA8: u32 = 0x8C43;
+pub(crate) const GL_RGBA8: u32 = 0x8058;
+pub(crate) const GL_DEPTH_COMPONENT24: u32 = 0x81A6;
 const GL_MAX_SAMPLES: u32 = 0x8D57;
 const GL_BACK_LEFT: u32 = 0x0402;
 const GL_COLOR_BUFFER_BIT: u32 = 0x00004000;
 const GL_NEAREST: u32 = 0x2600;
+#[cfg(test)]
 const GL_SCISSOR_TEST: u32 = 0x0C11;
 const GL_VERSION: u32 = 0x1F02;
 const GL_EXTENSIONS: u32 = 0x1F03;
@@ -37,10 +35,8 @@ const GL_EXTENSIONS: u32 = 0x1F03;
 #[link(name = "opengl32")]
 extern "system" {
     fn glGetIntegerv(pname: u32, data: *mut i32);
-    fn glGetString(name: u32) -> *const i8;
+    #[cfg(test)]
     fn glIsEnabled(cap: u32) -> u8;
-    fn glEnable(cap: u32);
-    fn glDisable(cap: u32);
 }
 
 type BindFramebuffer = unsafe extern "system" fn(u32, u32);
@@ -53,20 +49,22 @@ type DeleteRenderbuffers = unsafe extern "system" fn(i32, *const u32);
 type BindRenderbuffer = unsafe extern "system" fn(u32, u32);
 type RenderbufferStorageMultisample = unsafe extern "system" fn(u32, i32, u32, i32, i32);
 type FramebufferRenderbuffer = unsafe extern "system" fn(u32, u32, u32, u32);
+type FramebufferTexture2D = unsafe extern "system" fn(u32, u32, u32, u32, i32);
 type BlitFramebuffer = unsafe extern "system" fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
 
 #[derive(Clone, Copy)]
-struct Gl {
-    bind_framebuffer: BindFramebuffer,
-    gen_framebuffers: GenFramebuffers,
-    delete_framebuffers: DeleteFramebuffers,
-    check_framebuffer_status: CheckFramebufferStatus,
+pub(crate) struct Gl {
+    pub(crate) bind_framebuffer: BindFramebuffer,
+    pub(crate) gen_framebuffers: GenFramebuffers,
+    pub(crate) delete_framebuffers: DeleteFramebuffers,
+    pub(crate) check_framebuffer_status: CheckFramebufferStatus,
     get_framebuffer_attachment_parameteriv: GetFramebufferAttachmentParameteriv,
-    gen_renderbuffers: GenRenderbuffers,
-    delete_renderbuffers: DeleteRenderbuffers,
-    bind_renderbuffer: BindRenderbuffer,
-    renderbuffer_storage_multisample: RenderbufferStorageMultisample,
-    framebuffer_renderbuffer: FramebufferRenderbuffer,
+    pub(crate) gen_renderbuffers: GenRenderbuffers,
+    pub(crate) delete_renderbuffers: DeleteRenderbuffers,
+    pub(crate) bind_renderbuffer: BindRenderbuffer,
+    pub(crate) renderbuffer_storage_multisample: RenderbufferStorageMultisample,
+    pub(crate) framebuffer_renderbuffer: FramebufferRenderbuffer,
+    pub(crate) framebuffer_texture_2d: FramebufferTexture2D,
     blit_framebuffer: BlitFramebuffer,
     color_encoding_query: bool,
     max_samples: i32,
@@ -91,7 +89,7 @@ struct Active {
     target: usize,
     previous_draw: u32,
     previous_read: u32,
-    // Whether the caller's scissor state is unknown and must be queried.
+    #[cfg(test)]
     query_scissor: bool,
 }
 
@@ -103,11 +101,11 @@ const CACHE_SIZE: usize = 4;
 /// query waits until a threaded driver has processed every queued command,
 /// which can cost more than drawing the frame. The described variants also
 /// promise that the scissor test is disabled, as it always is in this renderer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Destination {
     /// Unknown. Query the bound framebuffers, their color encoding and the
     /// scissor test. Only tests render without naming the destination.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     Query,
     /// The window's default framebuffer, bound for drawing and reading.
     Window,
@@ -119,6 +117,7 @@ pub enum Destination {
 /// Reusable multisample framebuffer targets. The cache retains up to four
 /// size/format/sample combinations so XR and desktop spectator rendering can
 /// alternate without reallocating their targets every frame.
+#[derive(Default)]
 pub struct Msaa {
     gl: Option<Gl>,
     context: Option<usize>,
@@ -129,19 +128,6 @@ pub struct Msaa {
     window_format: Option<(usize, u32)>,
 }
 
-impl Default for Msaa {
-    fn default() -> Self {
-        Self {
-            gl: None,
-            context: None,
-            targets: [None; CACHE_SIZE],
-            active: None,
-            clock: 0,
-            window_format: None,
-        }
-    }
-}
-
 impl Msaa {
     /// Begin rendering to a cached multisample target.
     ///
@@ -149,17 +135,12 @@ impl Msaa {
     /// unsupported sample counts, missing GL entry points, and incomplete
     /// targets all fall back to the currently bound draw framebuffer.
     pub fn begin(&mut self, samples: u8, w: i32, h: i32, destination: Destination) {
-        self.finish();
-
+        let samples = samples as i32;
         // Discard the previous quality level immediately. At headset
         // resolutions each cached target can hold hundreds of MB.
         if let (Some(gl), Some(context)) = (self.gl, self.context) {
-            if self
-                .targets
-                .iter()
-                .flatten()
-                .any(|t| t.samples != samples as i32)
-                && unsafe { winapi::um::wingdi::wglGetCurrentContext() as usize } == context
+            if self.targets.iter().flatten().any(|t| t.samples != samples)
+                && unsafe { wglGetCurrentContext() as usize } == context
             {
                 for slot in &mut self.targets {
                     if let Some(t) = slot.take().filter(|t| t.context == context) {
@@ -172,7 +153,7 @@ impl Msaa {
             return;
         }
 
-        let context = unsafe { winapi::um::wingdi::wglGetCurrentContext() as usize };
+        let context = unsafe { wglGetCurrentContext() as usize };
         if context == 0 {
             return;
         }
@@ -180,15 +161,12 @@ impl Msaa {
             self.context = Some(context);
             self.gl = unsafe { Gl::load() };
         }
-        let Some(gl) = self.gl else {
+        let Some(gl) = self
+            .gl
+            .filter(|gl| gl.color_encoding_query && gl.max_samples >= samples)
+        else {
             return;
         };
-        if !gl.color_encoding_query {
-            return;
-        }
-        if gl.max_samples < samples as i32 {
-            return;
-        }
 
         let (previous_draw, previous_read, format) = match destination {
             Destination::Framebuffer { id, srgb } => {
@@ -207,6 +185,7 @@ impl Msaa {
                 };
                 (0, 0, format)
             }
+            #[cfg(test)]
             Destination::Query => {
                 let mut previous_draw = 0;
                 let mut previous_read = 0;
@@ -221,22 +200,13 @@ impl Msaa {
             }
         };
 
-        let key = (context, w, h, samples as i32, format);
-        let index = if let Some(index) = self.targets.iter().position(|target| {
-            target.is_some_and(|target| {
-                (
-                    target.context,
-                    target.width,
-                    target.height,
-                    target.samples,
-                    target.format,
-                ) == key
-            })
-        }) {
-            index
+        let known = |t: Target| {
+            (t.context, t.width, t.height, t.samples, t.format) == (context, w, h, samples, format)
+        };
+        let index = if let Some(i) = self.targets.iter().position(|t| t.is_some_and(known)) {
+            i
         } else {
-            let Some(target) =
-                (unsafe { Self::create_target(gl, context, w, h, samples as i32, format) })
+            let Some(target) = (unsafe { Self::create_target(gl, context, w, h, samples, format) })
             else {
                 return;
             };
@@ -264,19 +234,17 @@ impl Msaa {
         };
 
         self.clock = self.clock.wrapping_add(1);
-        if let Some(target) = self.targets[index].as_mut() {
-            target.last_used = self.clock;
-            unsafe {
-                (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, target.framebuffer);
-            }
-            self.active = Some(Active {
-                context,
-                target: index,
-                previous_draw,
-                previous_read,
-                query_scissor: destination == Destination::Query,
-            });
-        }
+        let target = self.targets[index].as_mut().unwrap();
+        target.last_used = self.clock;
+        unsafe { (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, target.framebuffer) };
+        self.active = Some(Active {
+            context,
+            target: index,
+            previous_draw,
+            previous_read,
+            #[cfg(test)]
+            query_scissor: destination == Destination::Query,
+        });
     }
 
     /// Target format matching the color encoding of the bound draw
@@ -307,7 +275,7 @@ impl Msaa {
         let Some(active) = self.active.take() else {
             return;
         };
-        let current_context = unsafe { winapi::um::wingdi::wglGetCurrentContext() as usize };
+        let current_context = unsafe { wglGetCurrentContext() as usize };
         if current_context != active.context {
             return;
         }
@@ -315,10 +283,12 @@ impl Msaa {
             return;
         };
 
+        #[cfg(test)]
         let scissor_enabled = active.query_scissor && unsafe { glIsEnabled(GL_SCISSOR_TEST) != 0 };
         unsafe {
+            #[cfg(test)]
             if scissor_enabled {
-                glDisable(GL_SCISSOR_TEST);
+                super::glDisable(GL_SCISSOR_TEST);
             }
             (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, target.framebuffer);
             (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, active.previous_draw);
@@ -335,9 +305,9 @@ impl Msaa {
                 GL_NEAREST,
             );
             (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, active.previous_read);
-            (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, active.previous_draw);
+            #[cfg(test)]
             if scissor_enabled {
-                glEnable(GL_SCISSOR_TEST);
+                super::glEnable(GL_SCISSOR_TEST);
             }
         }
     }
@@ -371,37 +341,26 @@ impl Msaa {
         (gl.gen_framebuffers)(1, &mut target.framebuffer);
         (gl.gen_renderbuffers)(1, &mut target.color);
         (gl.gen_renderbuffers)(1, &mut target.depth);
-        if target.framebuffer != 0 && target.color != 0 && target.depth != 0 {
+        let allocated = target.framebuffer != 0 && target.color != 0 && target.depth != 0;
+        if allocated {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, target.framebuffer);
-
-            (gl.bind_renderbuffer)(GL_RENDERBUFFER, target.color);
-            (gl.renderbuffer_storage_multisample)(GL_RENDERBUFFER, samples, format, width, height);
-            (gl.framebuffer_renderbuffer)(
-                GL_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_RENDERBUFFER,
-                target.color,
-            );
-
-            (gl.bind_renderbuffer)(GL_RENDERBUFFER, target.depth);
-            (gl.renderbuffer_storage_multisample)(
-                GL_RENDERBUFFER,
-                samples,
-                GL_DEPTH_COMPONENT24,
-                width,
-                height,
-            );
-            (gl.framebuffer_renderbuffer)(
-                GL_FRAMEBUFFER,
-                GL_DEPTH_ATTACHMENT,
-                GL_RENDERBUFFER,
-                target.depth,
-            );
+            for (buffer, format, attachment) in [
+                (target.color, format, GL_COLOR_ATTACHMENT0),
+                (target.depth, GL_DEPTH_COMPONENT24, GL_DEPTH_ATTACHMENT),
+            ] {
+                (gl.bind_renderbuffer)(GL_RENDERBUFFER, buffer);
+                (gl.renderbuffer_storage_multisample)(
+                    GL_RENDERBUFFER,
+                    samples,
+                    format,
+                    width,
+                    height,
+                );
+                (gl.framebuffer_renderbuffer)(GL_FRAMEBUFFER, attachment, GL_RENDERBUFFER, buffer);
+            }
         }
-        let complete = target.framebuffer != 0
-            && target.color != 0
-            && target.depth != 0
-            && (gl.check_framebuffer_status)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        let complete =
+            allocated && (gl.check_framebuffer_status)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 
         (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, previous_read as u32);
         (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, previous_draw as u32);
@@ -419,17 +378,16 @@ impl Msaa {
         if target.framebuffer != 0 {
             (gl.delete_framebuffers)(1, &target.framebuffer);
         }
-        if target.color != 0 {
-            (gl.delete_renderbuffers)(1, &target.color);
-        }
-        if target.depth != 0 {
-            (gl.delete_renderbuffers)(1, &target.depth);
+        for buffer in [target.color, target.depth] {
+            if buffer != 0 {
+                (gl.delete_renderbuffers)(1, &buffer);
+            }
         }
     }
 }
 
 impl Gl {
-    unsafe fn load() -> Option<Self> {
+    pub(crate) unsafe fn load() -> Option<Self> {
         Some(Self {
             bind_framebuffer: load_proc(&[b"glBindFramebuffer\0", b"glBindFramebufferEXT\0"])?,
             gen_framebuffers: load_proc(&[b"glGenFramebuffers\0", b"glGenFramebuffersEXT\0"])?,
@@ -459,6 +417,10 @@ impl Gl {
                 b"glFramebufferRenderbuffer\0",
                 b"glFramebufferRenderbufferEXT\0",
             ])?,
+            framebuffer_texture_2d: load_proc(&[
+                b"glFramebufferTexture2D\0",
+                b"glFramebufferTexture2DEXT\0",
+            ])?,
             blit_framebuffer: load_proc(&[b"glBlitFramebuffer\0", b"glBlitFramebufferEXT\0"])?,
             color_encoding_query: supports_color_encoding_query(),
             max_samples: {
@@ -471,10 +433,11 @@ impl Gl {
     }
 }
 
-pub(super) unsafe fn load_proc<T: Copy>(names: &[&[u8]]) -> Option<T> {
+pub(crate) unsafe fn load_proc<T: Copy>(names: &[&[u8]]) -> Option<T> {
     for name in names {
-        let pointer = wglGetProcAddress(name.as_ptr().cast::<c_char>()) as *const c_void;
-        if !pointer.is_null() && (pointer as usize) > 3 && pointer as isize != -1 {
+        let pointer = wglGetProcAddress(name.as_ptr().cast());
+        // Drivers return any of these for a function they don't have.
+        if !matches!(pointer as isize, -1..=3) {
             return Some(transmute_copy(&pointer));
         }
     }
@@ -482,11 +445,11 @@ pub(super) unsafe fn load_proc<T: Copy>(names: &[&[u8]]) -> Option<T> {
 }
 
 unsafe fn supports_color_encoding_query() -> bool {
-    let version = glGetString(GL_VERSION);
+    let version = super::glGetString(GL_VERSION);
     if version.is_null() {
         return false;
     }
-    let version = CStr::from_ptr(version.cast::<c_char>()).to_bytes();
+    let version = CStr::from_ptr(version).to_bytes();
     let Some(dot) = version.iter().position(|byte| *byte == b'.') else {
         return false;
     };
@@ -498,11 +461,11 @@ unsafe fn supports_color_encoding_query() -> bool {
         return true;
     }
 
-    let extensions = glGetString(GL_EXTENSIONS);
+    let extensions = super::glGetString(GL_EXTENSIONS);
     if extensions.is_null() {
         return false;
     }
-    CStr::from_ptr(extensions.cast::<c_char>())
+    CStr::from_ptr(extensions)
         .to_bytes()
         .split(|byte| byte.is_ascii_whitespace())
         .any(|extension| {
@@ -515,7 +478,7 @@ impl Drop for Msaa {
         let Some(context) = self.context else {
             return;
         };
-        let current_context = unsafe { winapi::um::wingdi::wglGetCurrentContext() as usize };
+        let current_context = unsafe { wglGetCurrentContext() as usize };
         if context != current_context {
             return;
         }
@@ -549,7 +512,6 @@ pub(crate) struct StereoBench {
     queries: [u32; QUERIES],
     pending: [bool; QUERIES],
     next: usize,
-    active: bool,
     delete_queries: DeleteQueries,
     begin_query: BeginQuery,
     end_query: EndQuery,
@@ -562,7 +524,7 @@ impl StereoBench {
     pub(crate) fn new(width: i32, height: i32) -> Option<Self> {
         unsafe {
             let gl = Gl::load()?;
-            let context = winapi::um::wingdi::wglGetCurrentContext() as usize;
+            let context = wglGetCurrentContext() as usize;
             let gen_queries: GenQueries = load_proc(&[b"glGenQueries\0"])?;
             let delete_queries: DeleteQueries = load_proc(&[b"glDeleteQueries\0"])?;
             let begin_query: BeginQuery = load_proc(&[b"glBeginQuery\0"])?;
@@ -583,7 +545,6 @@ impl StereoBench {
                 queries,
                 pending: [false; QUERIES],
                 next: 0,
-                active: false,
                 delete_queries,
                 begin_query,
                 end_query,
@@ -610,20 +571,16 @@ impl StereoBench {
         let slot = self.next % QUERIES;
         self.collect(slot);
         unsafe { (self.begin_query)(GL_TIME_ELAPSED, self.queries[slot]) };
-        self.active = true;
     }
 
     pub(crate) fn end_frame(&mut self) {
-        if self.active {
-            unsafe {
-                (self.end_query)(GL_TIME_ELAPSED);
-                // Nothing is presented here, so submit the frame explicitly.
-                super::glFlush();
-            }
-            self.pending[self.next % QUERIES] = true;
-            self.next += 1;
-            self.active = false;
+        unsafe {
+            (self.end_query)(GL_TIME_ELAPSED);
+            // Nothing is presented here, so submit the frame explicitly.
+            super::glFlush();
         }
+        self.pending[self.next % QUERIES] = true;
+        self.next += 1;
     }
 
     /// Wait for outstanding queries, then return the mean GPU milliseconds
@@ -638,26 +595,20 @@ impl StereoBench {
     }
 
     /// Bind one eye as the destination, the way the XR swapchain is bound.
-    pub(crate) fn bind_eye(&self, eye: usize) {
-        unsafe { (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, self.eyes[eye].framebuffer) };
+    pub(crate) fn bind_eye(&self, eye: usize) -> Destination {
+        let id = self.eyes[eye].framebuffer;
+        unsafe { (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, id) };
+        Destination::Framebuffer { id, srgb: true }
     }
 
     pub(crate) fn unbind(&self) {
         unsafe { (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0) };
     }
-
-    /// How `bind_eye` leaves the framebuffer bindings.
-    pub(crate) fn destination(&self, eye: usize) -> Destination {
-        Destination::Framebuffer {
-            id: self.eyes[eye].framebuffer,
-            srgb: self.eyes[eye].format == GL_SRGB8_ALPHA8,
-        }
-    }
 }
 
 impl Drop for StereoBench {
     fn drop(&mut self) {
-        if unsafe { winapi::um::wingdi::wglGetCurrentContext() as usize } != self.context {
+        if unsafe { wglGetCurrentContext() as usize } != self.context {
             return;
         }
         unsafe {
@@ -678,15 +629,11 @@ pub(crate) fn check_stereo(draw: &mut super::Draw) {
     let Some(gl) = (unsafe { Gl::load() }) else {
         return;
     };
-    let mut max = 0;
-    unsafe {
-        glGetIntegerv(GL_MAX_SAMPLES, &mut max);
-    }
-    if max < 4 || !gl.color_encoding_query {
+    if gl.max_samples < 4 || !gl.color_encoding_query {
         return;
     }
     let old = draw.samples;
-    let context = unsafe { winapi::um::wingdi::wglGetCurrentContext() as usize };
+    let context = unsafe { wglGetCurrentContext() as usize };
     unsafe {
         for format in [GL_SRGB8_ALPHA8, GL_RGBA8] {
             let eye = Msaa::create_target(gl, context, 480, 512, 0, format).unwrap();

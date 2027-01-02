@@ -1,14 +1,13 @@
-//! Small, offline reader for BeatLeader's BSOR replay container.
-//!
-//! Identity and device fields are skipped. Playback and motion audits decode poses.
+//! BeatLeader BSOR reader. Only playback and motion audits decode poses.
 
 use crate::math::{Pose, V};
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 
-const MAGIC: i32 = 0x442d_3d69;
-const MAX_ITEMS: usize = 2_000_000;
+pub(crate) const MAGIC: i32 = 0x442d_3d69;
+pub(crate) const MAX_ITEMS: usize = 2_000_000;
+pub(crate) const MAX_CUSTOM_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct Replay {
@@ -109,7 +108,7 @@ pub struct Wall {
 /// Reads a BSOR file without exposing personal metadata or replay pose data.
 pub fn read(path: &Path) -> Result<Replay> {
     let bytes = without_poses(path).with_context(|| format!("reading BSOR {}", path.display()))?;
-    parse(&bytes).with_context(|| format!("parsing BSOR {}", path.display()))
+    decode(&bytes, None).with_context(|| format!("parsing BSOR {}", path.display()))
 }
 
 /// The file with an empty frame list. Poses are most of a replay, so they stay on the disk.
@@ -145,10 +144,6 @@ fn frame_list(bytes: &[u8]) -> Option<(usize, usize)> {
     let list = r.offset;
     let count = r.count("frames").ok()?;
     Some((list, r.offset + count * 92))
-}
-
-fn parse(bytes: &[u8]) -> Result<Replay> {
-    decode(bytes, None)
 }
 
 pub fn motion(path: &Path) -> Result<(Replay, Motion)> {
@@ -189,7 +184,7 @@ fn decode(bytes: &[u8], mut motion: Option<&mut Motion>) -> Result<Replay> {
     let mut replay = Replay::default();
     let mut speeds = Vec::new();
     let mut has_info = false;
-    while !r.is_done() {
+    while r.remaining() != 0 {
         match r.u8()? {
             0 => {
                 ensure!(!has_info, "duplicate BSOR info");
@@ -215,7 +210,7 @@ fn decode(bytes: &[u8], mut motion: Option<&mut Motion>) -> Result<Replay> {
                         });
                     }
                 } else {
-                    skip_frames(&mut r)?
+                    r.skip_records(92, "frames")?;
                 }
             }
             2 => read_notes(
@@ -232,7 +227,7 @@ fn decode(bytes: &[u8], mut motion: Option<&mut Motion>) -> Result<Replay> {
                     }
                     m.heights.sort_by(|a, b| a.0.total_cmp(&b.0));
                 } else {
-                    skip_fixed_records(&mut r, 8, "height")?
+                    r.skip_records(8, "height")?;
                 }
             }
             5 => {
@@ -244,7 +239,7 @@ fn decode(bytes: &[u8], mut motion: Option<&mut Motion>) -> Result<Replay> {
                     }
                     m.pauses.sort_by(|a, b| a.0.total_cmp(&b.0));
                 } else {
-                    skip_fixed_records(&mut r, 12, "pause")?;
+                    r.skip_records(12, "pause")?;
                 }
             }
             6 => r.skip(56)?, // Two position/quaternion saber offsets.
@@ -267,16 +262,10 @@ fn decode(bytes: &[u8], mut motion: Option<&mut Motion>) -> Result<Replay> {
 fn read_info(r: &mut Reader<'_>, replay: &mut Replay, motion: Option<&mut Motion>) -> Result<()> {
     r.skip_string()?; // BeatLeader plugin version.
     replay.version = r.string()?;
-    r.skip_string()?; // Timestamp.
-
-    // These strings can identify a player or their hardware. Consume without decoding
-    // or retaining them, since none is part of the verifier API.
-    r.skip_string()?; // Player ID.
-    r.skip_string()?; // Player name.
-    r.skip_string()?; // Platform.
-    r.skip_string()?; // Tracking system.
-    r.skip_string()?; // HMD.
-    r.skip_string()?; // Controller.
+    // Skip timestamp, player ID, name, platform, tracking system, HMD and controller.
+    for _ in 0..7 {
+        r.skip_string()?;
+    }
 
     let hash = r.string()?;
     let title = r.string()?;
@@ -302,11 +291,6 @@ fn read_info(r: &mut Reader<'_>, replay: &mut Replay, motion: Option<&mut Motion
     replay.fail_time = r.f32()?;
     let _speed = r.f32()?;
     Ok(())
-}
-
-fn skip_frames(r: &mut Reader<'_>) -> Result<()> {
-    let count = r.count("frames")?;
-    r.skip_records(count, 92)
 }
 
 fn read_notes(
@@ -355,7 +339,7 @@ fn read_notes(
             grid: [(raw_id / (10 * unit)) % 10, (raw_id / unit) % 10],
             time,
             beat_time,
-            kind: normalized_kind(raw_id, event),
+            kind: normalized_kind(raw_id),
             event,
             before,
             after,
@@ -365,25 +349,16 @@ fn read_notes(
     Ok(())
 }
 
-fn normalized_kind(raw_id: i32, event: i32) -> i32 {
-    // Legacy IDs use four decimal digits per field. Newer IDs reserve seven digits
-    // for scoring type and grid position. This width rule matches ChroViewer's parser.
-    let id = i64::from(raw_id);
-    let scoring_divisor = if raw_id < 100_000 {
-        10_000_i64
-    } else {
-        10_000_000_i64
-    };
-    let raw_scoring_type = id.div_euclid(scoring_divisor);
-    match raw_scoring_type {
-        3 => 1,               // Standard tap.
-        4 | 11 => 2,          // Slider/head scoring.
-        5 => 3,               // Slider/tail scoring.
-        6 => 4,               // Chain head.
-        7 | 10 => 5,          // Link/chain element.
-        8 | 9 | 12 => 6,      // Combined scoring.
-        _ if event != 3 => 1, // ChroViewer treats unrecognized non-bomb IDs as taps.
-        _ => 1,
+fn normalized_kind(raw_id: i32) -> i32 {
+    // ChroViewer skips four digits for legacy IDs and seven for newer ones.
+    let divisor = if raw_id < 100_000 { 10_000 } else { 10_000_000 };
+    match raw_id.div_euclid(divisor) {
+        4 | 11 => 2,     // Slider head.
+        5 => 3,          // Slider tail.
+        6 => 4,          // Chain head.
+        7 | 10 => 5,     // Chain link.
+        8 | 9 | 12 => 6, // Combined scoring.
+        _ => 1,          // Standard tap (3) or unknown type.
     }
 }
 
@@ -395,7 +370,7 @@ fn read_walls(r: &mut Reader<'_>, walls: &mut Vec<Wall>) -> Result<()> {
         r.skip(4)?; // Packed wall ID.
         let energy = r.f32()?;
         let time = r.f32()?;
-        r.skip(4)?; // Spawn time is not part of the requested Wall API.
+        r.skip(4)?; // Spawn time.
         walls.push(Wall { time, energy });
     }
     Ok(())
@@ -408,7 +383,7 @@ fn read_custom_data(r: &mut Reader<'_>, mut motion: Option<&mut Motion>) -> Resu
         let key = r.string()?;
         let len = r.i32()?;
         ensure!(
-            (0..=32 * 1024 * 1024).contains(&len),
+            (0..=MAX_CUSTOM_BYTES as i32).contains(&len),
             "oversized BSOR custom data"
         );
         let bytes = r.take(len as usize)?;
@@ -431,11 +406,6 @@ fn read_custom_data(r: &mut Reader<'_>, mut motion: Option<&mut Motion>) -> Resu
     Ok(())
 }
 
-fn skip_fixed_records(r: &mut Reader<'_>, size: usize, label: &str) -> Result<()> {
-    let count = r.count(label)?;
-    r.skip_records(count, size)
-}
-
 struct Reader<'a> {
     bytes: &'a [u8],
     offset: usize,
@@ -444,10 +414,6 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
-    }
-
-    fn is_done(&self) -> bool {
-        self.offset == self.bytes.len()
     }
 
     fn remaining(&self) -> usize {
@@ -514,8 +480,9 @@ impl<'a> Reader<'a> {
         self.skip(len)
     }
 
-    fn skip_records(&mut self, count: usize, size: usize) -> Result<()> {
-        let len = count
+    fn skip_records(&mut self, size: usize, label: &str) -> Result<()> {
+        let len = self
+            .count(label)?
             .checked_mul(size)
             .context("BSOR record length overflow")?;
         self.skip(len)
@@ -672,7 +639,7 @@ mod tests {
         // Legacy tap miss has no cut payload.
         note(&mut bytes, 3 * 10_000 + 10, 3.0, 2.5, 2);
 
-        let replay = parse(&bytes).unwrap();
+        let replay = decode(&bytes, None).unwrap();
         assert_eq!(replay.version, "1.40.8");
         assert_eq!(replay.score, 123456);
         assert_eq!(replay.modifiers, "NF,DA");
@@ -706,7 +673,7 @@ mod tests {
         f32b(&mut bytes, 9.0);
         f32b(&mut bytes, 7.5);
 
-        let replay = parse(&bytes).unwrap();
+        let replay = decode(&bytes, None).unwrap();
         assert_eq!(
             replay.walls,
             vec![Wall {
@@ -714,8 +681,7 @@ mod tests {
                 energy: 0.75
             }]
         );
-        // The public data model has no player identity or pose members.
-        assert_eq!(replay.notes.len(), 0);
+        assert!(replay.notes.is_empty());
     }
 
     #[test]
@@ -737,7 +703,8 @@ mod tests {
         f32b(&mut bytes, 9.);
         f32b(&mut bytes, 7.5);
 
-        let path = std::env::temp_dir().join(format!("pulsecut-{}.bsor", std::process::id()));
+        let dir = crate::online::Temporary::new();
+        let path = dir.join("score.bsor");
         // Complete, cut off inside the poses, cut off after them, and a wrong frame count.
         let mut wrong = bytes.clone();
         wrong[list..list + 4].copy_from_slice(&(-1i32).to_le_bytes());
@@ -749,7 +716,7 @@ mod tests {
         ];
         for (i, file) in files.iter().enumerate() {
             std::fs::write(&path, file).unwrap();
-            match (read(&path), parse(file)) {
+            match (read(&path), decode(file, None)) {
                 (Ok(a), Ok(b)) => {
                     assert_eq!((i, a.score, a.version), (0, b.score, b.version));
                     assert_eq!((a.notes, a.walls), (b.notes, b.walls));
@@ -762,7 +729,6 @@ mod tests {
                 _ => panic!("only one reader accepts file {i}"),
             }
         }
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -775,7 +741,7 @@ mod tests {
         f32b(&mut bytes, 38.25);
         let mut m = Motion::default();
         assert_eq!(
-            parse(&bytes).unwrap().score,
+            decode(&bytes, None).unwrap().score,
             decode(&bytes, Some(&mut m)).unwrap().score
         );
         assert_eq!(m.pauses, vec![(38.25, 95.)]);
@@ -788,23 +754,23 @@ mod tests {
         let mut truncated = header();
         truncated.push(2);
         i32b(&mut truncated, 1);
-        assert!(parse(&truncated).is_err());
+        assert!(decode(&truncated, None).is_err());
 
         let mut unknown_event = header();
         unknown_event.push(2);
         i32b(&mut unknown_event, 1);
         note(&mut unknown_event, 30_010, 0.0, 0.0, 9);
-        assert!(parse(&unknown_event).is_err());
+        assert!(decode(&unknown_event, None).is_err());
     }
 
     #[test]
     fn trailing_bytes_after_custom_data_are_not_judgments() {
         let mut bytes = header();
-        assert!(parse(&bytes).is_err());
+        assert!(decode(&bytes, None).is_err());
         info(&mut bytes);
         bytes.extend([7, 0, 0, 0, 0]);
         bytes.extend([24; 128]);
-        let replay = parse(&bytes).unwrap();
+        let replay = decode(&bytes, None).unwrap();
         assert!(replay.notes.is_empty());
         assert_eq!(replay.score, 123456);
     }
@@ -822,7 +788,7 @@ mod tests {
             (11, 2),
             (12, 6),
         ] {
-            assert_eq!(normalized_kind(raw_type * 10_000_000, 0), expected);
+            assert_eq!(normalized_kind(raw_type * 10_000_000), expected);
         }
     }
 }

@@ -6,6 +6,16 @@ type Q = [f32; 4];
 const ID: Q = [0., 0., 0., 1.];
 const BASIS: [V; 3] = [V(1., 0., 0.), V(0., 1., 0.), V(0., 0., 1.)];
 
+/// Unity rotates Z, X, then Y. Each pair is the sine and cosine of a half angle.
+pub(crate) fn euler_zxy((sx, cx): (f32, f32), (sy, cy): (f32, f32), (sz, cz): (f32, f32)) -> Q {
+    [
+        cy * sx * cz + sy * cx * sz,
+        sy * cx * cz - cy * sx * sz,
+        cy * cx * sz - sy * sx * cz,
+        cy * cx * cz + sy * sx * sz,
+    ]
+}
+
 fn unit(q: Q) -> Q {
     let len = q.iter().map(|x| x * x).sum::<f32>().sqrt();
     if len < 1e-6 {
@@ -14,9 +24,6 @@ fn unit(q: Q) -> Q {
     q.map(|v| v / len)
 }
 
-fn blend(a: Q, b: Q, t: f32, spherical: bool) -> Q {
-    interpolate(a, b, t, if spherical { 0.95 } else { 0. })
-}
 fn interpolate(a: Q, mut b: Q, t: f32, spherical_below: f32) -> Q {
     let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
     if dot < 0. {
@@ -87,16 +94,11 @@ impl Note {
         let index = if viewer { seed } else { seed as f32 as f64 };
         let threshold = if viewer { 1. } else { 0.95 };
         let V(x, y, z) = ROTATIONS[index.round_ties_even().abs() as usize % ROTATIONS.len()] * 20.;
-        let (sx, cx) = (-x.to_radians() * 0.5).sin_cos();
-        let (sy, cy) = (-y.to_radians() * 0.5).sin_cos();
+        let x = (-x.to_radians() * 0.5).sin_cos();
+        let y = (-y.to_radians() * 0.5).sin_cos();
         let degrees = self.angle.to_degrees().rem_euclid(360.);
-        let (sz, cz) = ((degrees + z).to_radians() * 0.5).sin_cos();
-        let mid = [
-            cy * sx * cz + sy * cx * sz,
-            sy * cx * cz - cy * sx * sz,
-            cy * cx * sz - sy * sx * cz,
-            cy * cx * cz + sy * sx * sz,
-        ];
+        let z = ((degrees + z).to_radians() * 0.5).sin_cos();
+        let mid = euler_zxy(x, y, z);
         let phase = (u as f64 - if u < 0.25 { 0. } else { 0.25 }) * std::f32::consts::PI as f64;
         let sin = |t: f64| ((t as f32 as f64).sin() as f32).clamp(0., 1.);
         if u < 0.25 {
@@ -139,7 +141,7 @@ impl Note {
             V(head.0, y, head.2) - s.p
         };
         let up = previous.map_or(BASIS[1], |p| p[1]);
-        let q = look(way, up).map_or(base, |aim| blend(base, aim, u, false));
+        let q = look(way, up).map_or(base, |aim| interpolate(base, aim, u, 0.));
         // Transform.localRotation normalizes again, summing the squared
         // components in two different pair orders in the SIMD lanes.
         let [x, y, z, w] = q.map(|v| v * v);
@@ -170,10 +172,10 @@ mod tests {
     fn jump_blends_nearby_orientations_along_the_shorter_arc() {
         let near = [0., 0., 0.28, 0.96];
         let linear = unit([0., 0., 0.07, 0.99]);
-        assert_eq!(blend(ID, near, 0.25, true), linear);
-        assert_eq!(blend(ID, near.map(|x| -x), 0.25, true), linear);
+        assert_eq!(interpolate(ID, near, 0.25, 0.95), linear);
+        assert_eq!(interpolate(ID, near.map(|x| -x), 0.25, 0.95), linear);
         let far = [0., 0., 1., 0.];
-        let q = blend(ID, far, 0.25, true);
+        let q = interpolate(ID, far, 0.25, 0.95);
         assert!((q[2] - std::f32::consts::FRAC_PI_8.sin()).abs() < 1e-6);
         assert!((q[3] - std::f32::consts::FRAC_PI_8.cos()).abs() < 1e-6);
     }

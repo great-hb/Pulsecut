@@ -12,24 +12,18 @@ fn fetch(path: &str) -> Result<Option<Value>> {
     let body = match http::fetch(&url, HOSTS, "", http::JSON_LIMIT) {
         Ok(body) if body.is_empty() => return Ok(None),
         Ok(body) => body,
-        Err(e) => {
-            let message = e.to_string();
-            if message == http::problem(404) {
-                return Ok(None);
+        Err(e) => match e.downcast_ref::<http::Status>() {
+            Some(http::Status(404)) => return Ok(None),
+            Some(http::Status(429)) => {
+                bail!("AccSaber is rate limiting requests. Try again later.")
             }
-            if message == http::problem(429) {
-                bail!("AccSaber is rate limiting requests. Try again later.");
-            }
-            if let Some(rest) = message.strip_prefix("The service returned") {
-                bail!("AccSaber returned{rest}");
-            }
-            bail!("Could not reach AccSaber. Check your connection.");
-        }
+            Some(http::Status(code)) => bail!("AccSaber returned HTTP {code}."),
+            None => bail!("Could not reach AccSaber. Check your connection."),
+        },
     };
-    let data = serde_json::from_slice(&body);
-    Ok(Some(
-        data.map_err(|_| anyhow!("Unexpected AccSaber response."))?,
-    ))
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|_| anyhow!("Unexpected AccSaber response."))
 }
 fn rounded(v: &Value, places: usize) -> Value {
     match v {
@@ -48,15 +42,17 @@ fn fields<const N: usize>(items: [(&str, Value); N]) -> Vec<Value> {
         Value::Number(_) => Some(shown(v)),
         _ => None,
     };
-    let known = items.iter().filter_map(|(k, v)| Some(json!([k, text(v)?])));
-    known.collect()
+    items
+        .into_iter()
+        .filter_map(|(k, v)| Some(json!([k, text(&v)?])))
+        .collect()
 }
 /// "True Acc" from TRUE_ACC.
 fn title(name: &str) -> String {
     let words = name.split([' ', '_']).map(|w| {
-        let first = w.chars().next().map(|c| c.to_uppercase().to_string());
-        let rest: String = w.chars().skip(1).collect();
-        first.unwrap_or_default() + &rest.to_lowercase()
+        let mut chars = w.chars();
+        let first = chars.next().map(|c| c.to_uppercase().to_string());
+        first.unwrap_or_default() + &chars.as_str().to_lowercase()
     });
     words.collect::<Vec<_>>().join(" ")
 }
@@ -156,7 +152,8 @@ fn catalog() -> Result<Vec<Value>> {
     Ok(items)
 }
 fn chart(song: &str, mode: &str, level: &str) -> Result<Option<Value>> {
-    let same = |v: &Value| text(v).to_lowercase() == mode.to_lowercase();
+    let mode = mode.to_lowercase();
+    let same = |v: &Value| text(v).to_lowercase() == mode;
     // Like the plugin, rule out other charts with the public catalog. Its
     // entries can omit the mode, which only the detailed map then confirms.
     // A catalog outage does not prevent the individual lookup.
@@ -265,8 +262,8 @@ pub fn board(song: &str, mode: &str, level: u64, page: usize, options: &Value) -
     if stats["totalScores"].is_null() && scope == "global" {
         info.extend(fields([("Scores", data["totalElements"].clone())]));
     }
-    if !items.is_empty() && !truthy(&chart["mapAuthor"]) {
-        info.extend(fields([("Mapper", items[0]["mapAuthor"].clone())]));
+    if let Some(first) = items.first().filter(|_| !truthy(&chart["mapAuthor"])) {
+        info.extend(fields([("Mapper", first["mapAuthor"].clone())]));
     }
     let pages = whole(&data["totalPages"]).unwrap_or(0);
     let rows: Result<Vec<_>> = items.iter().map(|s| row(s, &chart, song)).collect();

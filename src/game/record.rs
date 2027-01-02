@@ -2,7 +2,6 @@
 use super::{Feedback, Game};
 use crate::{
     map::{Chart, Kind, Note},
-    math::V,
     replay::export,
 };
 use std::collections::HashMap;
@@ -47,7 +46,7 @@ pub struct Journal {
     pub combos: Vec<(f32, u32)>,
     pub multipliers: Vec<(f32, u32, f32)>,
     pub energies: Vec<(f32, f32)>,
-    pending: HashMap<usize, export::Note>,
+    pub pending: HashMap<usize, export::Note>,
     // BeatLeader's recorder keeps one uncapped value per saber. Every swing
     // that saber has open writes it, and the next one to finish takes it.
     shared: [Option<f32>; 2],
@@ -140,12 +139,7 @@ impl Journal {
         self.fresh.push((note.t, hit.event));
         cut.time = hit.t;
         cut.beat_time = note.t;
-        cut.event = match hit.fault {
-            0 => 0,
-            3 => 3,
-            4 => 2,
-            _ => 1,
-        };
+        cut.event = hit.replay_event();
         cut.hand = hit.hand;
         cut.time_deviation = note.t - hit.t;
         if hit.fault == 0 {
@@ -256,41 +250,10 @@ impl Journal {
             self.notes.push(cut);
         }
     }
-    pub fn pending_cuts(&self) -> usize {
-        self.pending.len()
-    }
     pub fn height(&mut self, time: f32, height: f32) {
         if self.heights.last().is_none_or(|p| p.1 != height) {
             self.heights.push((time, height));
         }
-    }
-}
-pub(super) fn empty_cut() -> export::Note {
-    export::Note {
-        scoring_order: 0,
-        award: (0, 0.),
-        id: 0,
-        position: V::ZERO,
-        axes: [V(1., 0., 0.), V(0., 1., 0.), V(0., 0., 1.)],
-        angle_offset: 0.,
-        gameplay: 0,
-        turn: 0,
-        time: 0.,
-        beat_time: 0.,
-        event: 0,
-        flags: [false; 4],
-        speed: 0.,
-        saber_dir: V::ZERO,
-        hand: 0,
-        time_deviation: 0.,
-        direction_deviation: 0.,
-        point: V::ZERO,
-        normal: V::ZERO,
-        distance: 0.,
-        angle: 0.,
-        before: 0.,
-        after: 0.,
-        beatleader_ratings: [0.; 2],
     }
 }
 impl Game {
@@ -311,18 +274,16 @@ impl Game {
         let h = self.feedback[hit];
         let n = &c.notes[idx];
         let sample = self.sample(c, idx, h.t);
-        let mut cut = sweep
-            .map(|s| {
-                s.export_cut(
-                    sample.p,
-                    sample.axes,
-                    n.any,
-                    n.kind,
-                    h.hand == n.hand,
-                    self.m,
-                )
-            })
-            .unwrap_or_else(empty_cut);
+        let mut cut = sweep.map_or_else(export::Note::default, |s| {
+            s.export_cut(
+                sample.p,
+                sample.axes,
+                n.any,
+                n.kind,
+                h.hand == n.hand,
+                self.m,
+            )
+        });
         cut.position = sample.p;
         cut.axes = sample.axes;
         cut.turn = n.turn;
@@ -347,8 +308,8 @@ impl Game {
 mod tests {
     use super::*;
     use crate::{
-        game::{Mods, Score},
-        math::Pose,
+        game::{points, rated_components, Mods, Score},
+        math::{Pose, V},
     };
     #[test]
     fn live_recording_observes_followthrough_and_leaves_scoring_identical() {
@@ -400,11 +361,8 @@ mod tests {
         assert_eq!(n.time, 0.5);
         assert_eq!(n.beat_time, c.notes[0].t);
         assert!(n.flags[0] && n.flags[1] && n.flags[2]);
-        let components = super::super::rated_components(Kind::Tap, n.before, n.after, n.distance);
-        assert_eq!(
-            b.score.raw,
-            u64::from(components.0 + components.1 + components.2)
-        );
+        let parts = rated_components(Kind::Tap, n.before, n.after, n.distance);
+        assert_eq!(b.score.raw, u64::from(points(Kind::Tap, parts)));
         assert!(b.score.raw > 0);
         let meta = serde_json::json!({"title":"Recorded swing","hash":"0123456789012345678901234567890123456789",
             "label":"Standard Expert","mods":"","mode":"VR","height":1.7,"start":0.,"score":b.score.raw,
@@ -420,7 +378,7 @@ mod tests {
         assert_eq!(replayed.score.energy, b.score.energy);
     }
     fn cut(j: &mut Journal, event: usize, rated: f32) {
-        let mut n = empty_cut();
+        let mut n = export::Note::default();
         n.scoring_order = event;
         n.award = (event, 0.);
         n.beatleader_ratings = [rated, 1.];
@@ -543,8 +501,8 @@ mod tests {
                 8 => Kind::Both,
                 _ => Kind::Tap,
             };
-            let (a, b, d) = super::super::rated_components(k, n.before, n.after, n.distance);
-            tally.hit(if k == Kind::Link { 20 } else { a + b + d });
+            let parts = rated_components(k, n.before, n.after, n.distance);
+            tally.hit(points(k, parts));
         }
         assert_eq!(tally.raw, g.score.raw);
     }

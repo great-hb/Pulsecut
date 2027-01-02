@@ -320,7 +320,6 @@ impl Session {
                     self.reveal();
                 }
             }
-            Save | Discard | Rail => {}
             _ => {
                 self.checkpoint();
                 let h = &mut self.draft.hud;
@@ -667,12 +666,10 @@ impl Session {
                         MUTED,
                         if self.draft.hud.selected == 6 {
                             "Choose Bar or Circular in Settings."
+                        } else if self.vr {
+                            "Move vertically for depth, horizontally for size."
                         } else {
-                            if self.vr {
-                                "Move vertically for depth, horizontally for size."
-                            } else {
-                                "Wheel for depth, Shift + wheel for size."
-                            }
+                            "Wheel for depth, Shift + wheel for size."
                         },
                     );
                 }
@@ -880,7 +877,7 @@ impl App {
         hud::display(d, &session.chart, &session.game, 63., 150., false, true);
         if vr {
             feet(d);
-            d.blades(hands);
+            d.poses = hands;
             self.feedback.hover(targets, self.prefs.haptics);
             for j in 0..2 {
                 if let (Some(r), Some(end)) = (rays[j], ends[j]) {
@@ -1026,12 +1023,12 @@ pub(super) fn walkthrough(
 ) -> Result<()> {
     let before = a.prefs.hud.value();
     let timer = a.prefs.hud.current()[6];
-    let update = |a: &mut App, p: V, down: bool, held: bool| {
-        let origin = V(0.1, 1.2, -0.25);
+    let origin = V(0.1, 1.2, -0.25);
+    let send = |a: &mut App, hand: Pose, down: bool, held: bool| {
         a.draw.clear();
         a.edit_hud(
             w,
-            [Some(camera::aim(origin, p - origin)), None],
+            [Some(hand), None],
             &Control {
                 select: [down, false],
                 held: [held, false],
@@ -1039,6 +1036,9 @@ pub(super) fn walkthrough(
             },
             false,
         );
+    };
+    let update = |a: &mut App, p: V, down: bool, held: bool| {
+        send(a, camera::aim(origin, p - origin), down, held)
     };
     let preview = |a: &mut App, name: &str| -> Result<()> {
         a.vr = false;
@@ -1072,19 +1072,9 @@ pub(super) fn walkthrough(
     );
     let p = V(timer.x, timer.y, -timer.depth);
     update(a, p, true, true);
-    let origin = V(0.1, 1.2, -0.25);
     let mut moved = camera::aim(origin, p - origin);
     moved.p = moved.p + V(0.4, 0., -0.25);
-    a.draw.clear();
-    a.edit_hud(
-        w,
-        [Some(moved), None],
-        &Control {
-            held: [true, false],
-            ..Default::default()
-        },
-        false,
-    );
+    send(a, moved, false, true);
     assert!(
         (a.hud_editor.as_ref().unwrap().draft.hud.current()[6].depth - timer.depth - 0.25).abs()
             < 0.001

@@ -47,16 +47,9 @@ impl App {
         cover(d, &self.covers, song, 153., y + 124., 178.);
         line(d, 365., y + 119., 39., 679., WHITE, &song.title);
         line(d, 365., y + 173., 25., 675., MUTED, &song.artist);
-        let w = (d.measure(mode_name(mode(&diff.label)), 22.) + 39.).clamp(133., 312.);
-        pill(
-            d,
-            365.,
-            y + 212.,
-            w,
-            41.,
-            MUTED,
-            mode_name(mode(&diff.label)),
-        );
+        let mode = mode_name(mode(&diff.label));
+        let w = (d.measure(mode, 22.) + 39.).clamp(133., 312.);
+        pill(d, 365., y + 212., w, 41., MUTED, mode);
         pill(
             d,
             378. + w,

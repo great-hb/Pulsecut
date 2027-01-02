@@ -61,7 +61,7 @@ impl Hologram {
     pub fn draw(self, d: &mut Draw, model: &Settings, trail: bool) {
         self.light(d);
         if trail {
-            Still::new(model).draw(d, 1, self.saber, self.size, &model.trail);
+            Still::new(model).draw(d, self.saber, self.size, &model.trail);
         }
     }
 
@@ -72,20 +72,20 @@ impl Hologram {
         // Radius and brightness from the inside to the outside.
         const RING: [(f32, f32); 4] = [(0.24, 0.), (0.295, 0.35), (0.305, 0.9), (0.35, 0.)];
         const SIDES: usize = 48;
-        let at = |i: usize, r: f32| {
+        let spoke = |i: usize| {
             let (sin, cos) = (i as f32 * TAU / SIDES as f32).sin_cos();
             // The flat desktop page has no perspective, so tilt it a little.
-            self.ring.point(V(cos, -0.17 * sin, 0.4 * sin) * r)
+            let v = V(cos, -0.17 * sin, 0.4 * sin);
+            RING.map(|(r, k)| (self.ring.point(v * r), glow(k)))
         };
-        for i in 0..SIDES {
-            for pair in RING.windows(2) {
-                let [(r, a), (s, b)] = [pair[0], pair[1]];
-                d.glow_quad(
-                    [at(i, r), at(i + 1, r), at(i + 1, s), at(i, s)],
-                    [glow(a), glow(a), glow(b), glow(b)],
-                    true,
-                );
+        let mut left = spoke(0);
+        for i in 1..=SIDES {
+            let right = spoke(i);
+            for j in 0..RING.len() - 1 {
+                let quad = [left[j], right[j], right[j + 1], left[j + 1]];
+                d.glow_quad(quad.map(|v| v.0), quad.map(|v| v.1), true);
             }
+            left = right;
         }
         for i in 0..8 {
             let [u, v] = [i, i + 1].map(|i| i as f32 / 4. - 1.);

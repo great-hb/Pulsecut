@@ -225,14 +225,10 @@ impl App {
             21.,
             316.,
             MUTED,
-            if m.is_some() {
-                if m.is_some_and(|m| m.source == "Pulsecut") {
-                    "Simulated base"
-                } else {
-                    "Recorded base"
-                }
-            } else {
-                "Score"
+            match m {
+                Some(m) if m.source == "Pulsecut" => "Simulated base",
+                Some(_) => "Recorded base",
+                None => "Score",
             },
         );
         mid(d, 824., 130., 53., 338., WHITE, &best);
@@ -291,10 +287,7 @@ impl App {
             stats[0] = if movie.source == "Pulsecut" {
                 ("Recorded", digits(&json!(movie.saved(self.time))))
             } else {
-                (
-                    "Duration",
-                    format!("{}:{:02}", movie.end() as u32 / 60, movie.end() as u32 % 60),
-                )
+                ("Duration", clock(movie.end()))
             };
             stats[1] = ("Source", movie.source.to_owned());
         }

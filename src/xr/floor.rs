@@ -30,7 +30,7 @@ impl Floor {
         let time = event.change_time;
         // poseInPreviousSpace is undefined when poseValid is false.
         let delta = (event.pose_valid != 0)
-            .then(|| event.pose_in_previous_space.position.y)
+            .then_some(event.pose_in_previous_space.position.y)
             .filter(|y| y.is_finite());
         let i = self.pending.partition_point(|e| e.time <= time);
         self.pending.insert(i, Change { time, space, delta });
@@ -84,7 +84,7 @@ impl Floor {
         if self.local_y.is_some()
             && self
                 .last_sample
-                .map_or(true, |last| time - last > 250_000_000)
+                .is_none_or(|last| time - last > 250_000_000)
         {
             self.recover_until = time.saturating_add(1_500_000_000);
             self.estimate = None;

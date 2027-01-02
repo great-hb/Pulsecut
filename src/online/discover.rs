@@ -60,10 +60,7 @@ fn valid(s: &str) -> Result<&str> {
 }
 fn digest(hash: &Value) -> Result<String> {
     let hash = text(hash).to_lowercase();
-    ensure!(
-        hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Invalid identifier"
-    );
+    ensure!(is_hash(&hash), "Invalid identifier");
     Ok(hash)
 }
 
@@ -116,13 +113,6 @@ fn inventory(root: &Path) -> Result<Owned> {
     Ok(owned)
 }
 
-/// A folder that disappears again, unless its content was moved away.
-struct Temporary(PathBuf);
-impl Drop for Temporary {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 fn reserved(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end();
     let stem = stem.to_uppercase();
@@ -175,7 +165,7 @@ fn unpack(root: &Path, hash: &str, title: &str, raw: &[u8]) -> Result<String> {
     ensure!(zip.len() <= 500, "Map too large");
     let parent = root.parent().context(WRONG)?;
     let temp = Temporary(parent.join(format!(".pulsecut-{}", unique())));
-    let folder = temp.0.join("song");
+    let folder = temp.join("song");
     fs::create_dir_all(&folder)?;
     let mut size = 0;
     for i in 0..zip.len() {
@@ -654,8 +644,8 @@ mod tests {
 
     #[test]
     fn only_safe_and_matching_maps_are_installed() {
-        let temp = Temporary(std::env::temp_dir().join(format!("pulsecut-{}", unique())));
-        let root = temp.0.join("levels");
+        let temp = Temporary::new();
+        let root = temp.join("levels");
         fs::create_dir_all(&root).unwrap();
         let info = br#"{"_difficultyBeatmapSets":[]}"#;
         let pack = |name: &str| {
@@ -703,10 +693,10 @@ mod tests {
             chart("AB", "sll", "Hard"),
             chart("CD", "sna", "ExpertPlus")
         ]);
-        let temp = Temporary(std::env::temp_dir().join(format!("pulsecut-{}", unique())));
-        let user = temp.0.join("UserData");
+        let temp = Temporary::new();
+        let user = temp.join("UserData");
         fs::create_dir_all(&user).unwrap();
-        let root = temp.0.join("Beat Saber_Data/CustomLevels");
+        let root = temp.join("Beat Saber_Data/CustomLevels");
         store(
             &user.join("SongDetailsCache.proto"),
             &catalog::tests::blob(),

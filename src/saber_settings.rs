@@ -1,7 +1,7 @@
 use crate::math::V;
-use serde_json::{json, Value};
+use serde_json::{json, value::Index, Value};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Settings {
     pub trail: TrailSettings,
     pub saber: SaberSettings,
@@ -36,15 +36,6 @@ pub(crate) struct SaberSettings {
     pub position: [f32; 3],
     /// Per-hand RGB multipliers for the imported saber mesh.
     pub tint: [[f32; 3]; 2],
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            trail: TrailSettings::default(),
-            saber: SaberSettings::default(),
-        }
-    }
 }
 
 impl Default for TrailSettings {
@@ -125,6 +116,7 @@ impl Settings {
 }
 
 impl SaberSettings {
+    /// From the model's frame to the saber's own, where the blade points along -Z.
     pub(crate) fn transform(&self, point: V) -> V {
         let mut p = V(
             point.0 * self.scale[0],
@@ -134,22 +126,17 @@ impl SaberSettings {
         let [rx, ry, rz] = self.rotation.map(f32::to_radians);
         p = rotate_x(p, rx);
         p = rotate_y(p, ry);
-        p = rotate_z(p, rz);
-        p + V(self.position[0], self.position[1], self.position[2])
+        p = p.rz(rz) + V(self.position[0], self.position[1], self.position[2]);
+        V(p.0, p.1, -p.2)
     }
 
     pub(crate) fn tint(&self, hand: usize, base: [f32; 4]) -> [f32; 4] {
-        let color = self.tint[hand.min(1)];
-        [
-            base[0] * color[0],
-            base[1] * color[1],
-            base[2] * color[2],
-            base[3],
-        ]
+        let [r, g, b] = self.tint[hand];
+        [base[0] * r, base[1] * g, base[2] * b, base[3]]
     }
 }
 
-fn number(value: &Value, key: &str, default: f32, min: f32, max: f32) -> f32 {
+fn number(value: &Value, key: impl Index, default: f32, min: f32, max: f32) -> f32 {
     value[key]
         .as_f64()
         .map(|n| n as f32)
@@ -166,46 +153,20 @@ fn integer(value: &Value, key: &str, default: usize, min: usize, max: usize) -> 
         .clamp(min, max)
 }
 
-fn vector(value: &Value, key: &str, default: [f32; 3], min: f32, max: f32) -> [f32; 3] {
-    let Some(values) = value[key].as_array() else {
-        return default;
-    };
-    if values.len() != 3 {
+fn vector(value: &Value, key: impl Index, default: [f32; 3], min: f32, max: f32) -> [f32; 3] {
+    let values = &value[key];
+    if values.as_array().is_none_or(|v| v.len() != 3) {
         return default;
     }
-    std::array::from_fn(|i| {
-        values[i]
-            .as_f64()
-            .map(|n| n as f32)
-            .filter(|n| n.is_finite())
-            .unwrap_or(default[i])
-            .clamp(min, max)
-    })
+    std::array::from_fn(|i| number(values, i, default[i], min, max))
 }
 
 fn colors(value: &Value, key: &str, default: [[f32; 3]; 2], min: f32, max: f32) -> [[f32; 3]; 2] {
-    let Some(values) = value[key].as_array() else {
-        return default;
-    };
-    if values.len() != 2 {
+    let values = &value[key];
+    if values.as_array().is_none_or(|v| v.len() != 2) {
         return default;
     }
-    std::array::from_fn(|hand| {
-        let Some(color) = values[hand].as_array() else {
-            return default[hand];
-        };
-        if color.len() != 3 {
-            return default[hand];
-        }
-        std::array::from_fn(|channel| {
-            color[channel]
-                .as_f64()
-                .map(|n| n as f32)
-                .filter(|n| n.is_finite())
-                .unwrap_or(default[hand][channel])
-                .clamp(min, max)
-        })
-    })
+    std::array::from_fn(|hand| vector(values, hand, default[hand], min, max))
 }
 
 fn rotate_x(p: V, angle: f32) -> V {
@@ -216,9 +177,4 @@ fn rotate_x(p: V, angle: f32) -> V {
 fn rotate_y(p: V, angle: f32) -> V {
     let (s, c) = angle.sin_cos();
     V(p.0 * c + p.2 * s, p.1, -p.0 * s + p.2 * c)
-}
-
-fn rotate_z(p: V, angle: f32) -> V {
-    let (s, c) = angle.sin_cos();
-    V(p.0 * c - p.1 * s, p.0 * s + p.1 * c, p.2)
 }

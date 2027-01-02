@@ -143,9 +143,6 @@ impl Portraits {
         self.wanted.clear();
         self.known.retain(|_, pixels| !pixels.is_empty());
     }
-    fn loading(&self) -> bool {
-        self.arriving.is_some() || !self.wanted.is_empty()
-    }
     fn poll(&mut self) {
         if let Some(rx) = &self.arriving {
             loop {
@@ -333,9 +330,6 @@ pub(super) fn digits(n: &Value) -> String {
     n.as_u64()
         .map_or_else(|| display(n), |n| grouped(&n.to_string()))
 }
-fn action(a: ScoreAction) -> Action {
-    Action::Score(a)
-}
 fn spawn<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Receiver<Result<T>> {
@@ -518,7 +512,7 @@ impl Boards {
         self.view = next.unwrap_or(self.view);
     }
     pub(super) fn loading_images(&self) -> bool {
-        self.portraits.loading()
+        self.portraits.arriving.is_some() || !self.portraits.wanted.is_empty()
     }
     #[cfg(test)]
     pub(super) fn fetching_stats(&self) -> bool {
@@ -670,7 +664,7 @@ impl Boards {
             let pick = if scope == 1 && f.country.is_empty() {
                 Action::Input(Input::Country)
             } else {
-                action(ScoreAction::Scope(scope))
+                Action::Score(ScoreAction::Scope(scope))
             };
             b(
                 d,
@@ -703,7 +697,7 @@ impl Boards {
                     46.,
                     name,
                     id == &f.context || (k == 0 && f.context.is_empty()),
-                    action(ScoreAction::Context(k)),
+                    Action::Score(ScoreAction::Context(k)),
                 );
             }
             if f.contexts.is_empty() {
@@ -729,7 +723,7 @@ impl Boards {
         );
         if h.tab != hub::ACC {
             let place = [36. + pitch, y, pitch - 14., 60.];
-            let hide = action(ScoreAction::HideNa);
+            let hide = Action::Score(ScoreAction::HideNa);
             browser::toggle(d, b, place, "Hide No Arrows", f.hide_na, hide);
         }
     }
@@ -805,16 +799,13 @@ impl Boards {
                 54.,
                 "View member scores",
                 true,
-                action(ScoreAction::Members(i)),
+                Action::Score(ScoreAction::Members(i)),
             );
             return;
         }
         let [run, more] = self.score_fields(v, &self.data);
         let linked = !matches!(h.tab, hub::HB | hub::ACC) || v["replay"].is_string();
         self.views = [true, !more.is_empty(), linked, linked];
-        if !self.views[self.view] {
-            self.view = 0;
-        }
         for (k, title) in VIEWS.into_iter().enumerate() {
             if self.views[k] {
                 b(
@@ -825,7 +816,7 @@ impl Boards {
                     48.,
                     title,
                     self.view == k,
-                    action(ScoreAction::View(k)),
+                    Action::Score(ScoreAction::View(k)),
                 );
             }
         }
@@ -1155,7 +1146,7 @@ fn draw_grid(d: &mut Draw, b: &mut Button<'_>, data: &Value, mode: usize) {
             40.,
             name,
             true,
-            action(ScoreAction::GridMode),
+            Action::Score(ScoreAction::GridMode),
         );
         if mode > 0 {
             cells = &data["groups"][mode - 1];
@@ -1249,7 +1240,7 @@ fn draw_graph(
                 "Center distribution"
             },
             distribution,
-            action(ScoreAction::Distribution),
+            Action::Score(ScoreAction::Distribution),
         );
         if distribution {
             const BASE: f32 = 562.;
@@ -1308,7 +1299,7 @@ fn draw_graph(
                 "Show per hand"
             },
             hands,
-            action(ScoreAction::Hands),
+            Action::Score(ScoreAction::Hands),
         );
     }
     if hands {
@@ -1332,22 +1323,22 @@ fn draw_graph(
         );
         rect(d, left, top + t * h - 1., w, 2., 0., [0.13, 0.18, 0.25, 1.]);
     }
+    let length = data["endTime"].as_f64().unwrap_or(0.);
     let time = |fraction: f32| {
-        let seconds = (data["endTime"].as_f64().unwrap_or(0.) * fraction as f64).round() as u32;
-        if data["endTime"].as_f64().unwrap_or(0.) > 0. {
-            format!("{}:{:02}", seconds / 60, seconds % 60)
+        if length > 0. {
+            browser::clock((length * fraction as f64).round() as f32)
         } else {
             format!("{:.0}%", fraction * 100.)
         }
     };
     let hover = (left..=left + w).contains(&pointer.0) && (top..=top + h).contains(&pointer.1);
-    let fraction = ((pointer.0 - left) / w).clamp(0., 1.);
     let (start, end) = (time(0.), time(1.));
     let end_x = left + w - d.measure(&end, 17.);
     let below = top + h + 11.;
     label(d, left, below + 0.5, 17., 180., MUTED, &start);
     label(d, end_x, below + 0.5, 17., 90., MUTED, &end);
     if hover {
+        let fraction = (pointer.0 - left) / w;
         rect(d, pointer.0 - 1., top, 2., h, 0.009, WHITE);
         // The values follow the line and stay clear of the times at both ends.
         let mut shown = vec![(time(fraction), WHITE)];

@@ -50,9 +50,6 @@ fn mods(v: &Value) -> String {
 fn count(v: &Value) -> i64 {
     whole(v).unwrap_or(0).max(0)
 }
-fn full(v: &Value) -> Value {
-    or(v, &Value::Null).clone()
-}
 
 pub fn row(item: &Value, index: usize) -> Result<Value> {
     let score = if item["score"].is_object() {
@@ -188,8 +185,9 @@ pub fn board(song: &str, mode: &str, level: u64, page: usize, options: &Value) -
     );
     let country = options["country"].as_str().map(str::to_uppercase);
     ensure!(
-        country.as_ref().map_or(true, |c| c.len() == 2
-            && c.bytes().all(|b| b.is_ascii_uppercase())),
+        country
+            .as_ref()
+            .is_none_or(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase())),
         "invalid country code"
     );
     ensure!(
@@ -243,7 +241,7 @@ pub fn board(song: &str, mode: &str, level: u64, page: usize, options: &Value) -
     let meta = &response["metadata"];
     let actual = whole(&meta["page"]).map_or(page, |p| p.max(1) as usize);
     let pages = whole(pick(meta, &["totalPages", "totalPagesCount", "pages"])).filter(|p| *p >= 0);
-    let mut scores = Vec::new();
+    let mut scores = Vec::with_capacity(raw.len());
     for (i, item) in raw.iter().enumerate() {
         scores.push(row(item, (actual - 1) * PAGE + i + 1)?);
     }

@@ -177,14 +177,11 @@ fn block(data: &[u8; 16]) -> [[u8; 4]; 16] {
     };
     let swapped = mode == 4 && bits.take(1) == 1;
 
+    let color = COLOR_BITS[mode];
+    let stored = [color, color, color, ALPHA_BITS[mode]];
     let mut ends = [[0; 4]; 6];
     let ends = &mut ends[..regions * 2];
-    for channel in 0..4 {
-        let count = if channel < 3 {
-            COLOR_BITS[mode]
-        } else {
-            ALPHA_BITS[mode]
-        };
+    for (channel, &count) in stored.iter().enumerate() {
         for end in ends.iter_mut() {
             end[channel] = bits.take(count);
         }
@@ -202,12 +199,7 @@ fn block(data: &[u8; 16]) -> [[u8; 4]; 16] {
         }
     }
     for end in ends.iter_mut() {
-        for (channel, value) in end.iter_mut().enumerate() {
-            let stored = if channel < 3 {
-                COLOR_BITS[mode]
-            } else {
-                ALPHA_BITS[mode]
-            };
+        for (value, &stored) in end.iter_mut().zip(&stored) {
             if stored == 0 {
                 *value = 255;
                 continue;

@@ -6,6 +6,7 @@ use crate::scene::{hologram::Hologram, MenuSurface};
 use anyhow::{ensure, Result};
 use std::{
     collections::HashMap,
+    ffi::CStr,
     mem::{size_of, zeroed},
     path::Path,
     ptr::{null, null_mut},
@@ -194,9 +195,9 @@ impl Window {
                 !gl.is_null() && wglMakeCurrent(dc, gl) != 0,
                 "OpenGL context failed"
             );
-            let func = wglGetProcAddress(b"wglSwapIntervalEXT\0".as_ptr().cast());
-            if (func as usize) > 3 && func as usize != usize::MAX {
-                let swap: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(func);
+            let swap: Option<unsafe extern "system" fn(i32) -> i32> =
+                msaa::load_proc(&[b"wglSwapIntervalEXT\0"]);
+            if let Some(swap) = swap {
                 swap(0);
             }
             Ok(Self {
@@ -223,11 +224,8 @@ impl Window {
                 match msg.message {
                     WM_QUIT => return false,
                     WM_CHAR => {
-                        if let Some(c) = char::from_u32(msg.wParam as u32) {
-                            if !c.is_control() {
-                                self.chars.push(c)
-                            }
-                        }
+                        let c = char::from_u32(msg.wParam as u32);
+                        self.chars.extend(c.filter(|c| !c.is_control()));
                     }
                     WM_KEYDOWN => {
                         if msg.lParam & (1 << 30) == 0
@@ -271,18 +269,18 @@ impl Window {
             SwapBuffers(self.dc);
         }
     }
-    pub fn finish(&self) {
+    pub fn finish() {
         unsafe {
             glFinish();
         }
     }
-    pub fn renderer(&self) -> String {
+    pub fn renderer() -> String {
         unsafe {
             let s = glGetString(0x1f01);
             if s.is_null() {
                 return "unknown".into();
             }
-            std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned()
+            CStr::from_ptr(s).to_string_lossy().into_owned()
         }
     }
     pub(crate) fn pixels(&self) -> Vec<u8> {
@@ -310,6 +308,16 @@ struct Vertex {
     p: V,
     c: C,
     uv: [f32; 2],
+}
+/// Both triangles of a quad. The corners are written out because mapping over
+/// their order compiles to several copies of every vertex.
+fn quad(points: [V; 4], colors: [C; 4]) -> [Vertex; 6] {
+    let v = |i: usize| Vertex {
+        p: points[i],
+        c: colors[i],
+        uv: [0.; 2],
+    };
+    [v(0), v(1), v(2), v(0), v(2), v(3)]
 }
 // Vertices for one draw pass. Every mutable access bumps `version`, so the
 // renderer can tell whether its vertex buffer still holds the same contents.
@@ -443,7 +451,6 @@ impl VertexBuffer {
         );
         (self.bind)(ARRAY_BUFFER, 0);
     }
-    // Read vertices from one of the buffers.
     unsafe fn read(&self, buffer: usize) {
         (self.bind)(ARRAY_BUFFER, self.buffers[buffer]);
         point_at(null());
@@ -470,6 +477,13 @@ unsafe fn point_at(vertices: *const u8) {
     glColorPointer(4, 0x1406, stride, vertices.wrapping_add(12));
     glTexCoordPointer(2, 0x1406, stride, vertices.wrapping_add(28));
 }
+fn mix(a: Vertex, b: Vertex, k: f32) -> Vertex {
+    Vertex {
+        p: a.p.mix(b.p, k),
+        c: std::array::from_fn(|i| a.c[i] + (b.c[i] - a.c[i]) * k),
+        uv: [0.; 2],
+    }
+}
 /// The part of a convex shape on one side of a horizontal edge.
 fn cut(shape: &[Vertex], edge: f32, side: f32) -> Vec<Vertex> {
     let mut out = Vec::with_capacity(shape.len() + 1);
@@ -477,12 +491,7 @@ fn cut(shape: &[Vertex], edge: f32, side: f32) -> Vec<Vertex> {
         let a = shape[(i + shape.len() - 1) % shape.len()];
         let (from, to) = ((edge - a.p.1) * side, (edge - b.p.1) * side);
         if (from >= 0.) != (to >= 0.) {
-            let k = from / (from - to);
-            out.push(Vertex {
-                p: a.p.mix(b.p, k),
-                c: std::array::from_fn(|i| a.c[i] + (b.c[i] - a.c[i]) * k),
-                uv: [0.; 2],
-            });
+            out.push(mix(a, b, from / (from - to)));
         }
         if to >= 0. {
             out.push(b);
@@ -522,11 +531,7 @@ fn bend(mut tri: [Vertex; 3], menu: MenuSurface, out: &mut Vec<Vertex>) {
     }
     let edge = |a: Vertex, b: Vertex, x: f32| {
         let k = ((x - a.p.0) / (b.p.0 - a.p.0)).clamp(0., 1.);
-        project(Vertex {
-            p: a.p.mix(b.p, k),
-            c: std::array::from_fn(|i| a.c[i] + (b.c[i] - a.c[i]) * k),
-            uv: [0.; 2],
-        })
+        project(mix(a, b, k))
     };
     for (a, b) in [(l, m), (m, r)] {
         let n = ((b.p.0 - a.p.0) / 0.082).ceil() as usize;
@@ -670,17 +675,17 @@ fn a_changed_menu_wraps_like_a_new_one() {
     let mut fewer = twins.clone();
     fewer.pop();
     let steps = [
-        (&all, 0, 0),
-        (&all, 200, 200),
-        (&changed, 200, 70),
-        (&longer, 200, 90),
-        (&shorter, 200, 40),
-        (&twins, 200, 150),
-        (&fewer, 200, 184),
+        (&all, 0),
+        (&all, 200),
+        (&changed, 70),
+        (&longer, 90),
+        (&shorter, 40),
+        (&twins, 150),
+        (&fewer, 184),
     ];
     for keyboard in [150, usize::MAX] {
         let (mut kept, mut wrapped) = (Wrapped::default(), vec![]);
-        for (i, (rows, _, same)) in steps.into_iter().enumerate() {
+        for (i, (rows, same)) in steps.into_iter().enumerate() {
             let mut fresh = vec![];
             let mut start = 0;
             for (j, &triangle) in rows.iter().enumerate() {
@@ -777,22 +782,10 @@ impl Font {
             "could not create font surface"
         );
         SelectObject(dc, bmp.cast());
-        let font = CreateFontA(
-            -44,
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            4,
-            0,
-            b"Segoe UI\0".as_ptr().cast(),
-        );
+        let create = |h, weight, name: &CStr| {
+            CreateFontA(h, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, name.as_ptr())
+        };
+        let font = create(-44, 600, c"Segoe UI");
         ensure!(!font.is_null(), "Segoe UI unavailable");
         // Use the viewer's font for the HUD and cut feedback. Register it
         // inside this process so the player needs no system font installation.
@@ -803,46 +796,13 @@ impl Font {
             null_mut(),
             &mut 0,
         );
-        let teko = if registration.is_null() {
-            null_mut()
-        } else {
-            CreateFontA(
-                -44,
-                0,
-                0,
-                0,
-                500,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                4,
-                0,
-                b"Teko Medium\0".as_ptr().cast(),
-            )
-        };
-        let large_teko = if registration.is_null() {
-            null_mut()
-        } else {
-            CreateFontA(
-                -44 * LARGE,
-                0,
-                0,
-                0,
-                500,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                4,
-                0,
-                b"Teko Medium\0".as_ptr().cast(),
-            )
-        };
+        let [teko, large_teko] = [-44, -44 * LARGE].map(|h| {
+            if registration.is_null() {
+                null_mut()
+            } else {
+                create(h, 500, c"Teko Medium")
+            }
+        });
         let mut metrics: TEXTMETRICW = zeroed();
         SelectObject(dc, if teko.is_null() { font } else { teko }.cast());
         GetTextMetricsW(dc, &mut metrics);
@@ -1016,11 +976,10 @@ impl Drop for Font {
             DeleteDC(self.dc);
             DeleteObject(self.bitmap.cast());
             DeleteObject(self.ui.cast());
-            if !self.teko.is_null() {
-                DeleteObject(self.teko.cast());
-            }
-            if !self.large_teko.is_null() {
-                DeleteObject(self.large_teko.cast());
+            for font in [self.teko, self.large_teko] {
+                if !font.is_null() {
+                    DeleteObject(font.cast());
+                }
             }
             if !self.registration.is_null() {
                 RemoveFontMemResourceEx(self.registration);
@@ -1035,7 +994,7 @@ enum Projection {
 pub struct Draw {
     msaa: std::cell::RefCell<msaa::Msaa>,
     pub samples: u8,
-    pub(crate) notes: crate::scene::notes::Batch,
+    pub(crate) notes: Option<crate::scene::notes::Batch>,
     menu: Option<MenuSurface>,
     keyboard: Option<(usize, usize, crate::scene::KeyboardPlane)>,
     curved_solids: Stream,
@@ -1087,7 +1046,7 @@ pub struct Draw {
     /// Opposite corners of the right saber's model, in its own frame.
     extent: Option<[V; 2]>,
     // Geometry that rarely changes, keyed by its inputs. See `cached_solids`.
-    cached: Vec<Option<(Vec<u32>, Vec<Vertex>)>>,
+    cached: [Option<(Vec<u32>, Vec<Vertex>)>; 2],
 }
 // Slots for `Draw::cached_solids`.
 pub const FEET_CACHE: usize = 0;
@@ -1143,12 +1102,14 @@ impl Draw {
                 poses: [None; 2],
                 hologram: None,
                 extent: None,
-                cached: Vec::new(),
+                cached: Default::default(),
             })
         }
     }
     pub fn clear(&mut self) {
-        self.notes.clear();
+        if let Some(notes) = &mut self.notes {
+            notes.clear();
+        }
         self.menu = None;
         self.keyboard = None;
         self.images.clear();
@@ -1279,15 +1240,10 @@ impl Draw {
     pub fn update_saber(&mut self, style: &crate::saber_settings::SaberSettings) {
         self.style = style.clone();
         self.halo = [None; 2];
-        self.extent = None;
-        if let Some(mesh) = &self.mesh {
+        self.extent = self.mesh.as_ref().map(|mesh| {
             let points = mesh[1].iter().flat_map(|surface| &surface.vertices);
-            let extent = bounds(points.map(|v| {
-                let v = style.transform(*v);
-                V(v.0, v.1, -v.2)
-            }));
-            self.extent = (extent[0].0 <= extent[1].0).then_some(extent);
-        }
+            bounds(points.map(|v| style.transform(*v)))
+        });
         let mut vertices = Vec::new();
         for hand in 0..2 {
             let tint = style.tint(hand, self.scheme.unwrap_or(HANDS)[hand]);
@@ -1296,13 +1252,9 @@ impl Draw {
             }
             for surface in self.mesh.iter().flat_map(|mesh| &mesh[hand]) {
                 if let Some((a, b, r)) = surface.blade() {
-                    let endpoint = |z| {
-                        let v = style.transform(V(0., 0., z));
-                        V(v.0, v.1, -v.2)
-                    };
                     self.halo[hand] = Some((
-                        endpoint(a),
-                        endpoint(b),
+                        style.transform(V(0., 0., a)),
+                        style.transform(V(0., 0., b)),
                         r * style.scale[0],
                         shade(surface.color(tint, V::ZERO), surface.halo()),
                     ));
@@ -1310,13 +1262,10 @@ impl Draw {
                 for face in surface.vertices.chunks_exact(3) {
                     let normal = (face[1] - face[0]).cross(face[2] - face[0]).unit();
                     let [r, g, b, _] = surface.color(tint, normal);
-                    vertices.extend(face.iter().map(|v| {
-                        let v = style.transform(*v);
-                        Vertex {
-                            p: V(v.0, v.1, -v.2),
-                            c: [r, g, b, 1.],
-                            uv: [0.; 2],
-                        }
+                    vertices.extend(face.iter().map(|v| Vertex {
+                        p: style.transform(*v),
+                        c: [r, g, b, 1.],
+                        uv: [0.; 2],
                     }));
                 }
             }
@@ -1335,10 +1284,7 @@ impl Draw {
         self.extent.unwrap_or_else(|| {
             const RADIUS: f32 = 0.034;
             let ends = [V(-RADIUS, -RADIUS, -0.18), V(RADIUS, RADIUS, 1.)];
-            bounds(corners(ends).map(|v| {
-                let v = self.style.transform(v);
-                V(v.0, v.1, -v.2)
-            }))
+            bounds(corners(ends).map(|v| self.style.transform(v)))
         })
     }
     pub fn tri(&mut self, p: [V; 3], c: C) {
@@ -1359,11 +1305,7 @@ impl Draw {
         } else {
             &mut self.dots
         };
-        buf.extend([0, 1, 2, 0, 2, 3].map(|i| Vertex {
-            p: points[i],
-            c: colors[i],
-            uv: [0.; 2],
-        }));
+        buf.extend_from_slice(&quad(points, colors));
     }
     pub fn wall_face(&mut self, points: [V; 4], color: C, opacity: f32) {
         // Lightweight core, before environment fog. Straight alpha blend.
@@ -1384,11 +1326,7 @@ impl Draw {
         self.wall_quad([a - r, b - r, b + r, a + r], c);
     }
     fn wall_quad(&mut self, points: [V; 4], c: C) {
-        self.wall_faces.extend([0, 1, 2, 0, 2, 3].map(|i| Vertex {
-            p: points[i],
-            c,
-            uv: [0.; 2],
-        }));
+        self.wall_faces.extend_from_slice(&quad(points, [c; 4]));
     }
     /// Whether the menu shows something within some canvas units of a point.
     /// This needs the flat menu, before it is wrapped.
@@ -1441,17 +1379,9 @@ impl Draw {
         // Rays and the standing guide stay in tracking space.
         std::mem::swap(&mut self.solids, &mut self.curved_solids);
         crate::scene::feet(self);
+        let width = if keys.is_some() { 0.0016 } else { 0.005 };
         for &(a, b, color) in rays {
-            self.bar(
-                a,
-                b,
-                if self.keyboard.is_some() {
-                    0.0016
-                } else {
-                    0.005
-                },
-                color,
-            );
+            self.bar(a, b, width, color);
         }
         std::mem::swap(&mut self.solids, &mut self.curved_solids);
     }
@@ -1463,7 +1393,7 @@ impl Draw {
     /// `key` differs from the previous call for `slot`. Otherwise the
     /// vertices it produced then are appended again unchanged.
     pub fn cached_solids(&mut self, slot: usize, key: &[u32], emit: impl FnOnce(&mut Self)) {
-        if let Some(Some((previous, vertices))) = self.cached.get(slot) {
+        if let Some((previous, vertices)) = &self.cached[slot] {
             if previous.as_slice() == key {
                 self.solids.extend_from_slice(vertices);
                 return;
@@ -1476,9 +1406,6 @@ impl Draw {
             self.letters.len(),
             "cached_solids caches solids only"
         );
-        if self.cached.len() <= slot {
-            self.cached.resize_with(slot + 1, || None);
-        }
         self.cached[slot] = Some((key.to_vec(), self.solids[start..].to_vec()));
     }
     pub fn bar(&mut self, a: V, b: V, width: f32, color: C) {
@@ -1498,17 +1425,14 @@ impl Draw {
     // Place a small instruction panel above the gaze during room calibration,
     // including when the main menu is behind the user or they look down.
     pub fn gaze_panel(&mut self, head: Pose, emit: impl FnOnce(&mut Self)) {
-        let (solids, letters) = (self.solids.len(), self.letters.len());
-        emit(self);
         let center = crate::scene::panel(600., 350., 0.);
-        for v in self.solids[solids..]
-            .iter_mut()
-            .chain(&mut self.letters[letters..])
-        {
-            v.p = head.point(V(0., 0.32, -1.3) + (v.p - center) * 0.36);
-        }
+        self.world_panel(
+            |p| head.point(V(0., 0.32, -1.3) + (p - center) * 0.36),
+            emit,
+        );
     }
-    // Draw a free-standing editor panel in the same vertex streams as gameplay.
+    /// Draw a panel in the same vertex streams as gameplay and move its points
+    /// with `map`.
     pub fn world_panel(&mut self, map: impl Fn(V) -> V, emit: impl FnOnce(&mut Self)) {
         let (s, t) = (self.solids.len(), self.letters.len());
         emit(self);
@@ -1523,16 +1447,6 @@ impl Draw {
         emit(self);
         std::mem::swap(&mut self.solids, &mut self.curved_solids);
         std::mem::swap(&mut self.letters, &mut self.curved_text);
-    }
-    pub fn menu_clock(&mut self, top: f32) {
-        let curved = self.menu.is_some();
-        if curved {
-            std::mem::swap(&mut self.letters, &mut self.curved_text);
-        }
-        crate::scene::hud::menu_clock(self, top);
-        if curved {
-            std::mem::swap(&mut self.letters, &mut self.curved_text);
-        }
     }
     pub fn score_text(&mut self, f: impl FnOnce(&mut Self, f32, f32)) {
         self.font.score = true;
@@ -1598,8 +1512,6 @@ impl Draw {
             x += g.w * h;
         }
     }
-    // Clip just the glyph quads emitted by a scrolling row. This happens in
-    // menu space, before the text is projected for either eye.
     /// Draw a list row and cut everything past the two edges.
     pub fn band(&mut self, top: f32, bottom: f32, row: impl FnOnce(&mut Self)) {
         let first = self.solids.len();
@@ -1613,6 +1525,8 @@ impl Draw {
             }
         }
     }
+    // Clip just the glyph quads emitted by a scrolling row. This happens in
+    // menu space, before the text is projected for either eye.
     pub fn text_band(&mut self, top: f32, bottom: f32, row: impl FnOnce(&mut Self)) {
         let first = self.letters.len();
         row(self);
@@ -1630,17 +1544,7 @@ impl Draw {
     // Solids and glyphs use separate draw passes. Lift both together over
     // the underlying text and covers, below the pointer.
     pub fn menu_overlay(&mut self, emit: impl FnOnce(&mut Self)) {
-        let (solid, text) = (self.solids.len(), self.letters.len());
-        emit(self);
-        for v in self.solids[solid..]
-            .iter_mut()
-            .chain(&mut self.letters[text..])
-        {
-            v.p.2 += 0.022;
-        }
-    }
-    pub fn blades(&mut self, poses: [Option<Pose>; 2]) {
-        self.poses = poses;
+        self.world_panel(|p| V(p.0, p.1, p.2 + 0.022), emit);
     }
     /// Hand, pose and size of every saber in the scene.
     fn shown_sabers(&self) -> impl Iterator<Item = (usize, Pose, f32)> + '_ {
@@ -1664,15 +1568,8 @@ impl Draw {
     ) {
         self.render_frame(eye, Projection::Perspective(fov), w, h, destination)
     }
-    // The spectator and flat menu draw to the window.
     pub fn spectator(&self, eye: Pose, fov: [f32; 4], w: i32, h: i32) {
-        self.render_frame(
-            eye,
-            Projection::Perspective(fov),
-            w,
-            h,
-            msaa::Destination::Window,
-        )
+        self.render_to(eye, fov, w, h, msaa::Destination::Window)
     }
     pub fn flat_menu(&self, half_height: f32, w: i32, h: i32) {
         let eye = Pose {
@@ -1794,7 +1691,9 @@ impl Draw {
             }
             for (i, buf) in passes.into_iter().enumerate() {
                 if i == 1 {
-                    self.notes.draw(eye.p);
+                    if let Some(notes) = &self.notes {
+                        notes.draw(eye.p);
+                    }
                 }
                 if buf.is_empty() {
                     continue;
@@ -1835,7 +1734,6 @@ impl Draw {
             if let Some(vb) = vertex_buffer.as_ref() {
                 (vb.bind)(ARRAY_BUFFER, 0);
             }
-            drop(vertex_buffer);
             glDisable(0xbc0);
             glDisable(0xde1);
             // A small additive fringe across the blade in this eye's view.
@@ -1882,8 +1780,7 @@ fn default_saber(style: &crate::saber_settings::SaberSettings, color: C, out: &m
     let ring = |z: f32, r: f32| {
         std::array::from_fn::<_, 10, _>(|j| {
             let (sin, cos) = (j as f32 * std::f32::consts::TAU / 10.).sin_cos();
-            let v = style.transform(V(r * cos, r * sin, z));
-            V(v.0, v.1, -v.2)
+            style.transform(V(r * cos, r * sin, z))
         })
     };
     let steel = [0.39, 0.47, 0.57, 1.];

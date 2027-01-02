@@ -59,31 +59,26 @@ fn render_lane(d: &mut Draw, feedback: &[Feedback], time: f32, rate: f32, hsv: &
             } else {
                 V(start.0, -0.24, -7.55) + profile_position(display.offset)
             };
-            let amount = if failure {
-                failure_movement(age / DURATION)
-            } else {
-                score_movement(age / DURATION)
-            };
-            let center = start.mix(target, amount);
+            let progress = age / DURATION;
+            let center = start.mix(target, movement(progress, failure));
             let size = if failure { FAILURE_SIZE } else { SCORE_SIZE };
             let builtin = hsv.source.is_null();
             let opacity = if failure {
-                failure_fade(age / DURATION)
+                failure_fade(progress)
             } else if builtin && hit.total * 10 <= hit.kind.max() * 9 {
-                score_fade(age / DURATION) * 0.3
+                score_fade(progress) * 0.3
             } else {
-                score_fade(age / DURATION)
+                score_fade(progress)
             };
 
             let mut lines: Vec<Vec<(&str, &Run)>> = vec![Vec::new()];
             for run in &display.runs {
-                let parts: Vec<_> = run.text.split('\n').collect();
-                for (index, line) in parts.iter().enumerate() {
+                for (index, line) in run.text.split('\n').enumerate() {
+                    if index > 0 {
+                        lines.push(Vec::new());
+                    }
                     if !line.is_empty() {
                         lines.last_mut().unwrap().push((line, run));
-                    }
-                    if index + 1 < parts.len() {
-                        lines.push(Vec::new());
                     }
                 }
             }
@@ -165,59 +160,40 @@ fn hermite(from: f32, to: f32, from_slope: f32, to_slope: f32, amount: f32) -> f
         + (cubed - squared) * to_slope
 }
 
-fn score_movement(amount: f32) -> f32 {
-    let split = 0.18576352;
+fn movement(amount: f32, failure: bool) -> f32 {
+    let (split, middle, start_slope, mid_slope) = if failure {
+        (0.15881044, 0.7196346, 4.5314064, 1.0496378)
+    } else {
+        (0.18576352, 0.62048507, 3.3401878, 1.5404444)
+    };
     if amount <= split {
         hermite(
-            0.0,
-            0.62048507,
-            3.3401878 * split,
-            1.5404444 * split,
+            0.,
+            middle,
+            start_slope * split,
+            mid_slope * split,
             amount / split,
         )
     } else {
-        let length = 1.0 - split;
+        let length = 1. - split;
         hermite(
-            0.62048507,
-            1.0,
-            1.5404444 * length,
-            0.0,
+            middle,
+            1.,
+            mid_slope * length,
+            0.,
             (amount - split) / length,
         )
     }
 }
 
 fn score_fade(amount: f32) -> f32 {
+    let ease = |progress: f32| 3.0 * progress.powi(2) - 2.0 * progress.powi(3);
     if amount < 0.2 {
-        let progress = amount / 0.2;
-        3.0 * progress.powi(2) - 2.0 * progress.powi(3)
+        ease(amount / 0.2)
     } else if amount <= 0.40029904 {
         1.0
     } else {
-        let progress = (amount - 0.40029904) / (1.0 - 0.40029904);
-        1.0 - (3.0 * progress.powi(2) - 2.0 * progress.powi(3))
-    }
-}
-
-fn failure_movement(amount: f32) -> f32 {
-    let split = 0.15881044;
-    if amount <= split {
-        hermite(
-            0.0,
-            0.7196346,
-            4.5314064 * split,
-            1.0496378 * split,
-            amount / split,
-        )
-    } else {
-        let length = 1.0 - split;
-        hermite(
-            0.7196346,
-            1.0,
-            1.0496378 * length,
-            0.0,
-            (amount - split) / length,
-        )
+        1.0 - ease((amount - 0.40029904) / (1.0 - 0.40029904))
     }
 }
 

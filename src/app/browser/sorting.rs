@@ -127,7 +127,7 @@ fn saved_sort_names_ignore_capitals() {
 pub(in crate::app) struct SortData {
     keys: Vec<Key>,
     accuracy_rows: Vec<Option<(usize, u32)>>,
-    lists: Vec<playlists::Playlist>,
+    pub lists: Vec<playlists::Playlist>,
     pub initial: Option<(usize, bool)>,
 }
 #[derive(Default)]
@@ -171,8 +171,12 @@ impl SortData {
                 .and_then(|p| fs::read(p.join(name)).ok())
                 .unwrap_or_default()
         };
-        let config: Value =
-            serde_json::from_slice(&read("BetterSongList.json")).unwrap_or_default();
+        let json = |name: &str| -> Value {
+            let bytes = read(name);
+            serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))
+                .unwrap_or_default()
+        };
+        let config = json("BetterSongList.json");
         let initial = sort_named(&config["LastSort"]).map(|i| (i, config["SortAsc"] == false));
         let (durations, ids) = parse_duration_cache(&read("SongCore/SongDurationCache.dat"));
         let extra = details::read(&read("SongDetailsCache.proto"), &ids).unwrap_or_default();
@@ -195,15 +199,10 @@ impl SortData {
                 .or_default();
             *entry = (*entry).max(value);
         };
-        let best = read("BestAccuracies.json.dat");
-        let best: Value =
-            serde_json::from_slice(best.strip_prefix(&[239, 187, 191]).unwrap_or(&best))
-                .unwrap_or_default();
+        let best = json("BestAccuracies.json.dat");
         for r in best["bestRecords"].as_array().into_iter().flatten() {
             if let (Some(h), Some(mode), Some(diff), Some(a)) = (
-                r["levelId"]
-                    .as_str()
-                    .and_then(|x| x.strip_prefix("custom_level_")),
+                level_hash(r),
                 r["type"].as_str(),
                 r["difficulty"].as_str(),
                 r["accuracy"].as_f64(),
@@ -215,8 +214,7 @@ impl SortData {
                 );
             }
         }
-        let dates: Value =
-            serde_json::from_slice(&read("LastPlayedDates.json.dat")).unwrap_or_default();
+        let dates = json("LastPlayedDates.json.dat");
         let mut recency = HashMap::new();
         for (i, r) in dates["latestRecords"]
             .as_array()
@@ -225,16 +223,11 @@ impl SortData {
             .rev()
             .enumerate()
         {
-            if let Some(h) = r["levelId"]
-                .as_str()
-                .and_then(|s| s.strip_prefix("custom_level_"))
-            {
+            if let Some(h) = level_hash(r) {
                 recency.insert(h.to_lowercase(), i);
             }
         }
-        let pb = read("SessionRecap/pb_store.json");
-        let pb: Value = serde_json::from_slice(pb.strip_prefix(&[239, 187, 191]).unwrap_or(&pb))
-            .unwrap_or_default();
+        let pb = json("SessionRecap/pb_store.json");
         for (k, r) in pb["entries"].as_object().into_iter().flatten() {
             if let Some(h) = k
                 .split('|')
@@ -283,10 +276,7 @@ impl SortData {
             .into_iter()
             .flatten()
         {
-            if let Some(hash) = record["levelId"]
-                .as_str()
-                .and_then(|id| id.strip_prefix("custom_level_"))
-            {
+            if let Some(hash) = level_hash(record) {
                 if record["validScore"] == true {
                     stats.entry(hash.to_lowercase()).or_default().add(
                         None,
@@ -307,28 +297,18 @@ impl SortData {
             .zip(downloads)
             .map(|(song, download)| {
                 let folder = folder_key(&song.audio).unwrap_or_default();
+                let hash = hashes.remove(&folder);
+                let h = hash.as_ref();
                 Key {
                     artist: song.artist.to_lowercase(),
                     title: song.title.trim().to_lowercase(),
                     mapper: song.all_mappers.to_lowercase(),
                     speed: song.diffs.iter().map(|d| d.speed).fold(0f32, f32::max),
-                    plays: hashes
-                        .get(&folder)
-                        .and_then(|h| history.get(h))
-                        .copied()
-                        .unwrap_or_default(),
-                    stats: hashes
-                        .get(&folder)
-                        .and_then(|h| stats.get(h))
-                        .copied()
-                        .unwrap_or_default(),
-                    last: hashes.get(&folder).and_then(|h| recency.get(h)).copied(),
-                    by_chart: hashes
-                        .get(&folder)
-                        .and_then(|h| charts.get(h))
-                        .cloned()
-                        .unwrap_or_default(),
-                    hash: hashes.remove(&folder),
+                    plays: h.and_then(|h| history.get(h)).copied().unwrap_or_default(),
+                    stats: h.and_then(|h| stats.get(h)).copied().unwrap_or_default(),
+                    last: h.and_then(|h| recency.get(h)).copied(),
+                    by_chart: h.and_then(|h| charts.get(h)).cloned().unwrap_or_default(),
+                    hash,
                     duration: durations.get(&folder).copied().or(song.length),
                     download,
                     details: extra.get(&folder).copied().unwrap_or_default(),
@@ -339,7 +319,7 @@ impl SortData {
             songs,
             &mut keys,
             user_data.as_deref().and_then(Path::parent),
-            &playlist_base(),
+            &crate::library::home(),
         );
         Self {
             keys,
@@ -466,10 +446,6 @@ impl SortData {
         )
         .unwrap_or(0)
     }
-    pub fn list_name(&self, f: &Filters) -> &str {
-        f.playlist
-            .map_or("All songs", |i| self.lists[i].title.as_str())
-    }
     pub(super) fn artwork(&self, first: usize) -> impl Iterator<Item = &Path> {
         self.lists
             .iter()
@@ -480,16 +456,9 @@ impl SortData {
     pub(super) fn row_value(&self, id: usize, song: &Song, order: usize, desc: bool) -> String {
         let key = &self.keys[id];
         match order {
-            2 | 9 => {
-                let stars = if order == 2 {
-                    key.details.stars
-                } else {
-                    key.details.bl_stars
-                };
-                stars.map_or_else(String::new, |s| {
-                    format!("{:.2} ★", s[desc as usize] as f32 / 100.)
-                })
-            }
+            2 | 9 => key
+                .stars(order, desc)
+                .map_or_else(String::new, |s| format!("{:.2} ★", s as f32 / 100.)),
             4 => format!("{:.0} bpm", song.bpm),
             10 => format!("{}×", key.plays),
             11 => format!("{:.1} njs", key.speed),
@@ -512,10 +481,6 @@ impl SortData {
             _ => key.duration.map_or_else(String::new, clock),
         }
     }
-    pub fn list_count(&self) -> usize {
-        self.lists.len()
-    }
-
     pub(in crate::app) fn hash(&self, i: usize) -> Option<&str> {
         self.keys.get(i)?.hash.as_deref()
     }
@@ -532,7 +497,11 @@ impl SortData {
         match sort {
             0 => dir(x.title.cmp(&y.title)),
             1 => known_first(x.download, y.download, descending),
-            2 => known_first(x.stars(descending), y.stars(descending), descending),
+            2 | 9 => known_first(
+                x.stars(sort, descending),
+                y.stars(sort, descending),
+                descending,
+            ),
             3 => known_first(
                 x.duration.map(f32::to_bits),
                 y.duration.map(f32::to_bits),
@@ -542,11 +511,6 @@ impl SortData {
             5 => known_first(x.upload(), y.upload(), descending),
             7 => dir(x.artist.cmp(&y.artist)),
             8 => dir(x.mapper.cmp(&y.mapper)),
-            9 => known_first(
-                x.details.bl_stars.map(|s| s[descending as usize]),
-                y.details.bl_stars.map(|s| s[descending as usize]),
-                descending,
-            ),
             10 => dir(x.plays.cmp(&y.plays)),
             11 => dir(x.speed.total_cmp(&y.speed)),
             12 => known_first(x.notes(), y.notes(), descending),
@@ -598,12 +562,6 @@ impl SortData {
         }
     }
 }
-fn playlist_base() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_owned))
-        .unwrap_or_default()
-}
 impl Key {
     fn density(&self) -> Option<u32> {
         Some((100. * self.notes()? as f32 / self.duration?).round() as u32)
@@ -611,8 +569,13 @@ impl Key {
     fn notes(&self) -> Option<u32> {
         (self.details.notes > 0).then_some(self.details.notes)
     }
-    fn stars(&self, desc: bool) -> Option<u32> {
-        self.details.stars.map(|s| s[desc as usize])
+    fn stars(&self, sort: usize, desc: bool) -> Option<u32> {
+        let stars = if sort == 2 {
+            self.details.stars
+        } else {
+            self.details.bl_stars
+        };
+        stars.map(|s| s[desc as usize])
     }
     fn upload(&self) -> Option<u32> {
         (self.details.uploaded > 0).then_some(self.details.uploaded)
@@ -710,12 +673,7 @@ fn finished_run(path: &Path) -> Option<Run> {
             4 => 85u64,
             5 => 20,
             _ => 115,
-        } * match count {
-            1 => 1,
-            2..=5 => 2,
-            6..=13 => 4,
-            _ => 8,
-        };
+        } * crate::game::best_multiplier(count);
     }
     if max == 0 {
         return None;
@@ -741,6 +699,11 @@ fn download_date(song: &Song) -> Option<u64> {
     Some(date.duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
+/// The hash in the level ID of a custom song.
+fn level_hash(record: &Value) -> Option<&str> {
+    record["levelId"].as_str()?.strip_prefix("custom_level_")
+}
+
 fn folder_key(audio: &Path) -> Option<String> {
     audio
         .parent()?
@@ -763,31 +726,27 @@ fn user_data_dir(songs: &[Song]) -> Option<PathBuf> {
 }
 
 fn parse_duration_cache(bytes: &[u8]) -> (HashMap<String, f32>, HashMap<String, String>) {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return (HashMap::new(), HashMap::new());
-    };
+    let value: Value = serde_json::from_slice(bytes).unwrap_or_default();
     let mut durations = HashMap::new();
     let mut ids = HashMap::new();
-    if let Some(entries) = value.as_object() {
-        for (path, entry) in entries {
-            let Some(folder) = path
-                .rsplit(|ch| ch == '\\' || ch == '/')
-                .next()
-                .filter(|name| !name.is_empty())
-            else {
-                continue;
-            };
-            let folder = folder.to_lowercase();
-            if let Some(duration) = entry["duration"]
-                .as_f64()
-                .map(|value| value as f32)
-                .filter(|value| value.is_finite() && *value > 0.)
-            {
-                durations.insert(folder.clone(), duration);
-            }
-            if let Some(id) = entry["id"].as_str() {
-                ids.insert(id.to_ascii_lowercase(), folder);
-            }
+    for (path, entry) in value.as_object().into_iter().flatten() {
+        let Some(folder) = path
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let folder = folder.to_lowercase();
+        if let Some(duration) = entry["duration"]
+            .as_f64()
+            .map(|value| value as f32)
+            .filter(|value| value.is_finite() && *value > 0.)
+        {
+            durations.insert(folder.clone(), duration);
+        }
+        if let Some(id) = entry["id"].as_str() {
+            ids.insert(id.to_ascii_lowercase(), folder);
         }
     }
     (durations, ids)

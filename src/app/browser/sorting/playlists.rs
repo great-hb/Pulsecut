@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 use std::time::SystemTime;
 
-pub(super) struct Playlist {
+pub(in crate::app) struct Playlist {
     pub title: String,
     pub positions: HashMap<usize, (usize, Vec<usize>)>,
     pub total: usize,
@@ -74,10 +74,7 @@ impl<'a> Index<'a> {
     }
     fn locate(&self, entry: &Value) -> Option<usize> {
         if let Some(id) = hash(entry) {
-            if let Some(i) = self.hashes.get(&id.to_ascii_lowercase()) {
-                return Some(*i);
-            }
-            return None;
+            return self.hashes.get(&id.to_ascii_lowercase()).copied();
         }
         if let Some(folder) = entry["pulsecutFolder"].as_str() {
             return self.folders.get(&folder.to_lowercase()).copied();
@@ -127,11 +124,6 @@ impl<'a> Index<'a> {
         })
     }
 }
-fn read(path: &Path) -> Result<Value> {
-    let bytes = fs::read_to_string(path)?;
-    Ok(serde_json::from_str(bytes.trim_start_matches('\u{feff}'))?)
-}
-
 pub(super) fn load(
     songs: &[Song],
     keys: &mut [Key],
@@ -155,22 +147,18 @@ pub(super) fn load(
     if paths.is_empty() && packs.is_empty() {
         return vec![];
     }
-    let missing: Vec<_> = songs
-        .iter()
-        .zip(keys.iter())
-        .enumerate()
-        .filter(|(_, (s, k))| k.hash.is_none() && !s.built_in && !paths.is_empty())
-        .filter_map(|(i, (s, _))| Some((i, s.audio.parent()?)))
-        .collect();
     // A standalone levels folder may have no SongCore cache.
-    for (i, folder) in missing {
-        keys[i].hash = crate::online::song_hash(folder).ok();
+    for (s, k) in songs.iter().zip(keys.iter_mut()) {
+        if k.hash.is_none() && !s.built_in && !paths.is_empty() {
+            let folder = s.audio.parent();
+            k.hash = folder.and_then(|folder| crate::online::song_hash(folder).ok());
+        }
     }
     let index = Index::new(songs, keys);
     let mut lists: Vec<_> = paths
         .into_iter()
         .filter_map(|path| {
-            let data = read(&path).ok()?;
+            let data = crate::library::read_json(&path).ok()?;
             let own =
                 path.parent() == Some(mine.as_path()) && data["customData"]["pulsecut"] == true;
             let mut list = index.read(&data, own.then(|| path.clone()))?;
@@ -252,7 +240,7 @@ impl SortData {
             .path
             .as_ref()
             .context("Imported playlist")?;
-        let mut data = read(path)?;
+        let mut data = crate::library::read_json(path)?;
         anyhow::ensure!(
             data["customData"]["pulsecut"] == true,
             "This playlist is read-only."
@@ -281,12 +269,7 @@ mod tests {
 
     #[test]
     fn edit_reload_and_match_an_import_without_songcore() -> Result<()> {
-        let base = std::env::temp_dir().join(format!(
-            "pulsecut-lists-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        ));
-        fs::create_dir(&base)?;
+        let base = crate::online::Temporary::new();
         let mut songs = vec![];
         for name in ["First", "Second"] {
             let dir = base.join(name);
@@ -346,7 +329,6 @@ mod tests {
         assert_eq!(reloaded[0].positions, HashMap::from([(0, (0, vec![]))]));
         assert_eq!(reloaded[0].total, 1);
         assert_eq!(fs::read(imported)?, bytes);
-        fs::remove_dir_all(base)?;
         Ok(())
     }
 }

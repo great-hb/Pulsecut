@@ -1,7 +1,23 @@
-//! End-to-end bookkeeping checks. No reference game required.
-use super::{motion, RATES};
-use crate::game::{tests::chart_from_json, Game, Kind, Mods, V};
+//! Plays a dense song at several frame rates and checks that every object counts once.
+use super::{tests::chart_from_json, Game, Kind, Mods, Pose, V};
 use serde_json::json;
+
+const RATES: [u32; 5] = [72, 80, 90, 120, 144];
+
+/// Wide diagonal swings with crossing hands.
+fn swing(t: f32, hand: usize) -> Pose {
+    let side = [-1., 1.][hand];
+    let a = std::f32::consts::TAU * t.rem_euclid(5.);
+    let turn = |angle: f32| (0.5 * angle).sin_cos();
+    Pose {
+        p: V(
+            side * (0.32 + 0.69 * a.cos()),
+            1.26 + 0.36 * a.sin(),
+            0.18 * (2. * a).cos() - 0.29,
+        ),
+        q: crate::map::euler_zxy(turn(1.55 * a.sin()), turn(1.3 * a.cos()), turn(a)),
+    }
+}
 
 #[test]
 #[ignore = "long offline stress test"]
@@ -80,7 +96,7 @@ fn dense_songs_keep_finalized_awards() {
                             gaps += 1;
                             None
                         } else {
-                            Some(motion(time % 40., hand))
+                            Some(swing(time, hand))
                         }
                     });
                     g.tick_frame(&chart, time, hands, V(0., 1.65, 0.), dt);

@@ -9,6 +9,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+use winapi::{
+    shared::minwindef::HKEY,
+    um::winreg::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ},
+};
 
 pub fn install() -> &'static Path {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -16,20 +20,16 @@ pub fn install() -> &'static Path {
         std::env::var_os("PULSECUT_GAME")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                games().into_iter().next().map_or_else(
-                    || {
-                        std::env::current_exe()
-                            .unwrap_or_default()
-                            .with_file_name("Game")
-                    },
-                    |(_, path)| path,
-                )
+                games()
+                    .into_iter()
+                    .next()
+                    .map_or_else(|| beside("Game"), |(_, path)| path)
             })
     })
 }
 pub const SABERS: &str = "CustomSabers";
 pub const PROFILES: &str = "HitScoreVisualizer";
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
     exe.parent().unwrap_or(Path::new("")).to_owned()
 }
@@ -50,9 +50,7 @@ pub fn default_levels() -> PathBuf {
     if songs.is_dir() && fs::read_dir(&songs).is_ok_and(|mut files| files.next().is_some()) {
         songs
     } else {
-        std::env::current_exe()
-            .unwrap_or_default()
-            .with_file_name("CustomLevels")
+        beside("CustomLevels")
     }
 }
 // Read only. Both placement and hand colors come from the first local profile.
@@ -62,8 +60,12 @@ pub(crate) fn player_data() -> Value {
     };
     let path = PathBuf::from(home)
         .join(r"AppData\LocalLow\Hyperbolic Magnetism\Beat Saber\PlayerData.dat");
-    let raw = fs::read_to_string(path).unwrap_or_default();
-    serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_default()
+    read_json(&path).unwrap_or_default()
+}
+/// Read a JSON file that may begin with a byte order mark.
+pub fn read_json(path: &Path) -> Result<Value> {
+    let text = fs::read_to_string(path)?;
+    Ok(serde_json::from_str(text.trim_start_matches('\u{feff}'))?)
 }
 pub fn gameplay_modifiers() -> Value {
     player_data()["localPlayers"][0]["gameplayModifiers"].clone()
@@ -170,16 +172,16 @@ pub struct Folder {
     pub path: PathBuf,
 }
 const LEVELS: &str = r"Beat Saber_Data\CustomLevels";
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
-fn user_setting(key: &str, name: &str) -> Option<String> {
-    use winapi::um::winreg::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+/// A text that another program saved in the registry.
+pub(crate) fn registry_text(root: HKEY, key: &str, name: &str) -> Option<String> {
     let mut text = [0u16; 1024];
     let mut size = std::mem::size_of_val(&text) as u32;
     let code = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             wide(key).as_ptr(),
             wide(name).as_ptr(),
             RRF_RT_REG_SZ,
@@ -194,7 +196,7 @@ fn user_setting(key: &str, name: &str) -> Option<String> {
 fn user_keys(key: &str) -> Vec<String> {
     use winapi::um::{
         winnt::KEY_READ,
-        winreg::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY_CURRENT_USER},
+        winreg::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW},
     };
     let mut names = vec![];
     unsafe {
@@ -246,7 +248,7 @@ fn steam_libraries(vdf: &str) -> Vec<PathBuf> {
 }
 /// Games installed through Steam, then through the Meta app.
 fn games() -> Vec<(&'static str, PathBuf)> {
-    let steam = user_setting(r"Software\Valve\Steam", "SteamPath")
+    let steam = registry_text(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")
         .map(|path| PathBuf::from(path.replace('/', r"\")))
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_default()).join("Steam")
@@ -260,7 +262,9 @@ fn games() -> Vec<(&'static str, PathBuf)> {
         .collect();
     let meta = r"Software\Oculus VR, LLC\Oculus\Libraries";
     for id in user_keys(meta) {
-        if let Some(path) = user_setting(&format!(r"{meta}\{id}"), "OriginalPath") {
+        if let Some(path) =
+            registry_text(HKEY_CURRENT_USER, &format!(r"{meta}\{id}"), "OriginalPath")
+        {
             let path = Path::new(&path).join(r"Software\hyperbolic-magnetism-beat-saber");
             games.push(("Meta", path));
         }
@@ -295,10 +299,7 @@ fn managed() -> Vec<PathBuf> {
 }
 /// Song folders on this computer, including the current one.
 pub fn folders(current: &Path) -> Vec<Folder> {
-    let mut found = vec![];
-    if let Ok(exe) = std::env::current_exe() {
-        found.push(("Pulsecut songs".into(), exe.with_file_name("CustomLevels")));
-    }
+    let mut found = vec![("Pulsecut songs".to_owned(), beside("CustomLevels"))];
     for (store, path) in games() {
         found.push((format!("Beat Saber from {store}"), path.join(LEVELS)));
     }
@@ -352,66 +353,44 @@ pub fn levels_in(path: PathBuf) -> PathBuf {
 }
 /// Ask for a folder with the Windows dialog. Blocks until it closes.
 pub fn pick_folder() -> Option<PathBuf> {
-    use std::{os::windows::ffi::OsStringExt, ptr::null_mut};
+    use crate::com::{self, ok, Com};
+    use std::ptr::null_mut;
     use winapi::{
-        shared::wtypesbase::CLSCTX_INPROC_SERVER,
         um::{
-            combaseapi::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+            combaseapi::CoTaskMemFree,
             objbase::COINIT_APARTMENTTHREADED,
             shobjidl::{IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS},
             shobjidl_core::{FileOpenDialog, SIGDN_FILESYSPATH},
         },
-        Class, Interface,
+        Class,
     };
-    unsafe {
-        if CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) < 0 {
-            return None;
-        }
-        let mut dialog: *mut IFileOpenDialog = null_mut();
-        let made = CoCreateInstance(
-            &FileOpenDialog::uuidof(),
-            null_mut(),
-            CLSCTX_INPROC_SERVER,
-            &IFileOpenDialog::uuidof(),
-            (&mut dialog as *mut *mut IFileOpenDialog).cast(),
-        );
-        let mut picked = None;
-        if made >= 0 && !dialog.is_null() {
-            let dialog = &*dialog;
-            let mut item = null_mut();
-            dialog.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-            dialog.SetTitle(wide("Choose a song folder").as_ptr());
-            if dialog.Show(null_mut()) >= 0 && dialog.GetResult(&mut item) >= 0 {
-                let mut name = null_mut();
-                if (*item).GetDisplayName(SIGDN_FILESYSPATH, &mut name) >= 0 {
-                    let size = (0..).take_while(|&i| *name.add(i) != 0).count();
-                    let text = std::slice::from_raw_parts(name, size);
-                    picked = Some(std::ffi::OsString::from_wide(text).into());
-                    CoTaskMemFree(name.cast());
-                }
-                (*item).Release();
-            }
-            dialog.Release();
-        }
-        CoUninitialize();
-        picked
-    }
+    com::with(COINIT_APARTMENTTHREADED, || unsafe {
+        let dialog = Com::<IFileOpenDialog>::create(&FileOpenDialog::uuidof())?;
+        dialog.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        dialog.SetTitle(wide("Choose a song folder").as_ptr());
+        ok(dialog.Show(null_mut()))?;
+        let item = Com::new(|p| dialog.GetResult(p))?;
+        let mut name = null_mut();
+        ok(item.GetDisplayName(SIGDN_FILESYSPATH, &mut name))?;
+        let folder = com::text(name).into();
+        CoTaskMemFree(name.cast());
+        Some(folder)
+    })
 }
 #[test]
 fn finds_song_folders() -> Result<()> {
     let vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\Steam Library\"\n\t\t\"label\"\t\t\"path\"\n";
     assert_eq!(steam_libraries(vdf), [PathBuf::from(r"D:\Steam Library")]);
-    let dir = std::env::temp_dir().join(format!("pulsecut-folders-{}", std::process::id()));
+    let dir = crate::online::Temporary::new();
     let levels = dir.join(LEVELS);
     let song = levels.join("one");
     fs::create_dir_all(&song)?;
     fs::write(song.join("Info.dat"), "{}")?;
-    for path in [&dir, &dir.join("Beat Saber_Data"), &levels, &song] {
+    for path in [&dir.0, &dir.join("Beat Saber_Data"), &levels, &song] {
         assert_eq!(levels_in(path.clone()), levels);
     }
     let list = folders(&levels);
     assert_eq!(list.iter().filter(|f| f.path == levels).count(), 1);
-    fs::remove_dir_all(dir)?;
     Ok(())
 }
 pub struct Picker {
@@ -434,7 +413,7 @@ impl Picker {
             } else {
                 path.parent().unwrap_or(Path::new("."))
             };
-            return Self::new(dir, ext, path.clone());
+            return Self::new(dir, ext, &path);
         }
         let dir = folder.map_or_else(|| beside(name), Path::to_owned);
         if folder.is_none() {
@@ -442,9 +421,9 @@ impl Picker {
                 eprintln!("Could not create {}. {e}", dir.display());
             }
         }
-        Self::new(&dir, ext, saved.unwrap_or(Path::new("")).to_owned())
+        Self::new(&dir, ext, saved.unwrap_or(Path::new("")))
     }
-    pub fn new(dir: &Path, ext: &str, default: PathBuf) -> Self {
+    fn new(dir: &Path, ext: &str, default: &Path) -> Self {
         let mut files: Vec<_> = fs::read_dir(dir)
             .into_iter()
             .flatten()
@@ -459,10 +438,10 @@ impl Picker {
             .collect();
         files.sort();
         files.insert(0, PathBuf::new());
-        if !files.contains(&default) && default.is_file() {
-            files.push(default.clone())
+        if !files.iter().any(|p| p == default) && default.is_file() {
+            files.push(default.to_owned())
         }
-        let index = files.iter().position(|p| p == &default).unwrap_or(0);
+        let index = files.iter().position(|p| p == default).unwrap_or(0);
         Self { files, index }
     }
     pub fn current(&self) -> Option<&Path> {
@@ -480,7 +459,7 @@ impl Picker {
 }
 #[test]
 fn pickers_use_the_configured_folder_and_keep_saved_files() {
-    let dir = std::env::temp_dir().join(format!("pulsecut-picker-{}", std::process::id()));
+    let dir = crate::online::Temporary::new();
     let other = dir.join("other");
     fs::create_dir_all(&other).unwrap();
     let (first, second) = (dir.join("a.json"), other.join("b.json"));
@@ -502,7 +481,6 @@ fn pickers_use_the_configured_folder_and_keep_saved_files() {
         Some(&first),
     );
     assert_eq!(given.files, [PathBuf::new(), second]);
-    fs::remove_dir_all(dir).unwrap();
 
     // The default folder is created beside the executable.
     let name = format!("picker-{}", std::process::id());
@@ -512,12 +490,10 @@ fn pickers_use_the_configured_folder_and_keep_saved_files() {
 }
 pub fn check(root: &Path, saber: Option<&Path>, all: bool) -> Result<()> {
     if let Some(saber) = saber {
-        let mesh = crate::saber::load(saber)?.sabers;
-        println!(
-            "Saber triangles {} / {}",
-            mesh[0].iter().map(|m| m.vertices.len() / 3).sum::<usize>(),
-            mesh[1].iter().map(|m| m.vertices.len() / 3).sum::<usize>()
-        );
+        let [left, right] = crate::saber::load(saber)?
+            .sabers
+            .map(|mesh| mesh.iter().map(|m| m.vertices.len() / 3).sum::<usize>());
+        println!("Saber triangles {left} / {right}");
     }
     let songs = songs(root)?;
     println!("{} songs", songs.len());
@@ -553,20 +529,15 @@ pub fn check(root: &Path, saber: Option<&Path>, all: bool) -> Result<()> {
         Ok([valid, empty, failed])
     };
     let subset = if all { &songs[..] } else { &songs[..1] };
-    let [valid, empty, failed] = std::thread::scope(|s| -> Result<[usize; 3]> {
-        let workers: Vec<_> = subset
-            .chunks(subset.len().div_ceil(6))
-            .map(|chunk| s.spawn(move || scan(chunk)))
-            .collect();
-        let mut counts = [0; 3];
-        for worker in workers {
-            let tally = worker.join().unwrap()?;
-            for i in 0..3 {
-                counts[i] += tally[i]
-            }
+    let chunks: Vec<_> = subset.chunks(subset.len().div_ceil(6)).collect();
+    let mut counts = [0; 3];
+    for tally in spread(&chunks, |chunk| Some(scan(chunk))) {
+        let tally = tally?;
+        for i in 0..3 {
+            counts[i] += tally[i]
         }
-        Ok(counts)
-    })?;
+    }
+    let [valid, empty, failed] = counts;
     println!("{valid} charts parsed, {empty} without supported gameplay objects, {failed} read or parse errors");
     ensure!(valid > 0, "no valid difficulties");
     Ok(())
@@ -620,103 +591,16 @@ fn verify(chart: &map::Chart) -> Result<()> {
     Ok(())
 }
 impl Board {
-    pub fn played_files(&self) -> impl Iterator<Item = &Path> {
-        self.rows
-            .iter()
-            .filter_map(|v| v["file"].as_str().map(Path::new))
-    }
-    pub fn load(songs: &[Song], path: PathBuf, dir: &Path) -> Self {
-        use crate::replay;
-        use std::collections::HashMap;
+    pub fn load(path: PathBuf, dir: &Path) -> Self {
         let mut rows: Vec<Value> = fs::read_to_string(&path)
             .unwrap_or_default()
             .lines()
             .filter_map(|s| serde_json::from_str(s).ok())
             .collect();
-        // Older scores lack a filename. Index only missing links, off the render thread.
-        let charts: HashMap<_, _> = songs
-            .iter()
-            .flat_map(|s| &s.diffs)
-            .map(|d| (d.file.as_path(), d))
-            .collect();
-        let mut missing = HashMap::new();
-        for (i, row) in rows.iter_mut().enumerate() {
+        for row in &mut rows {
             if let Some(name) = row["recording"].as_str() {
-                if !replay::recording_file(dir, name).is_some_and(|p| p.is_file()) {
+                if !crate::replay::recording_file(dir, name).is_some_and(|p| p.is_file()) {
                     row["recording"] = Value::Null;
-                }
-                continue;
-            }
-            let (Some(file), Some(score), Some(combo)) = (
-                row["file"].as_str(),
-                row["score"].as_u64(),
-                row["combo"].as_u64(),
-            ) else {
-                continue;
-            };
-            let Some(diff) = charts.get(Path::new(file)) else {
-                continue;
-            };
-            let Some(folder) = diff
-                .file
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|v| v.to_str())
-            else {
-                continue;
-            };
-            let key = (
-                folder,
-                diff.label.as_str(),
-                score,
-                combo,
-                row["mode"] == "VR",
-            );
-            missing
-                .entry(key)
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(i));
-        }
-        if !missing.is_empty() {
-            let mut candidates = HashMap::new();
-            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                let Some(file) = replay::recording_file(dir, name) else {
-                    continue;
-                };
-                let Some(r) = replay::clear_review(&file) else {
-                    continue;
-                };
-                let (Some(label), Some(score), Some(combo), Some(vr)) = (
-                    r["label"].as_str(),
-                    r["adjusted"].as_u64(),
-                    r["combo"].as_u64(),
-                    r["vr"].as_bool(),
-                ) else {
-                    continue;
-                };
-                let Ok(meta) = replay::local_header(&file) else {
-                    continue;
-                };
-                if meta["score"] != r["base"] || meta["label"] != label || meta["hash"] != r["hash"]
-                {
-                    continue;
-                }
-                let Some(folder) = meta["folder"].as_str() else {
-                    continue;
-                };
-                if let Some(Some(i)) = missing.get(&(folder, label, score, combo, vr)) {
-                    // Leave an ambiguous score unlinked, even if one match was seen earlier.
-                    candidates
-                        .entry(*i)
-                        .and_modify(|slot| *slot = None)
-                        .or_insert(Some(name.to_owned()));
-                }
-            }
-            for (i, name) in candidates {
-                if let Some(name) = name {
-                    rows[i]["recording"] = name.into();
                 }
             }
         }

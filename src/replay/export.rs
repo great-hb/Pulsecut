@@ -1,12 +1,11 @@
 //! BSOR v1 export for Pulsecut's live replay journal.
 //!
-//! BeatLeader's format is Unity-coordinate based. Pulsecut records in the
-//! reflected right-handed space used by OpenXR, so vectors and poses are
-//! converted at the boundary here.
+//! Convert OpenXR poses and vectors to BeatLeader's Unity coordinates.
 
 use crate::{
+    bsor::{MAGIC, MAX_CUSTOM_BYTES, MAX_ITEMS},
     math::{Pose, V},
-    replay::Frame,
+    replay::{Frame, MAX_FRAMES},
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -14,16 +13,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const MAGIC: i32 = 0x442d_3d69;
-const MAX_ITEMS: usize = 2_000_000;
-const MAX_FRAMES: usize = 1_200_000;
 const MAX_STRING_BYTES: usize = 65_536;
-const MAX_CUSTOM_BYTES: usize = 32 * 1024 * 1024;
 const MAX_REPLAY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_TIME: f32 = 86_400.0;
 const MAX_COMPONENT: f32 = 1_000_000.0;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Note {
     // Assigned when the game applies the multiplier, before follow-through.
     pub scoring_order: usize,
@@ -71,7 +66,6 @@ pub struct Wall {
     pub spawn_time: f32,
 }
 
-/// Encode finalized journal events as a BSOR v1 replay.
 pub fn encode(
     meta: &Value,
     frames: &[Frame],
@@ -112,26 +106,27 @@ pub fn encode(
     let fail_time = number(meta, "failTime", 0.0, MAX_TIME)?;
     let practice_speed = number(meta, "practiceSpeed", 0.0, 10.0)?;
     let offset = number(meta, "offset", -0.31, 0.31)?;
-    let score = meta
-        .get("score")
-        .and_then(Value::as_u64)
+    let score = meta["score"]
+        .as_u64()
         .context("score must be a non-negative integer")?;
     ensure!(
         score <= i32::MAX as u64,
         "score exceeds the BSOR integer limit"
     );
-    let failed = meta
-        .get("failed")
-        .and_then(Value::as_bool)
+    let failed = meta["failed"]
+        .as_bool()
         .context("failed must be a boolean")?;
     ensure!(
-        meta.get("exportComplete").and_then(Value::as_bool) == Some(true),
+        meta["exportComplete"] == true,
         "replay export is incomplete"
     );
-    let half = optional_number(meta.get("half"), "half", 0.0, 30.0)?;
-    let end_song_time = optional_number(meta.get("endSongTime"), "endSongTime", 0.0, MAX_TIME)?;
-
-    let player_name = "Local Player";
+    let optional = |key: &str, max| {
+        (!meta[key].is_null())
+            .then(|| number(meta, key, 0., max))
+            .transpose()
+    };
+    let half = optional("half", 30.)?;
+    let end_song_time = optional("endSongTime", MAX_TIME)?;
 
     let mut frame_dts = Vec::with_capacity(frames.len());
     let mut frame_pauses = Vec::with_capacity(frames.len());
@@ -181,9 +176,8 @@ pub fn encode(
         bounded(player_height, 0.4, 3.5, "height event value")?;
     }
 
-    let profile = meta.get("profile").filter(|v| !v.is_null()).cloned();
     let mut extension = json!({
-    "version": 1, "recorder":"Pulsecut", "recorderVersion":MOD_VERSION,
+        "version": 1, "recorder":"Pulsecut", "recorderVersion":MOD_VERSION,
         "offset": offset,
         "end": end,
         "endSongTime": end_song_time,
@@ -192,7 +186,7 @@ pub fn encode(
         "failed": failed,
         "frameDt": frame_dts,
         "framePause": frame_pauses,
-        "frameHands": frames.iter().map(|f| u8::from(f.hands[0].is_some()) + 2 * u8::from(f.hands[1].is_some())).collect::<Vec<_>>(),
+        "frameHands": frames.iter().map(Frame::hand_mask).collect::<Vec<_>>(),
         "exportComplete": true,
     });
     for key in [
@@ -228,8 +222,8 @@ pub fn encode(
             extension[key] = value.clone();
         }
     }
-    if let Some(profile) = profile {
-        extension["profile"] = profile;
+    if !meta["profile"].is_null() {
+        extension["profile"] = meta["profile"].clone();
     }
     let extension =
         serde_json::to_vec(&extension).context("serializing Pulsecut replay metadata")?;
@@ -238,10 +232,6 @@ pub fn encode(
         "Pulsecut replay metadata is too large"
     );
 
-    let left_handed = meta
-        .get("leftHanded")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let timestamp = match meta["timestamp"].as_u64() {
         Some(started) => started,
         None => SystemTime::now()
@@ -262,7 +252,7 @@ pub fn encode(
     )?;
     put_string(&mut out, &timestamp.to_string())?;
     put_string(&mut out, "0")?;
-    put_string(&mut out, player_name)?;
+    put_string(&mut out, "Local Player")?;
     // The server and web viewer only recognize 5, 6 or 8 bytes here.
     let platform = match meta["platform"].as_str() {
         Some(value @ ("steam" | "oculuspc")) => value,
@@ -299,19 +289,16 @@ pub fn encode(
     put_string(&mut out, &difficulty)?;
     put_i32(&mut out, score as i32);
     put_string(&mut out, &mode_name)?;
-    // The chart's intended environment for replay viewers.
     put_string(&mut out, meta["environment"].as_str().unwrap_or(""))?;
     put_string(&mut out, mods)?;
     put_f32(&mut out, jump_distance);
-    out.push(left_handed as u8);
-    put_f32(
-        &mut out,
-        if meta["autoHeight"] == true {
-            0.
-        } else {
-            height
-        },
-    );
+    out.push((meta["leftHanded"] == true) as u8);
+    let recorded_height = if meta["autoHeight"] == true {
+        0.
+    } else {
+        height
+    };
+    put_f32(&mut out, recorded_height);
     put_f32(&mut out, start);
     put_f32(&mut out, fail_time);
     put_f32(&mut out, practice_speed);
@@ -328,11 +315,9 @@ pub fn encode(
         };
         put_i32(&mut out, fps);
         put_pose(&mut out, frame.head);
-        for hand in 0..2 {
-            if let Some(pose) = frame.hands[hand] {
-                previous_hands[hand] = pose;
-            }
-            put_pose(&mut out, previous_hands[hand]);
+        for (last, hand) in previous_hands.iter_mut().zip(frame.hands) {
+            *last = hand.unwrap_or(*last);
+            put_pose(&mut out, *last);
         }
     }
 
@@ -344,9 +329,7 @@ pub fn encode(
         put_f32(&mut out, note.beat_time);
         put_i32(&mut out, note.event);
         if note.event == 0 || note.event == 1 {
-            for flag in note.flags {
-                out.push(flag as u8);
-            }
+            out.extend(note.flags.map(u8::from));
             put_f32(&mut out, note.speed);
             put_vector(&mut out, note.saber_dir);
             put_i32(&mut out, note.hand as i32);
@@ -361,10 +344,11 @@ pub fn encode(
         }
     }
 
-    out.push(3); // Walls.
-                 // BeatLeader keeps one entry until the head leaves every wall.
-    put_count(&mut out, walls.iter().filter(|w| w.penalty).count())?;
-    for wall in walls.iter().filter(|w| w.penalty) {
+    out.push(3);
+    // BeatLeader keeps one entry until the head leaves every wall.
+    let penalties = walls.iter().filter(|w| w.penalty);
+    put_count(&mut out, penalties.clone().count())?;
+    for wall in penalties {
         put_i32(&mut out, wall.id);
         put_f32(&mut out, wall.energy);
         put_f32(&mut out, wall.time);
@@ -437,9 +421,8 @@ pub fn encode(
 }
 
 fn required_string<'a>(meta: &'a Value, key: &str) -> Result<&'a str> {
-    let value = meta
-        .get(key)
-        .and_then(Value::as_str)
+    let value = meta[key]
+        .as_str()
         .with_context(|| format!("{key} must be a string"))?;
     check_string(value, key)?;
     Ok(value)
@@ -454,19 +437,8 @@ fn check_string(value: &str, label: &str) -> Result<()> {
 }
 
 fn number(meta: &Value, key: &str, min: f32, max: f32) -> Result<f32> {
-    number_value(meta.get(key), key, min, max)
-}
-
-fn optional_number(value: Option<&Value>, key: &str, min: f32, max: f32) -> Result<Option<f32>> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => number_value(Some(value), key, min, max).map(Some),
-    }
-}
-
-fn number_value(value: Option<&Value>, key: &str, min: f32, max: f32) -> Result<f32> {
-    let raw = value
-        .and_then(Value::as_f64)
+    let raw = meta[key]
+        .as_f64()
         .with_context(|| format!("{key} must be a number"))?;
     ensure!(raw.is_finite(), "{key} must be finite");
     ensure!(
@@ -594,14 +566,8 @@ mod tests {
 
     fn note(id: i32, event: i32) -> Note {
         Note {
-            scoring_order: 0,
-            award: (0, 0.),
             id,
-            position: V::ZERO,
             axes: [V(1., 0., 0.), V(0., 1., 0.), V(0., 0., 1.)],
-            angle_offset: 0.,
-            gameplay: 0,
-            turn: 0,
             time: 1.25,
             beat_time: 1.2,
             event,
@@ -618,6 +584,7 @@ mod tests {
             before: 0.8,
             after: 0.6,
             beatleader_ratings: [0.8, 0.6],
+            ..Default::default()
         }
     }
 
@@ -842,8 +809,7 @@ mod tests {
         bad_meta["score"] = json!(i32::MAX as u64 + 1);
         assert!(encode(&bad_meta, &valid_frame, &valid_note, &[], &[]).is_err());
 
-        let mut bad_note = note(30_000_000, 4);
-        bad_note.event = 4;
+        let bad_note = note(30_000_000, 4);
         assert!(encode(&meta(), &valid_frame, &[bad_note], &[], &[]).is_err());
 
         let mut incomplete = meta();

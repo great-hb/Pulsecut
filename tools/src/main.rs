@@ -154,7 +154,7 @@ fn build(root: &Path, target: &Path, out: &Path) -> Result<()> {
 
 fn files(folder: &Path, list: &mut Vec<PathBuf>) -> Result<()> {
     let mut entries = fs::read_dir(folder)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
+    entries.sort_by_key(fs::DirEntry::file_name);
     for path in entries.into_iter().map(|entry| entry.path()) {
         if path.is_dir() {
             files(&path, list)?;

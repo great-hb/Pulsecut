@@ -1,5 +1,4 @@
 use super::*;
-use crate::online::base;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -9,6 +8,9 @@ use layout::{card, detail, picker, sidebar, FIELD, LILAC, MINT, SOFT};
 const SIZE: usize = 7;
 fn artwork(x: &Value) -> &str {
     x["art"].as_str().unwrap_or(field(x, "h"))
+}
+fn artwork_file(x: &Value) -> PathBuf {
+    crate::online::discover::cache().join(format!("{}.jpg", artwork(x)))
 }
 type Op = &'static str;
 #[derive(Default)]
@@ -39,7 +41,7 @@ pub(in crate::app) struct Discover {
     source: Value,
     status: String,
     seen: Vec<String>,
-    filters: [usize; 7],
+    filters: [usize; 4],
     due: Option<Instant>,
     pending: Option<(Op, Receiver<Value>)>,
     reload: bool,
@@ -58,7 +60,7 @@ impl Discover {
     pub(in crate::app) fn new(root: PathBuf) -> Self {
         Self {
             root,
-            filters: [0, 0, 0, 0, 2, 0, 0],
+            filters: [0, 2, 0, 0],
             ..Default::default()
         }
     }
@@ -83,14 +85,7 @@ impl Discover {
         if self.panel != 0 || self.picker.is_some() {
             return;
         }
-        let strength = ((axis.abs() - 0.22) / 0.78).clamp(0., 1.);
-        let delta = if strength > 0. {
-            -axis.signum()
-                * dt.min(0.06)
-                * (1.5 + 12. * strength * strength + 18.5 * strength.powi(3))
-        } else {
-            (self.top.round() - self.top) * (1. - (-22. * dt).exp())
-        };
+        let delta = scroll::stick_move(self.top, axis, dt);
         self.position(self.top + delta + step as f32);
     }
     pub(in crate::app) fn begin_drag(&mut self, hand: usize, y: f32) {
@@ -128,12 +123,7 @@ impl Discover {
             .chain(self.rows.get(self.sel))
         {
             let h = artwork(x);
-            if h.is_empty()
-                || base()
-                    .join("target/discover")
-                    .join(format!("{h}.jpg"))
-                    .exists()
-            {
+            if h.is_empty() || artwork_file(x).exists() {
                 continue;
             }
             hashes.push(h);
@@ -149,7 +139,7 @@ impl Discover {
         self.writing() || self.pack.is_some()
     }
     fn writing(&self) -> bool {
-        matches!(self.pending, Some(("download" | "playlist" | "pack", _)))
+        matches!(self.pending, Some(("download" | "playlist", _)))
     }
 }
 impl App {
@@ -180,7 +170,6 @@ impl App {
             return;
         }
         if a.open && a.panel == 0 && a.due.is_some_and(|t| Instant::now() >= t) && !a.writing() {
-            a.due = None;
             self.discover_action("go", 0);
             return;
         }
@@ -190,10 +179,8 @@ impl App {
             let write = a.writing();
             a.pending = None;
             a.status = field(&out, "error").to_owned();
-            if op == "append" && !a.status.is_empty() {
-                a.more = false;
-            }
             if !a.status.is_empty() {
+                a.more &= op != "append";
                 return;
             }
             a.status = field(&out, "message").to_owned();
@@ -223,7 +210,7 @@ impl App {
                     a.show_charts();
                 }
                 a.more = out["more"] == true;
-                if op == "pick" && !a.rows.is_empty() {
+                if op == "pick" {
                     a.seen
                         .extend(a.rows.iter().map(|x| field(x, "h").to_owned()));
                 }
@@ -251,7 +238,7 @@ impl App {
         if a.filter_action(op, i) {
             return;
         }
-        if !matches!(op, "go" | "clear" | "select" | "chart") {
+        if !matches!(op, "select" | "chart") {
             a.due = None;
         }
         if op == "search" && !a.open {
@@ -265,7 +252,6 @@ impl App {
         match op {
             "back" => {
                 a.pending = None;
-                a.due = None;
                 a.status.clear();
                 if let Some((m, p, s, j, v, b, q)) = a.history.pop() {
                     a.mode = m;
@@ -364,11 +350,10 @@ impl App {
                 a.open = true;
             }
         }
-        a.due = None;
-        let [sort, rank, nps, provider, level, fresh, style] = a.filters;
+        let [provider, level, fresh, style] = a.filters;
         let mut data = json!({"op":op,"q":a.query,"root":a.root,"page":page,"item":selected,
 "pool":selected["pool"].as_str().unwrap_or(&a.pool),"seen":a.seen,
- "sort":sort,"rank":rank,"nps":nps,"provider":provider,"level":level,"fresh":fresh==1,"style":style});
+ "provider":provider,"level":level,"fresh":fresh==1,"style":style});
         if op == "append" {
             data["op"] = json!(a.mode);
         }
@@ -404,7 +389,6 @@ impl App {
         a.status = match op {
             "download" => "Downloading…",
             "updates" => "Checking installed maps…",
-            "pack" => "Downloading missing songs…",
             "pick" => "Finding songs for you…",
             _ => "Loading…",
         }
@@ -426,11 +410,7 @@ impl App {
             .skip(a.start)
             .take(SIZE + 1)
             .chain(a.rows.get(a.sel))
-            .map(|x| {
-                base()
-                    .join("target/discover")
-                    .join(format!("{}.jpg", artwork(x)))
-            })
+            .map(artwork_file)
             .collect();
         self.covers.update(
             d,
@@ -559,7 +539,7 @@ impl App {
             } else {
                 d.band(106., 834., |d| {
                     round(d, 122., y + 13., 78., 78., corner(78.), 0.007, FIELD);
-                    if let Some(rank) = layout::rank(x) {
+                    if let Some(rank) = x["rank"].as_u64() {
                         let place = rank.to_string();
                         let h = if place.len() > 5 { 19. } else { 24. };
                         mid(d, 122., y + 52. - h * 0.75, h, 78., LILAC, &place);
@@ -674,13 +654,9 @@ impl App {
         a.mode = mode;
         a.query.clear();
         a.history.clear();
-        let from = match mode {
-            "maps" | "ladder" => Some("pools"),
-            _ => None,
-        };
-        if let Some(from) = from {
+        if matches!(mode, "maps" | "ladder") {
             a.history
-                .push((from, 0, 0, 0, Vec::new(), false, String::new()));
+                .push(("pools", 0, 0, 0, Vec::new(), false, String::new()));
         }
         a.position(0.);
         a.sel = 0;

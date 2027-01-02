@@ -104,12 +104,11 @@ impl Game {
             }
         }
         names.sort();
-        let (places, opened) = Default::default();
         Ok(Self {
             folder,
             names,
-            places,
-            opened,
+            places: HashMap::new(),
+            opened: HashMap::new(),
         })
     }
     fn open(&mut self, name: &str) -> Result<Rc<Opened>> {
@@ -310,9 +309,7 @@ pub fn run(assets: &Path, target: &Path, stamp: &str) -> Result<()> {
     for entry in fs::read_dir(&songs)? {
         installed.insert(entry?.file_name().to_string_lossy().to_lowercase());
     }
-    let mut fresh = target.as_os_str().to_owned();
-    fresh.push(".new");
-    let fresh = PathBuf::from(fresh);
+    let fresh = target.with_added_extension("new");
     if fresh.exists() {
         fs::remove_dir_all(&fresh)?;
     }
