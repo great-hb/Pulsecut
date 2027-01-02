@@ -64,8 +64,10 @@ impl Library {
         self.playlist_max = count.div_ceil(COLS).saturating_sub(GRID_ROWS) as f32;
         self.playlist_top = self.playlist_top.min(self.playlist_max);
     }
-    pub(in crate::app) fn scroll_playlists(&mut self, rows: i32) {
-        self.playlist_top = (self.playlist_top.round() + rows as f32).clamp(0., self.playlist_max);
+    /// Move the open list by whole rows.
+    pub(in crate::app) fn scroll_rows(&mut self, rows: i32, count: usize) {
+        let (position, max, ..) = self.scroll_range(count);
+        *position = (position.round() + rows as f32).clamp(0., max);
     }
     pub(in crate::app) fn playlist_first(&self) -> usize {
         if self.drawer == Some(Drawer::Playlists) {
@@ -141,10 +143,6 @@ impl Library {
             }
         };
         *position = (*position + delta).clamp(0., max);
-    }
-    pub(in crate::app) fn scroll_sort(&mut self, rows: i32) {
-        self.sort_top =
-            (self.sort_top.round() + rows as f32).clamp(0., (self.sort_count() - SORT_ROWS) as f32);
     }
 }
 pub(super) const STRIP: usize = 8;
@@ -301,8 +299,8 @@ impl App {
                 rect(d, caret, MIDDLE - 13., 2., 26., 0.009, GREEN);
             }
         } else {
-            let hint = if f.playlist.is_some() {
-                self.sort_data.list_name(f)
+            let hint = if let Some(i) = f.playlist {
+                &self.sort_data.lists[i].title
             } else if self.favorites_only {
                 "Search favorites"
             } else {
@@ -354,6 +352,7 @@ impl App {
         );
         let scrollable = count > ROWS;
         let right = if scrollable { 570. } else { 617. };
+        let key = if f.native { 6 } else { self.sort };
         if count == 0 {
             let hint = if self.loading.is_some() {
                 "Loading songs…"
@@ -413,7 +412,6 @@ impl App {
                 }
             }
             let fav = self.prefs.favorites.contains(&s.audio);
-            let key = if f.native { 6 } else { self.sort };
             let chart = self.sort_data.accuracy_row(i);
             let value = if key == 16 {
                 chart.map_or_else(String::new, |(_, a)| format!("{:.2}%", a as f32 / 100.))
@@ -519,12 +517,7 @@ impl App {
         );
         if self.library.drag.is_some() && self.library.drawer != Some(Drawer::Sort) && scrollable {
             let id = self.filter[first];
-            let mark = self.sort_data.marker(
-                id,
-                &self.songs[id],
-                if f.native { 6 } else { self.sort },
-                first,
-            );
+            let mark = self.sort_data.marker(id, &self.songs[id], key, first);
             let center = TOP + 37. + (END - TOP - 74.) * top / (count - ROWS) as f32;
             d.menu_overlay(|d| {
                 round(d, 390., center - 36., 176., 72., 14., 0., GREEN);
@@ -781,7 +774,9 @@ impl App {
                 &format!("{:.2}%", v["accuracy"].as_f64().unwrap_or(0.)),
             );
             if recording_path(&self.recording_dir, v).is_some() {
-                play_button(d, b, X + W - 79., 549., 75., 44., Action::WatchLocal(0));
+                let watch = Action::WatchLocal(0);
+                b(d, X + W - 79., 549., 75., 44., "", true, watch);
+                Icon::Play.draw(d, X + W - 41.5, 571., 27.28, GREEN);
             }
         }
         let broken = !playable && self.chart.is_none() && self.loading_chart.is_none();
@@ -793,15 +788,8 @@ impl App {
             "No audio"
         } else if self.prefs.mods.auto {
             "Autoplay"
-        } else if self.start > 0 {
-            "Start practice"
         } else {
             "Play"
-        };
-        let practice = if self.start > 0 {
-            clock(self.start as f32)
-        } else {
-            "Practice".into()
         };
         b(
             d,
@@ -809,8 +797,8 @@ impl App {
             611.,
             201.,
             72.,
-            &practice,
-            self.start > 0 && !broken,
+            "Practice",
+            false,
             if broken {
                 Action::None
             } else {

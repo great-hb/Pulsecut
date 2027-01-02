@@ -27,6 +27,17 @@ impl Grip {
     }
 }
 
+/// How far a list moves in one frame. Without the stick it settles on a whole row.
+pub(super) fn stick_move(top: f32, axis: f32, dt: f32) -> f32 {
+    let strength = ((axis.abs() - 0.22) / 0.78).clamp(0., 1.);
+    if strength > 0. {
+        let speed = 1.5 + 12. * strength * strength + 18.5 * strength.powi(3);
+        -axis.signum() * dt.min(0.06) * speed
+    } else {
+        (top.round() - top) * (1. - (-22. * dt).exp())
+    }
+}
+
 /// Rows follow the stick, the wheel and the bar, then settle on a whole row.
 #[derive(Default)]
 pub(in crate::app) struct Scroll {
@@ -136,13 +147,7 @@ impl Scroll {
         }
     }
     pub(in crate::app) fn advance(&mut self, axis: f32, dt: f32, rows: i32) {
-        let strength = ((axis.abs() - 0.22) / 0.78).clamp(0., 1.);
-        let dt = dt.min(0.06);
-        let delta = if strength > 0. {
-            -axis.signum() * dt * (1.5 + 12. * strength * strength + 18.5 * strength.powi(3))
-        } else {
-            (self.top.round() - self.top) * (1. - (-22. * dt).exp())
-        };
+        let delta = stick_move(self.top, axis, dt.min(0.06));
         self.top = (self.top + delta + rows as f32).clamp(0., self.max);
     }
     pub(in crate::app) fn begin_drag(&mut self, hand: usize, y: f32) {

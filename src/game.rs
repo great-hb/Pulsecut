@@ -4,17 +4,15 @@ use crate::{
     math::{Pose, V},
 };
 use std::ops::Range;
-pub mod mod_checks;
-pub mod movement;
 mod record;
 pub use record::Journal;
 pub(crate) mod heading;
 mod links;
 #[cfg(test)]
 mod order_tests;
-pub mod score_checks;
 pub(crate) mod slides;
-pub mod trace;
+#[cfg(test)]
+mod stress;
 pub mod verify;
 
 #[derive(Clone, Copy, Debug)]
@@ -29,8 +27,9 @@ pub struct Feedback {
     pub total: u32,
     pub fault: u8,
     pub hand: usize,
+    #[cfg(test)]
     pub multiplier: u32,
-    // Unrounded values retained for trace diagnostics, before and after.
+    // Swing ratings before and after the cut, not yet rounded to points.
     pub ratings: [f32; 2],
     pub timing: f32,
     pub event: usize,
@@ -38,6 +37,17 @@ pub struct Feedback {
     pub cut_offset: V,
     /// Lane direction of the note in degrees.
     pub turn: i32,
+}
+impl Feedback {
+    /// Event type in replay files. 0 is a good cut, 1 a bad one, 2 a miss and 3 a bomb.
+    fn replay_event(&self) -> i32 {
+        match self.fault {
+            0 => 0,
+            3 => 3,
+            4 => 2,
+            _ => 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -55,7 +65,7 @@ pub struct Mods {
 
 impl Mods {
     pub fn rate(self) -> f32 {
-        [1., 1.2, 1.5, 0.85].get(self.speed).copied().unwrap_or(1.)
+        [1., 1.2, 1.5, 0.85][self.speed]
     }
 
     pub fn factor(self, depleted: bool) -> i32 {
@@ -90,18 +100,9 @@ impl Mods {
 
     pub fn labels(self) -> [&'static str; 9] {
         [
-            ["Normal", "Faster +8%", "Super fast +10%", "Slower -30%"]
-                .get(self.speed)
-                .copied()
-                .unwrap_or("Normal"),
-            ["Normal", "No fail", "One life", "Four lives"]
-                .get(self.life)
-                .copied()
-                .unwrap_or("Normal"),
-            ["Normal", "Fade arrows +7%", "Ghost +11%", "No arrows -30%"]
-                .get(self.vision)
-                .copied()
-                .unwrap_or("Normal"),
+            ["Normal", "Faster +8%", "Super fast +10%", "Slower -30%"][self.speed],
+            ["Normal", "No fail", "One life", "Four lives"][self.life],
+            ["Normal", "Fade arrows +7%", "Ghost +11%", "No arrows -30%"][self.vision],
             if self.no_bombs { "Off -10%" } else { "On" },
             if self.no_walls { "Off -5%" } else { "On" },
             if self.strict { "Strict" } else { "Normal" },
@@ -130,9 +131,6 @@ fn round_even(value: f32) -> u32 {
     value.round_ties_even().max(0.) as u32
 }
 
-fn cut_components(kind: Kind, before: f32, after: f32, dist: f32) -> (u32, u32, u32) {
-    rated_components(kind, before / 100., after / 60., dist)
-}
 fn rated_components(kind: Kind, before: f32, after: f32, dist: f32) -> (u32, u32, u32) {
     if kind == Kind::Link || kind == Kind::Bomb {
         return (0, 0, 0);
@@ -149,6 +147,23 @@ fn rated_components(kind: Kind, before: f32, after: f32, dist: f32) -> (u32, u32
     let accuracy = round_even(15. * (1. - (dist / 0.3).clamp(0., 1.)));
     (pre, post, accuracy)
 }
+/// Links give fixed points and have no parts.
+fn points(kind: Kind, parts: (u32, u32, u32)) -> u32 {
+    if kind == Kind::Link {
+        kind.max()
+    } else {
+        parts.0 + parts.1 + parts.2
+    }
+}
+/// Best multiplier possible on the given note, counted from 1.
+pub(crate) fn best_multiplier(count: usize) -> u64 {
+    match count {
+        1 => 1,
+        2..=5 => 2,
+        6..=13 => 4,
+        _ => 8,
+    }
+}
 
 /// Farthest a cut can pass from the center of a note and still earn this accuracy.
 pub fn accuracy_radius(accuracy: u8) -> f32 {
@@ -161,27 +176,6 @@ fn accuracy_radius_is_the_scoring_boundary() {
         let score = |dist| rated_components(Kind::Tap, 1., 1., dist).2;
         assert_eq!(score(r - 1e-4), accuracy as u32);
         assert_eq!(score(r + 1e-4), accuracy as u32 - 1);
-    }
-}
-
-#[cfg(test)]
-fn points(kind: Kind, before: f32, after: f32, dist: f32) -> u32 {
-    if kind == Kind::Link || kind == Kind::Bomb {
-        return kind.max();
-    }
-    let (pre, post, accuracy) = cut_components(kind, before, after, dist);
-    pre + post + accuracy
-}
-
-fn hit_fault(bomb: bool, correct_hand: bool, correct_direction: bool) -> u8 {
-    if bomb {
-        3
-    } else if !correct_hand {
-        2
-    } else if !correct_direction {
-        1
-    } else {
-        0
     }
 }
 
@@ -249,13 +243,12 @@ impl Score {
         }
         if m.life >= 2 {
             if delta < 0. {
-                let damage = [0., 0., 1., 0.25].get(m.life).copied().unwrap_or(1.);
+                let damage = if m.life == 2 { 1. } else { 0.25 };
                 self.energy = (self.energy - damage).clamp(0., 1.);
             }
         } else {
             self.energy = (self.energy + delta).clamp(0., 1.);
         }
-        self.energy = self.energy.clamp(0., 1.);
         if self.energy <= 1e-5 {
             self.energy = 0.;
             self.depleted = true;
@@ -329,7 +322,6 @@ impl Score {
 }
 
 mod swing;
-pub use swing::collision_checks;
 use swing::{Blade, Collider, Hand, Rating};
 struct Follow {
     hand: usize,
@@ -375,7 +367,8 @@ pub struct Game {
     failure_counts: [usize; 4],
     hands: [Hand; 2],
     follow: Vec<Follow>,
-    last: f32,
+    /// Song time of the last frame.
+    pub(crate) last: f32,
     pause_elapsed: f32,
     blade_clock: f32,
     cursor: usize,
@@ -471,9 +464,6 @@ impl Game {
         }
     }
 
-    pub(crate) fn song_time(&self) -> f32 {
-        self.last
-    }
     pub fn with_visuals(mut self) -> Self {
         self.visual_facing.resize(self.done.len(), None);
         if matches!(self.m.vision, 1 | 2) {
@@ -481,7 +471,7 @@ impl Game {
         }
         self
     }
-    pub fn visual_sample(&self, chart: &Chart, i: usize, time: f32) -> crate::map::Sample {
+    pub fn visual_sample(&self, chart: &Chart, i: usize, time: f32) -> Sample {
         let mut s = chart.sample(&chart.notes[i], time, self.head);
         if let Some(&Some(axes)) = self.visual_facing.get(i) {
             s.face(axes);
@@ -493,7 +483,7 @@ impl Game {
         self.score.depleted && self.m.life != 1
     }
 
-    pub fn sample(&self, chart: &Chart, i: usize, time: f32) -> crate::map::Sample {
+    pub fn sample(&self, chart: &Chart, i: usize, time: f32) -> Sample {
         let mut s = chart.notes[i].sample_at(time, self.head, self.pace);
         if let Some(axes) = self.facing[i] {
             s.face(axes);
@@ -521,7 +511,7 @@ impl Game {
         let index = self.feedback.len();
         self.event += 1;
         // Each HSV picker advances independently of successful hits and other faults.
-        let failure_index = if (1..=4).contains(&fault) && timing <= 0.5 {
+        let failure_index = if fault != 0 && timing <= 0.5 {
             let count = &mut self.failure_counts[fault as usize - 1];
             *count += 1;
             *count - 1
@@ -537,13 +527,14 @@ impl Game {
             before,
             after,
             accuracy,
-            total: if fault == 0 && kind == Kind::Link {
-                kind.max()
+            total: if fault == 0 {
+                points(kind, components)
             } else {
-                before + after + accuracy
+                0
             },
             fault,
             hand: 0,
+            #[cfg(test)]
             multiplier: self.score.mult,
             ratings: [0.; 2],
             timing,
@@ -577,7 +568,7 @@ impl Game {
     }
     /// Blade speed in metres per second, smoothed like the original's.
     pub(crate) fn blade_speed(&self, hand: usize) -> f32 {
-        self.hands[hand].speed()
+        self.hands[hand].speed
     }
     /// Whether a note gets a good cut, when that is known before it happens.
     pub(crate) fn known_cut(&self, note: usize) -> Option<bool> {
@@ -590,13 +581,11 @@ impl Game {
         self.recording.as_ref().is_some_and(|q| q.is_empty())
     }
     fn recorded_hits(&mut self, c: &Chart, now: f32) {
-        while let Some((time, hit)) = self.recording.as_mut().and_then(|q| {
-            if q.front().is_some_and(|e| e.0 <= now) {
-                q.pop_front()
-            } else {
-                None
-            }
-        }) {
+        while let Some((time, hit)) = self
+            .recording
+            .as_mut()
+            .and_then(|q| q.pop_front_if(|e| e.0 <= now))
+        {
             let Some((idx, cut)) = hit else {
                 self.score.wall();
                 self.combo_break.get_or_insert(time);
@@ -611,24 +600,14 @@ impl Game {
                 _ => 1,
             };
             let parts = rated_components(n.kind, cut.before, cut.after, cut.distance);
-            let value = if n.kind == Kind::Link {
-                n.kind.max()
-            } else {
-                parts.0 + parts.1 + parts.2
-            };
+            let value = points(n.kind, parts);
             self.score.contact(n.kind, fault);
             if n.kind != Kind::Bomb {
                 self.judged += 1;
-                let possible = u64::from(n.kind.max())
-                    * match self.judged {
-                        1 => 1,
-                        2..=5 => 2,
-                        6..=13 => 4,
-                        _ => 8,
-                    };
+                let possible = u64::from(n.kind.max()) * best_multiplier(self.judged as usize);
                 self.hud_possible += possible;
                 if fault == 0 {
-                    self.fc_cut[0] += u64::from(value) * possible / u64::from(n.kind.max().max(1));
+                    self.fc_cut[0] += u64::from(value) * possible / u64::from(n.kind.max());
                     self.fc_cut[1] += possible;
                 }
             }
@@ -640,7 +619,7 @@ impl Game {
             }
             let p = self.sample(c, idx, time).p;
             let i = self.feedback(idx, time, p, n.kind, fault, time - n.t, parts);
-            self.feedback[i].hand = n.hand.min(1);
+            self.feedback[i].hand = n.hand;
             self.feedback[i].turn = n.turn;
             self.feedback[i].ratings = [cut.before, cut.after];
         }
@@ -654,18 +633,10 @@ impl Game {
         for f in &self.follow {
             expired = expired.min(f.feedback);
         }
-        if expired == 0 {
-            return;
-        }
         self.feedback.drain(..expired);
-        self.follow.retain_mut(|follow| {
-            if follow.feedback < expired {
-                false
-            } else {
-                follow.feedback -= expired;
-                true
-            }
-        });
+        for f in &mut self.follow {
+            f.feedback -= expired;
+        }
     }
 
     pub fn tick(&mut self, c: &Chart, t: f32, poses: [Option<Pose>; 2], head: V) {
@@ -699,12 +670,9 @@ impl Game {
         measured: [Option<f32>; 2],
     ) {
         let advanced = elapsed > 0. && elapsed.is_finite();
-        let blade_dt = if advanced {
-            elapsed + std::mem::take(&mut self.pause_elapsed)
-        } else {
-            0.
-        };
-        self.blade_clock += blade_dt;
+        if advanced {
+            self.blade_clock += elapsed + std::mem::take(&mut self.pause_elapsed);
+        }
         let blades = c.blades(poses.map(|p| p.map(|p| Blade::from_pose(p, self.blade_clock))));
         self.advance(
             c,
@@ -772,16 +740,11 @@ impl Game {
                 return true;
             }
             let h = &mut self.feedback[f.feedback];
-            let crossed = f.rating.crossed();
-            if blades[f.hand].is_none()
-                || !f.rating.step(
-                    &self.hands[f.hand],
-                    blades[f.hand].unwrap().time,
-                    1.,
-                    sweeps[f.hand],
-                )
-            {
-                self.fc_cut[0] += u64::from(h.total) * f.possible / u64::from(h.kind.max().max(1));
+            let crossed = f.rating.crossed;
+            let open = blades[f.hand]
+                .is_some_and(|b| f.rating.step(&self.hands[f.hand], b.time, sweeps[f.hand]));
+            if !open {
+                self.fc_cut[0] += u64::from(h.total) * f.possible / u64::from(h.kind.max());
                 self.fc_cut[1] += f.possible;
                 self.hud_possible += f.possible;
                 self.score.raw += u64::from(h.total * f.mult);
@@ -792,7 +755,7 @@ impl Game {
                 return false;
             }
             if let Some(journal) = &mut self.journal {
-                if f.rating.crossed() && !crossed {
+                if f.rating.crossed && !crossed {
                     journal.sampled(f.hand, h.event, f.rating.before_sum(), false);
                 }
             }
@@ -1080,7 +1043,7 @@ impl Game {
                         let r: f32 = if n.kind == Kind::Bomb {
                             0.18
                         } else if let (Kind::Link, Some(links)) = (n.kind, resized) {
-                            links.radius(idx)
+                            links.radii[idx]
                         } else if n.kind == Kind::Link {
                             if fault == 0 {
                                 links::RADIUS
@@ -1097,11 +1060,9 @@ impl Game {
                             p,
                         )
                     };
-                    let (da, a) = contact(i, f);
-                    let (db, b) = contact(j, g);
                     // The two-collider fast path visits the greater key
                     // first. Larger overlap sets use ascending Array.Sort.
-                    let cmp = compare_contacts((da, a), (db, b));
+                    let cmp = compare_contacts(contact(i, f), contact(j, g));
                     if overlaps[h] == 2 {
                         cmp.reverse()
                     } else {
@@ -1152,7 +1113,7 @@ impl Game {
         }
         if c.changes_speed() {
             while let Some(wall) = c.walls.get(self.wall_speeds.len()) {
-                if wall.t - now > wall.spawn_ahead() {
+                if wall.t - now > wall.spawn_ahead {
                     break;
                 }
                 self.wall_speeds.push(self.speed);
@@ -1184,13 +1145,7 @@ impl Game {
             let mut possible = 0;
             if n.kind != Kind::Bomb {
                 self.judged += 1;
-                let max_mult = match self.judged {
-                    1 => 1,
-                    2..=5 => 2,
-                    6..=13 => 4,
-                    _ => 8,
-                };
-                possible = u64::from(n.kind.max()) * max_mult;
+                possible = u64::from(n.kind.max()) * best_multiplier(self.judged as usize);
             }
             if fault != 0 {
                 self.combo_break.get_or_insert(now);
@@ -1209,7 +1164,7 @@ impl Game {
             let mut ratings = [1.; 2];
             let mut cut_offset = V::ZERO;
             let components = if m.auto {
-                cut_components(n.kind, 100., 60., 0.)
+                rated_components(n.kind, 1., 1., 0.)
             } else {
                 let sweep = sweeps[hand].unwrap();
                 cut_offset = sweep.offset(point(p));
@@ -1220,7 +1175,6 @@ impl Game {
                     axis(sample.axes[2]),
                     n.kind,
                     blades[hand].unwrap().time,
-                    1.,
                 );
                 let parts = rated_components(n.kind, r.before, r.after, cut_offset.len());
                 ratings = [r.before, r.after];
@@ -1229,11 +1183,7 @@ impl Game {
                 }
                 parts
             };
-            let value = if n.kind == Kind::Link {
-                20
-            } else {
-                components.0 + components.1 + components.2
-            };
+            let value = points(n.kind, components);
             // HSV can show a provisional value immediately. The score counter
             // receives the integer award only when the rating is complete.
             self.score.hit(if swing.is_some() { 0 } else { value });
@@ -1259,7 +1209,7 @@ impl Game {
                     possible,
                 });
             } else {
-                self.fc_cut[0] += u64::from(value) * possible / u64::from(n.kind.max().max(1));
+                self.fc_cut[0] += u64::from(value) * possible / u64::from(n.kind.max());
                 self.fc_cut[1] += possible;
                 self.hud_possible += possible;
             }
@@ -1314,20 +1264,13 @@ impl Game {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::{
-        fs,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
-    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    use std::fs;
 
     pub(crate) fn chart_from_json(beatmap: &str) -> Chart {
         chart_needing(beatmap, "")
     }
     pub(crate) fn chart_needing(beatmap: &str, requirement: &str) -> Chart {
-        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("pulsecut-game-{}-{id}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temporary test chart directory");
+        let dir = crate::online::Temporary::new();
         fs::write(
             dir.join("Info.dat"),
             r#"{"_songName":"test","_songAuthorName":"test","_songFilename":"song.ogg","_beatsPerMinute":120,"_difficultyBeatmapSets":[{"_beatmapCharacteristicName":"Standard","_difficultyBeatmaps":[{"_difficulty":"Expert","_beatmapFilename":"Expert.dat","_noteJumpMovementSpeed":10,"_customData":{"_requirements":["NEED"]}}]}]}"#
@@ -1336,9 +1279,7 @@ pub(crate) mod tests {
         .expect("write temporary song info");
         fs::write(dir.join("Expert.dat"), beatmap).expect("write temporary beatmap");
         let song = crate::map::song(&dir).expect("parse temporary song");
-        let chart = crate::map::load(&song, 0).expect("load temporary beatmap");
-        fs::remove_dir_all(&dir).expect("remove temporary test chart directory");
-        chart
+        crate::map::load(&song, 0).expect("load temporary beatmap")
     }
 
     pub(super) fn note_chart() -> Chart {
@@ -1407,42 +1348,27 @@ pub(crate) mod tests {
     }
     #[test]
     fn cut_components_match_chroviewer_scoring_types_and_rounding() {
-        assert_eq!(cut_components(Kind::Tap, 50., 30., 0.15), (35, 15, 8));
-        assert_eq!(points(Kind::Head, 100., 0., 0.), 115);
-        assert_eq!(points(Kind::Tail, 0., 60., 0.), 115);
-        assert_eq!(points(Kind::Both, 0., 0., 0.), 115);
-        assert_eq!(points(Kind::Chain, 100., 60., 0.), 85);
-        assert_eq!(points(Kind::Link, 0., 0., 0.), 20);
-        assert_eq!(points(Kind::Bomb, 100., 60., 0.), 0);
+        assert_eq!(rated_components(Kind::Tap, 0.5, 0.5, 0.15), (35, 15, 8));
+        let total = |kind, before, after| points(kind, rated_components(kind, before, after, 0.));
+        assert_eq!(total(Kind::Head, 1., 0.), 115);
+        assert_eq!(total(Kind::Tail, 0., 1.), 115);
+        assert_eq!(total(Kind::Both, 0., 0.), 115);
+        assert_eq!(total(Kind::Chain, 1., 1.), 85);
+        assert_eq!(total(Kind::Link, 0., 0.), 20);
+        assert_eq!(total(Kind::Bomb, 1., 1.), 0);
     }
 
     #[test]
     fn tracked_pre_swing_angle_contributes_to_cut_score() {
-        let half = 15_f32.to_radians();
         let mut hand = Hand::default();
         hand.sample(Some(Blade::from_pose(Pose::default(), 0.)));
         let sweep = hand
-            .sample(Some(Blade::from_pose(
-                Pose {
-                    q: [half.sin(), 0., 0., half.cos()],
-                    p: V::ZERO,
-                },
-                0.1,
-            )))
+            .sample(Some(Blade::from_pose(pose(0., 0., 0., 30.), 0.1)))
             .unwrap();
-        let before = 100.
-            * Rating::start(
-                &hand,
-                sweep,
-                V(0., 0.9, -0.65),
-                V::FRONT,
-                Kind::Tap,
-                0.1,
-                1.,
-            )
-            .before;
-        assert!((before - 30.).abs() < 0.001);
-        assert_eq!(cut_components(Kind::Tap, before, 0., 0.), (21, 0, 15));
+        let note = V(0., 0.9, -0.65);
+        let before = Rating::start(&hand, sweep, note, V::FRONT, Kind::Tap, 0.1).before;
+        assert!((before - 0.3).abs() < 1e-5);
+        assert_eq!(rated_components(Kind::Tap, before, 0., 0.), (21, 0, 15));
     }
 
     #[test]
@@ -1563,7 +1489,7 @@ pub(crate) mod tests {
         let replay = run(last, [Some(2.01), None]);
         assert_eq!(live.score.combo, 0);
         assert_eq!(replay.score.combo, 1);
-        assert_eq!(live.hands[0].speed(), replay.hands[0].speed());
+        assert_eq!(live.hands[0].speed, replay.hands[0].speed);
         assert_eq!(run(last, [Some(2.), None]).score.combo, 0);
         assert_eq!(run(last, [None, Some(4.)]).score.combo, 0);
         assert!(run([None; 2], [Some(99.), None]).feedback.is_empty());
@@ -1829,9 +1755,9 @@ pub(crate) mod tests {
             vision: 2,
             ..Mods::default()
         };
-        assert_eq!(Game::practice(&chart, mods, 0.25).song_time(), 0.);
+        assert_eq!(Game::practice(&chart, mods, 0.25).last, 0.);
         let mut game = Game::practice(&chart, mods, 2.).with_visuals();
-        assert_eq!(game.song_time(), 1.);
+        assert_eq!(game.last, 1.);
         assert_eq!(game.first_note_time, Some(2.));
         assert_eq!(game.done, [true, false, false, false]);
         for t in [1.2, 1.5, 1.9] {
@@ -1947,13 +1873,5 @@ pub(crate) mod tests {
         }
         assert!(first.is_some());
         assert_eq!(game.score.energy, 0.);
-    }
-
-    #[test]
-    fn hit_fault_codes_separate_bombs_color_and_direction() {
-        assert_eq!(hit_fault(false, true, true), 0);
-        assert_eq!(hit_fault(false, true, false), 1);
-        assert_eq!(hit_fault(false, false, true), 2);
-        assert_eq!(hit_fault(true, true, true), 3);
     }
 }

@@ -1,11 +1,13 @@
 use super::*;
 
+/// The sources a replay can come from, after the choice that shows all of them.
+const SOURCES: [&str; 4] = ["All sources", "Pulsecut", "BeatLeader", "ScoreSaber"];
+
 // Store just the browser position while a recording temporarily selects another chart.
 struct Bookmark {
     sel: usize,
     diff: usize,
     top: f32,
-    start: i32,
     query: String,
     favorites: bool,
 }
@@ -22,24 +24,6 @@ pub(in crate::app) struct Recordings {
     filter: Option<(usize, bool, bool, String, Option<usize>, usize)>,
 }
 impl Recordings {
-    pub(in crate::app) fn bookmark(
-        &mut self,
-        sel: usize,
-        diff: usize,
-        top: f32,
-        start: i32,
-        query: &str,
-        favorites: bool,
-    ) {
-        self.previous = Some(Bookmark {
-            sel,
-            diff,
-            top,
-            start,
-            query: query.to_owned(),
-            favorites,
-        });
-    }
     pub(in crate::app) fn refresh(&mut self) {
         self.index.clear();
         self.filter = None;
@@ -53,7 +37,6 @@ impl Recordings {
         selection: Option<usize>,
         diff: usize,
     ) {
-        const SOURCES: [&str; 4] = ["", "Pulsecut", "BeatLeader", "ScoreSaber"];
         if self.index.len() != files.len() {
             // Artwork is only a visual hint. Movie::locate verifies the chart before playback.
             let mut titles = std::collections::HashMap::new();
@@ -64,12 +47,7 @@ impl Recordings {
                     hashes.insert(hash, i);
                 }
                 titles.entry(s.title.trim().to_lowercase()).or_insert(i);
-                if let Some(name) = s
-                    .audio
-                    .parent()
-                    .and_then(Path::file_name)
-                    .and_then(|p| p.to_str())
-                {
+                if let Some(name) = s.folder_name() {
                     folders.insert(name, i);
                 }
             }
@@ -131,10 +109,7 @@ impl Recordings {
                         {
                             h.eq_ignore_ascii_case(local)
                         } else if let Some(f) = folder {
-                            s.audio
-                                .parent()
-                                .and_then(Path::file_name)
-                                .and_then(|p| p.to_str())
+                            s.folder_name()
                                 .is_some_and(|name| name.eq_ignore_ascii_case(f))
                         } else {
                             v["title"]
@@ -169,20 +144,17 @@ fn chart_hash(v: &Value) -> Option<&str> {
 pub(in crate::app) fn recording_path(dir: &Path, row: &Value) -> Option<PathBuf> {
     replay::recording_file(dir, row["recording"].as_str()?)
 }
-pub(in crate::app) fn play_button(
-    d: &mut Draw,
-    b: &mut Button<'_>,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    a: Action,
-) {
-    b(d, x, y, w, h, "", true, a);
-    Icon::Play.draw(d, x + w * 0.5, y + h * 0.5, (h * 0.62).min(32.), GREEN);
-}
 
 impl App {
+    pub(in crate::app) fn bookmark_selection(&mut self) {
+        self.recordings.previous = Some(Bookmark {
+            sel: self.sel,
+            diff: self.diff,
+            top: self.library.top,
+            query: self.query.clone(),
+            favorites: self.favorites_only,
+        });
+    }
     pub(in crate::app) fn restore_selection(&mut self) {
         if let Some(previous) = self.recordings.previous.take() {
             self.query = previous.query;
@@ -190,7 +162,6 @@ impl App {
             self.refilter();
             self.select(previous.sel);
             self.library.top = previous.top;
-            self.start = previous.start;
             self.diff = previous.diff;
             self.read_chart();
             self.preview_pending = false;
@@ -289,10 +260,7 @@ impl App {
             false,
             if busy { Action::None } else { Action::Refresh },
         );
-        for (i, title) in ["All sources", "Pulsecut", "BeatLeader", "ScoreSaber"]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, title) in SOURCES.into_iter().enumerate() {
             b(
                 d,
                 35. + i as f32 * 285.,
@@ -465,16 +433,7 @@ impl App {
     }
 }
 fn short_date(stamp: u64) -> String {
-    // Civil date of the recording file in UTC.
-    let z = (stamp / 86400) as i64 + 719468;
-    let era = z / 146097;
-    let doe = z % 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (year, month, day) = crate::online::civil_date((stamp / 86400) as i64);
     format!(
         "{} {day}, {year} at {:02}:{:02}",
         MONTHS[month as usize - 1],

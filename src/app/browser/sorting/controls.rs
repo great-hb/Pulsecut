@@ -19,7 +19,7 @@ const ORDER: [usize; 19] = [
 impl App {
     pub(in crate::app) fn create_playlist(&mut self, title: &str) -> Result<()> {
         self.sort_data.add_list(
-            &playlist_base().join("PulsecutPlaylists"),
+            &crate::library::beside("PulsecutPlaylists"),
             &self.songs,
             title,
             self.filter.get(self.sel).copied(),
@@ -28,7 +28,7 @@ impl App {
             *i += 1;
         }
         self.library.playlist_top = 0.;
-        self.library.playlist_range(self.sort_data.list_count());
+        self.library.playlist_range(self.sort_data.lists.len());
         Ok(())
     }
     pub(in crate::app) fn browse_action(&mut self, action: BrowseAction) {
@@ -36,7 +36,7 @@ impl App {
         match action {
             Open(which) => {
                 self.library.drawer = (self.library.drawer != Some(which)).then_some(which);
-                self.library.playlist_range(self.sort_data.list_count());
+                self.library.playlist_range(self.sort_data.lists.len());
             }
             Filter(row, col) => {
                 self.library.filters.choices[row] = col;
@@ -95,7 +95,7 @@ impl App {
                 .library
                 .playlist_top
                 .clamp(row.saturating_sub(GRID_ROWS - 1) as f32, row as f32);
-            self.library.playlist_range(self.sort_data.list_count());
+            self.library.playlist_range(self.sort_data.lists.len());
         }
         self.refilter();
     }

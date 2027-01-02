@@ -120,7 +120,7 @@ impl App {
         if tab == hub::HB {
             options["maxScore"] = serde_json::json!(self.chart.as_ref().map(|c| c.max_score));
         }
-        let folder = diff.file.parent().unwrap_or(Path::new(".")).to_owned();
+        let folder = diff.file.parent()?.to_owned();
         Some((folder, diff.label.clone(), options))
     }
     pub(in crate::app) fn request_side_board(&mut self, tab: usize) {

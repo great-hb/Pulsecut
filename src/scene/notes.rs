@@ -40,18 +40,11 @@ fn data() -> &'static MeshData {
             let count = take_u32(bytes, &mut at) as usize;
             assert_eq!(count % 3, 0, "invalid ChroViewer triangle mesh");
             mesh.reserve(count);
+            let mut next = || f32::from_bits(take_u32(bytes, &mut at));
             for _ in 0..count {
                 mesh.push(Vertex {
-                    p: V(
-                        take_f32(bytes, &mut at),
-                        take_f32(bytes, &mut at),
-                        take_f32(bytes, &mut at),
-                    ),
-                    n: V(
-                        take_f32(bytes, &mut at),
-                        take_f32(bytes, &mut at),
-                        take_f32(bytes, &mut at),
-                    ),
+                    p: V(next(), next(), next()),
+                    n: V(next(), next(), next()),
                 });
             }
         }
@@ -112,12 +105,6 @@ fn data() -> &'static MeshData {
 
 fn take_u32(bytes: &[u8], at: &mut usize) -> u32 {
     let result = u32::from_le_bytes(bytes[*at..*at + 4].try_into().unwrap());
-    *at += 4;
-    result
-}
-
-fn take_f32(bytes: &[u8], at: &mut usize) -> f32 {
-    let result = f32::from_le_bytes(bytes[*at..*at + 4].try_into().unwrap());
     *at += 4;
     result
 }
@@ -246,7 +233,7 @@ fn reflective_color(
     base: [f32; 3],
     gain: f32,
     edge_material: bool,
-) -> C {
+) -> [f32; 3] {
     let world_normal = transform_normal(sample, local_normal);
     let toward_camera = (camera - p).unit();
     let incident = toward_camera * -1.;
@@ -267,12 +254,7 @@ fn reflective_color(
     let mip = (roughness_curve * (CUBE_LEVELS - 1) as f32 - 0.6).max(0.9);
     let reflection = cube_sample(&mesh_data.reflection, reflection_direction, mip);
     let surface = reflection * gain * (1. - edge * edge_shadow);
-    [
-        linear_to_srgb(tone_map(base[0] * surface)),
-        linear_to_srgb(tone_map(base[1] * surface)),
-        linear_to_srgb(tone_map(base[2] * surface)),
-        sample.opacity.clamp(0., 1.),
-    ]
+    base.map(|channel| linear_to_srgb(tone_map(channel * surface)))
 }
 
 fn draw_reflective(
@@ -280,35 +262,18 @@ fn draw_reflective(
     mesh_data: &MeshData,
     sample: &Sample,
     mesh: usize,
-    mesh_scale: f32,
-    offset: V,
     camera: V,
     base: [f32; 3],
-    gain: f32,
-    edge_material: bool,
     opacity: f32,
 ) {
+    let (mesh_scale, gain, edge_material) = if mesh == BOMB {
+        (1., 0.2, false)
+    } else {
+        (0.01, 0.92, true)
+    };
     let base = base.map(srgb_to_linear);
-    let mut shaded = [(V::ZERO, [0.; 4]); 512];
-    for (vertex, out) in mesh_data.meshes[mesh].iter().zip(&mut shaded) {
-        let p = transform_point(sample, vertex.p, mesh_scale, offset);
-        let mut color = reflective_color(
-            mesh_data,
-            sample,
-            p,
-            vertex.n,
-            camera,
-            base,
-            gain,
-            edge_material,
-        );
-        color[3] = opacity;
-        *out = (p, color);
-    }
-    let shade_midpoint = |left: usize, right: usize| {
-        let p = (shaded[left].0 + shaded[right].0) * 0.5;
-        let normal = (mesh_data.meshes[mesh][left].n + mesh_data.meshes[mesh][right].n).unit();
-        let mut color = reflective_color(
+    let shade_point = |p: V, normal: V| {
+        let [r, g, b] = reflective_color(
             mesh_data,
             sample,
             p,
@@ -318,8 +283,18 @@ fn draw_reflective(
             gain,
             edge_material,
         );
-        color[3] = opacity;
-        (p, color)
+        (p, [r, g, b, opacity])
+    };
+    let mut shaded = [(V::ZERO, [0.; 4]); 512];
+    for (vertex, out) in mesh_data.meshes[mesh].iter().zip(&mut shaded) {
+        *out = shade_point(
+            transform_point(sample, vertex.p, mesh_scale, V::ZERO),
+            vertex.n,
+        );
+    }
+    let shade_midpoint = |left: usize, right: usize| {
+        let normal = (mesh_data.meshes[mesh][left].n + mesh_data.meshes[mesh][right].n).unit();
+        shade_point((shaded[left].0 + shaded[right].0) * 0.5, normal)
     };
     for tri in mesh_data.indices[mesh].chunks_exact(3) {
         let [ia, ib, ic] = [tri[0], tri[1], tri[2]];
@@ -370,7 +345,7 @@ fn arrow_feather(uv: [f32; 2]) -> f32 {
     halo.clamp(0., 1.)
 }
 
-fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
+pub(super) fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
     let t = ((value - edge0) / (edge1 - edge0)).clamp(0., 1.);
     t * t * (3. - 2. * t)
 }
@@ -402,13 +377,13 @@ fn draw_glow_plane(d: &mut Draw, sample: &Sample, color: [f32; 3], arrow: bool, 
         &glow_feathers().plain_dot
     };
     let color = color.map(srgb_to_linear);
+    let dissolve = opacity.clamp(0., 1.);
     let vertex = |x: usize, y: usize| {
         let u = x as f32 / columns as f32;
         let v = y as f32 / rows as f32;
         let local = V((u - 0.5) * width, y_offset + (v - 0.5) * height, 0.2532);
         let point = transform_point(sample, local, 1., V::ZERO);
         let feather = table[y * (columns + 1) + x];
-        let dissolve = opacity.clamp(0., 1.);
         let alpha = feather * dissolve * dissolve;
         let rgb = color.map(|channel| {
             if alpha <= 1e-6 {
@@ -442,43 +417,30 @@ struct GlowFeathers {
 
 fn glow_feathers() -> &'static GlowFeathers {
     static FEATHERS: OnceLock<GlowFeathers> = OnceLock::new();
-    FEATHERS.get_or_init(|| {
-        let mut arrow = Vec::with_capacity(17 * 9);
-        for y in 0..=8 {
+    fn table(rows: usize, feather: impl Fn([f32; 2]) -> f32) -> Vec<f32> {
+        let mut values = Vec::with_capacity(17 * (rows + 1));
+        for y in 0..=rows {
             for x in 0..=16 {
-                let feather = arrow_feather([x as f32 / 16., y as f32 / 8.]);
-                arrow.push(feather * feather);
+                let f = feather([x as f32 / 16., y as f32 / rows as f32]);
+                values.push(f * f);
             }
         }
-        let [dot, plain_dot] = [true, false].map(|glow| {
-            let mut dot = Vec::with_capacity(17 * 17);
-            for y in 0..=16 {
-                for x in 0..=16 {
-                    let feather = dot_feather([x as f32 / 16., y as f32 / 16.], glow);
-                    dot.push(feather * feather);
-                }
-            }
-            dot
-        });
-        GlowFeathers {
-            arrow,
-            dot,
-            plain_dot,
-        }
+        values
+    }
+    FEATHERS.get_or_init(|| GlowFeathers {
+        arrow: table(8, arrow_feather),
+        dot: table(16, |uv| dot_feather(uv, true)),
+        plain_dot: table(16, |uv| dot_feather(uv, false)),
     })
 }
 
 fn draw_arrow(d: &mut Draw, mesh_data: &MeshData, sample: &Sample, opacity: f32) {
-    let mesh = &mesh_data.meshes[ARROW];
     let white = linear_to_srgb(tone_map(1.71875));
     let color = [white, white, white, opacity.clamp(0., 1.)];
-    for triangle in mesh.chunks_exact(3) {
-        let points = [
-            transform_point(sample, triangle[0].p, 1., V(0., 0.108, 0.2535)),
-            transform_point(sample, triangle[1].p, 1., V(0., 0.108, 0.2535)),
-            transform_point(sample, triangle[2].p, 1., V(0., 0.108, 0.2535)),
-        ];
-        d.tri_colors(points, [color; 3]);
+    let offset = V(0., 0.108, 0.2535);
+    for triangle in mesh_data.meshes[ARROW].chunks_exact(3) {
+        let points = [0, 1, 2].map(|i| transform_point(sample, triangle[i].p, 1., offset));
+        d.tri(points, color);
     }
 }
 
@@ -486,7 +448,7 @@ fn draw_arrow(d: &mut Draw, mesh_data: &MeshData, sample: &Sample, opacity: f32)
 fn draw_accuracy_dot(
     d: &mut Draw,
     sample: &Sample,
-    [r, g, b]: [f32; 3],
+    color: [f32; 3],
     camera: V,
     radius: f32,
     opacity: f32,
@@ -502,38 +464,26 @@ fn draw_accuracy_dot(
     let lift = (reach + 0.02 + radius * 0.5).min(away * 0.8);
     let center = sample.p + f * lift;
     let side = V(f.2, 0., -f.0).unit();
-    let up = V(
-        f.1 * side.2 - f.2 * side.1,
-        f.2 * side.0 - f.0 * side.2,
-        f.0 * side.1 - f.1 * side.0,
-    );
+    let up = f.cross(side);
     let shrink = 1. - lift / away;
+    let mut disc = |center: V, radius: f32, [r, g, b]: [f32; 3]| {
+        let point = |i: usize| {
+            let (s, c) = (i as f32 * std::f32::consts::TAU / 20.).sin_cos();
+            center + (side * c + up * s) * radius
+        };
+        for i in 0..20 {
+            d.tri(
+                [center, point(i), point(i + 1)],
+                [r, g, b, opacity * opacity],
+            );
+        }
+    };
     if rim {
         // White dots would vanish against the white arrow without an edge.
         let outer = (radius + 0.006 + away * 0.0015) * shrink;
-        let center = center - f * 0.002;
-        let point = |i: usize| {
-            let (s, c) = (i as f32 * std::f32::consts::TAU / 20.).sin_cos();
-            center + (side * c + up * s) * outer
-        };
-        for i in 0..20 {
-            d.tri_colors(
-                [center, point(i), point(i + 1)],
-                [[0., 0., 0., opacity * opacity]; 3],
-            );
-        }
+        disc(center - f * 0.002, outer, [0.; 3]);
     }
-    let radius = radius * shrink;
-    let point = |i: usize| {
-        let (s, c) = (i as f32 * std::f32::consts::TAU / 20.).sin_cos();
-        center + (side * c + up * s) * radius
-    };
-    for i in 0..20 {
-        d.tri_colors(
-            [center, point(i), point(i + 1)],
-            [[r, g, b, opacity * opacity]; 3],
-        );
-    }
+    disc(center, radius * shrink, color);
 }
 
 fn symbol_alpha(depth: f32, distance: f32, ghost: bool) -> f32 {
@@ -552,24 +502,18 @@ fn fit_chain(sample: &mut Sample, link: bool) {
     static FIT: OnceLock<[(V, V); 2]> = OnceLock::new();
     let fits = FIT.get_or_init(|| {
         [BODY, LINK].map(|mesh| {
-            let range = |axis: fn(V) -> f32, half: f32, center: f32| {
-                let mut lo = f32::INFINITY;
-                let mut hi = f32::NEG_INFINITY;
-                for v in &data().meshes[mesh] {
-                    let x = axis(v.p) * 0.01;
-                    lo = lo.min(x);
-                    hi = hi.max(x);
-                }
+            let [low, high] = crate::math::bounds(data().meshes[mesh].iter().map(|v| v.p * 0.01));
+            let range = |lo: f32, hi: f32, half: f32, center: f32| {
                 let factor = 2. * half / (hi - lo);
                 (factor, center - (hi + lo) * 0.5 * factor)
             };
-            let x = range(|v| v.0, 0.247384, 0.);
+            let x = range(low.0, high.0, 0.247384, 0.);
             let y = if mesh == BODY {
-                range(|v| v.1, 0.143692, 0.103692)
+                range(low.1, high.1, 0.143692, 0.103692)
             } else {
-                range(|v| v.1, 0.04, 0.)
+                range(low.1, high.1, 0.04, 0.)
             };
-            let z = range(|v| v.2, 0.247384, 0.);
+            let z = range(low.2, high.2, 0.247384, 0.);
             (V(x.0, y.0, z.0), V(x.1, y.1, z.1))
         })
     });
@@ -582,13 +526,15 @@ fn fit_chain(sample: &mut Sample, link: bool) {
     sample.size = V(x * factor.0, y * factor.1, z * factor.2);
 }
 
+fn note_colors(d: &Draw) -> [[f32; 3]; 2] {
+    d.scheme
+        .map_or(NOTE_COLORS, |pair| pair.map(|[r, g, b, _]| [r, g, b]))
+}
+
 pub(super) fn render(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
     let mesh_data = data();
     let camera = g.head;
-    let colors = d
-        .scheme
-        .map(|pair| pair.map(|[r, g, b, _]| [r, g, b]))
-        .unwrap_or(NOTE_COLORS);
+    let colors = note_colors(d);
     let linear = colors.map(|rgb| rgb.map(srgb_to_linear));
     let small = if g.m.small { 0.75 } else { 1. };
     let mut decorations = 0;
@@ -602,7 +548,7 @@ pub(super) fn render(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
         {
             continue;
         }
-        let sample = g.visual_sample(c, index, t);
+        let mut sample = g.visual_sample(c, index, t);
         // A note is hidden once its body would cross the left limit.
         let flat = c.rotates && d.near_limit.is_finite();
         let mut lane = turned(sample.p, -note.turn);
@@ -615,10 +561,8 @@ pub(super) fn render(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
             continue;
         }
 
-        let mut sample = sample;
         if flat {
             // The practice preview shows every lane straight ahead.
-            sample = sample.level(note.turn);
             sample.p = lane;
             sample.axes = crate::map::axes(note.angle, V(0., 0., 1.));
         }
@@ -663,9 +607,9 @@ pub(super) fn render(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
         let rgb = sample
             .tint
             .map(|[r, g, b, _]| [r, g, b].map(|v| v.clamp(0., 1.)));
-        let hand = note.hand.min(1);
-        let base = rgb.unwrap_or(colors[hand]);
-        let lit = rgb.map(|c| c.map(srgb_to_linear)).unwrap_or(linear[hand]);
+        let base = rgb.unwrap_or(colors[note.hand]);
+        let lit = rgb.map_or(linear[note.hand], |c| c.map(srgb_to_linear));
+        let hide_symbol = arrow_alpha <= 0. || (!dot && arrow_alpha.is_nan());
         let mut head;
         let body = if note.burst_head || note.kind == Kind::Link {
             head = Sample { ..sample };
@@ -674,17 +618,9 @@ pub(super) fn render(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
         } else {
             &sample
         };
-        if ghost && note.kind == Kind::Link {
-            if d.notes.enabled() {
-                d.notes.dot(&sample, lit, arrow_alpha, d.arrow_glow);
-            } else {
-                draw_glow_plane(d, &sample, base, false, arrow_alpha);
-            }
-            continue;
-        }
-        if d.notes.enabled() {
+        if let Some(notes) = &mut d.notes {
             match note.kind {
-                Kind::Bomb => d.notes.push(
+                Kind::Bomb => notes.push(
                     BOMB,
                     &sample,
                     if rgb.is_some() {
@@ -694,36 +630,31 @@ pub(super) fn render(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
                     },
                     opacity,
                 ),
-                Kind::Link => d.notes.push(LINK, body, lit, opacity),
+                Kind::Link if ghost => notes.dot(&sample, lit, arrow_alpha, d.arrow_glow),
+                Kind::Link => notes.push(LINK, body, lit, opacity),
                 _ => {
-                    let color = lit;
                     if opacity > 0. {
-                        d.notes.push(BODY, body, color, opacity);
+                        notes.push(BODY, body, lit, opacity);
                     }
-                    if dot {
-                        if arrow_alpha <= 0. {
-                        } else if let Some(radius) = d.accuracy_dot {
-                            // Without a block, only the dot can show which hand to use.
-                            let color = if ghost { color } else { [1.; 3] };
-                            d.notes
-                                .accuracy_dot(&sample, color, radius, arrow_alpha, outline);
-                        } else {
-                            d.notes.dot(&sample, color, arrow_alpha, d.arrow_glow);
-                        }
-                    } else if arrow_alpha > 0. {
+                    if hide_symbol {
+                        continue;
+                    }
+                    if !dot {
                         if arrow_alpha < 1. {
-                            d.notes.cutout_arrow(&sample, 1., arrow_alpha, index);
+                            notes.cutout_arrow(&sample, arrow_alpha, index);
                         } else {
-                            d.notes.push(ARROW, &sample, color, arrow_alpha);
+                            notes.push(ARROW, &sample, lit, arrow_alpha);
                         }
                         if d.arrow_glow {
-                            d.notes.push(gpu::HALO, &sample, color, arrow_alpha);
+                            notes.push(gpu::HALO, &sample, lit, arrow_alpha);
                         }
-                        if let Some(radius) = d.accuracy_dot {
-                            let color = if ghost { color } else { [1.; 3] };
-                            d.notes
-                                .accuracy_dot(&sample, color, radius, arrow_alpha, outline);
-                        }
+                    }
+                    if let Some(radius) = d.accuracy_dot {
+                        // Without a block, only the dot can show which hand to use.
+                        let color = if ghost { lit } else { [1.; 3] };
+                        notes.accuracy_dot(&sample, color, radius, arrow_alpha, outline);
+                    } else if dot {
+                        notes.dot(&sample, lit, arrow_alpha, d.arrow_glow);
                     }
                 }
             }
@@ -735,73 +666,41 @@ pub(super) fn render(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
                 mesh_data,
                 &sample,
                 BOMB,
-                1.,
-                V::ZERO,
                 camera,
                 rgb.unwrap_or([0.538; 3]),
-                0.2,
-                false,
                 opacity,
             ),
-            Kind::Link => draw_reflective(
-                d,
-                mesh_data,
-                body,
-                LINK,
-                0.01,
-                V::ZERO,
-                camera,
-                base,
-                0.92,
-                true,
-                opacity,
-            ),
+            Kind::Link if ghost => draw_glow_plane(d, &sample, base, false, arrow_alpha),
+            Kind::Link => draw_reflective(d, mesh_data, body, LINK, camera, base, opacity),
             _ => {
                 if opacity > 0. {
-                    draw_reflective(
-                        d,
-                        mesh_data,
-                        body,
-                        BODY,
-                        0.01,
-                        V::ZERO,
-                        camera,
-                        base,
-                        0.92,
-                        true,
-                        opacity,
-                    );
+                    draw_reflective(d, mesh_data, body, BODY, camera, base, opacity);
                 }
-
-                if dot {
-                    if arrow_alpha <= 0. {
-                    } else if let Some(radius) = d.accuracy_dot {
-                        let color = if ghost { base } else { [1.; 3] };
-                        draw_accuracy_dot(d, &sample, color, camera, radius, arrow_alpha, outline);
-                    } else {
-                        draw_glow_plane(d, &sample, base, false, arrow_alpha);
-                    }
-                } else if arrow_alpha > 0. {
+                if hide_symbol {
+                    continue;
+                }
+                if !dot {
                     if d.arrow_glow {
                         draw_glow_plane(d, &sample, base, true, arrow_alpha);
                     }
                     draw_arrow(d, mesh_data, &sample, arrow_alpha);
-                    if let Some(radius) = d.accuracy_dot {
-                        let color = if ghost { base } else { [1.; 3] };
-                        draw_accuracy_dot(d, &sample, color, camera, radius, arrow_alpha, outline);
-                    }
+                }
+                if let Some(radius) = d.accuracy_dot {
+                    let color = if ghost { base } else { [1.; 3] };
+                    draw_accuracy_dot(d, &sample, color, camera, radius, arrow_alpha, outline);
+                } else if dot {
+                    draw_glow_plane(d, &sample, base, false, arrow_alpha);
                 }
             }
         }
     }
-    d.notes.upload();
+    if let Some(notes) = &d.notes {
+        notes.upload();
+    }
 }
 
 pub(crate) fn editor_notes(d: &mut Draw) {
-    let colors = d
-        .scheme
-        .map(|pair| pair.map(|[r, g, b, _]| [r, g, b]))
-        .unwrap_or(NOTE_COLORS);
+    let colors = note_colors(d);
     for (hand, x, y, z, angle) in [
         (0, -0.3, 0.85, -3.4, 0.),
         (1, 0.3, 1.45, -3.9, 180.),
@@ -818,35 +717,26 @@ pub(crate) fn editor_notes(d: &mut Draw) {
             tint: None,
             interactive: true,
             lane: None,
-            axes: crate::map::axes(angle as f32 * std::f32::consts::PI / 180., V(0., 0., 1.)),
+            axes: crate::map::axes(angle * std::f32::consts::PI / 180., V(0., 0., 1.)),
         };
         let rgb = colors[hand];
-        if d.notes.enabled() {
+        if let Some(notes) = &mut d.notes {
+            let color = rgb.map(srgb_to_linear);
             let kinds = [BODY, ARROW, gpu::HALO];
             for &kind in &kinds[..if d.arrow_glow { 3 } else { 2 }] {
-                d.notes.push(kind, &sample, rgb.map(srgb_to_linear), 1.);
+                notes.push(kind, &sample, color, 1.);
             }
         } else {
-            draw_reflective(
-                d,
-                data(),
-                &sample,
-                BODY,
-                0.01,
-                V::ZERO,
-                V(0., 1.6, 0.),
-                rgb,
-                0.92,
-                true,
-                1.,
-            );
+            draw_reflective(d, data(), &sample, BODY, V(0., 1.6, 0.), rgb, 1.);
             if d.arrow_glow {
                 draw_glow_plane(d, &sample, rgb, true, 1.);
             }
             draw_arrow(d, data(), &sample, 1.);
         }
     }
-    d.notes.upload();
+    if let Some(notes) = &d.notes {
+        notes.upload();
+    }
 }
 
 #[test]

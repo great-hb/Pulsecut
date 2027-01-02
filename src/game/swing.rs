@@ -2,7 +2,6 @@
 //! All vectors here use Pulsecut's world space, with the player facing -Z.
 use super::{Kind, Mods, Pose, V};
 use std::collections::VecDeque;
-pub mod collision_checks;
 
 // Mono in this player builds expressions with wide intermediates. Values
 // returned by Unity's float methods (including Dot) still round to f32.
@@ -79,7 +78,7 @@ struct Segment {
 pub(super) struct Hand {
     last: Option<Blade>,
     segments: VecDeque<Segment>,
-    speed: f32,
+    pub speed: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -98,17 +97,6 @@ pub(super) struct Sweep {
     pub(super) speed: f32,
 }
 impl Hand {
-    pub(super) fn last_angle(&self) -> Option<f32> {
-        self.segments.back().map(|s| s.angle)
-    }
-    pub(super) fn speed(&self) -> f32 {
-        self.speed
-    }
-    pub(super) fn reset(&mut self) {
-        self.segments.clear();
-        self.last = None;
-        self.speed = 0.;
-    }
     pub(super) fn sample(&mut self, sample: Option<Blade>) -> Option<Sweep> {
         // A stationary segment can update motion history, but has no
         // sweep plane to use for live contact detection.
@@ -116,7 +104,9 @@ impl Hand {
     }
     pub(super) fn movement(&mut self, sample: Option<Blade>) -> Option<Sweep> {
         let Some(p) = sample else {
-            self.reset();
+            self.segments.clear();
+            self.last = None;
+            self.speed = 0.;
             return None;
         };
         let prev = self.last.replace(p)?;
@@ -169,16 +159,13 @@ impl Hand {
         })
     }
 
-    pub(super) fn before(&self, rate: f32, split: Option<f32>) -> f32 {
-        self.before_uncapped(rate, split).min(1.)
-    }
-    fn before_uncapped(&self, rate: f32, split: Option<f32>) -> f32 {
+    pub(super) fn before_uncapped(&self, split: Option<f32>) -> f32 {
         let mut iter = self.segments.iter().rev();
         let Some(first) = iter.next() else { return 0. };
         let mut rating = split.unwrap_or(first.angle) / 100.;
         let mut time = first.time;
         for seg in iter {
-            if first.time - time >= 0.4 * rate {
+            if first.time - time >= 0.4 {
                 break;
             }
             let diff = angle(first.normal, seg.normal);
@@ -205,19 +192,12 @@ impl Sweep {
         let dir = V(delta.dot(axes[0]), delta.dot(axes[1]), delta.dot(axes[2]));
         let raw_angle = ((dir.1 as f64).atan2(dir.0 as f64) as f32).to_degrees();
         let deviation = raw_angle + 90.;
-        let tolerance = if kind == Kind::Link {
-            360.
-        } else if m.strict {
-            40.
-        } else {
-            60.
-        };
         let axial = (dir.2.abs() as f64) > 10. * dir.0.abs() as f64
             && (dir.2.abs() as f64) > 10. * dir.1.abs() as f64;
-        let mut cut = super::record::empty_cut();
+        let mut cut = crate::replay::export::Note::default();
         cut.flags = [
             self.speed > 2.,
-            any || m.vision == 3 || (!axial && deviation.abs() < tolerance),
+            any || m.vision == 3 || (!axial && deviation.abs() < tolerance(kind, m)),
             correct_hand,
             false,
         ];
@@ -277,30 +257,6 @@ impl Sweep {
         }
         true
     }
-    pub(super) fn contact(
-        &self,
-        p: V,
-        axes: [V; 3],
-        kind: Kind,
-        any: bool,
-        correct_hand: bool,
-        m: Mods,
-        shape: Collider,
-        overlaps: &mut usize,
-    ) -> Option<u8> {
-        self.object_contact(
-            p,
-            axes,
-            kind,
-            any,
-            correct_hand,
-            m,
-            shape,
-            overlaps,
-            V(1., 1., 1.),
-            [false; 3],
-        )
-    }
     pub(super) fn object_contact(
         &self,
         p: V,
@@ -326,16 +282,9 @@ impl Sweep {
             return None;
         }
         if kind == Kind::Bomb {
-            let rel = p - self.center;
-            let near = self.across
-                * rel
-                    .dot(self.across)
-                    .clamp(-self.half_width, self.half_width)
-                + self.blade
-                    * rel
-                        .dot(self.blade)
-                        .clamp(-self.half_length, self.half_length);
-            let offset = rel - near;
+            let near = self.across * d.dot(self.across).clamp(-self.half_width, self.half_width)
+                + self.blade * d.dot(self.blade).clamp(-self.half_length, self.half_length);
+            let offset = d - near;
             let hit = offset.dot(offset) <= 0.18f32 * 0.18 * max_axis * max_axis;
             *overlaps += hit as usize;
             return hit.then_some(3);
@@ -343,13 +292,7 @@ impl Sweep {
         let delta = self.tip - self.previous_tip;
         let dir = V(delta.dot(axes[0]), delta.dot(axes[1]), delta.dot(axes[2]));
         let dot = any || m.vision == 3;
-        let tol = if kind == Kind::Link {
-            360.
-        } else if m.strict {
-            40.
-        } else {
-            60.
-        };
+        let tol = tolerance(kind, m);
         let fault = classify(dir, self.speed, dot, correct_hand, tol);
         if fault != 0
             && ((ignore[0] && classify(dir, 3., dot, true, tol) != 0)
@@ -423,12 +366,30 @@ impl Collider {
     }
 }
 
+/// Degrees a cut may turn away from the arrow.
+fn tolerance(kind: Kind, m: Mods) -> f32 {
+    if kind == Kind::Link {
+        360.
+    } else if m.strict {
+        40.
+    } else {
+        60.
+    }
+}
+
+/// 0 is a good cut, 1 is too slow or in the wrong direction, 2 is the wrong hand.
 fn classify(dir: V, speed: f32, any: bool, hand: bool, tolerance: f32) -> u8 {
     let axial = (dir.2.abs() as f64) > 10. * dir.0.abs() as f64
         && (dir.2.abs() as f64) > 10. * dir.1.abs() as f64;
     let degrees = ((dir.1 as f64).atan2(dir.0 as f64) as f32).to_degrees();
     let ok = any || (!axial && degrees > -90. - tolerance && degrees < -90. + tolerance);
-    super::hit_fault(false, hand, ok && speed > 2.)
+    if !hand {
+        2
+    } else if ok && speed > 2. {
+        0
+    } else {
+        1
+    }
 }
 
 pub(super) struct Rating {
@@ -436,7 +397,7 @@ pub(super) struct Rating {
     center: V,
     normal: V,
     time: f32,
-    crossed: bool,
+    pub crossed: bool,
     pub before: f32,
     pub after: f32,
     // Scoring caps both ratings at 1. BeatLeader also records the excess.
@@ -452,30 +413,27 @@ impl Rating {
         forward: V,
         kind: Kind,
         time: f32,
-        rate: f32,
     ) -> Self {
+        let uncapped = hand.before_uncapped(None);
         let mut rating = Self {
             forward,
             center,
             normal: s.normal,
             time,
             crossed: false,
-            before: hand.before(rate, None),
+            before: uncapped.min(1.),
             after: 0.,
-            uncapped: [hand.before_uncapped(rate, None), 0.],
+            uncapped: [uncapped, 0.],
             rate_before: matches!(kind, Kind::Tap | Kind::Head | Kind::Chain),
             rate_after: matches!(kind, Kind::Tap | Kind::Tail),
         };
-        rating.step(hand, time, rate, Some(s));
+        rating.step(hand, time, Some(s));
         rating
     }
     // Only fully fixed awards are immediate. Even if a variable award is
     // already saturated on the initial sample, it ends on a later sample.
     pub(super) fn needs_follow_up(&self) -> bool {
         self.rate_before || self.rate_after
-    }
-    pub(super) fn crossed(&self) -> bool {
-        self.crossed
     }
     /// The uncapped sum from the last time the game rated the swing's start.
     pub(super) fn before_sum(&self) -> Option<f32> {
@@ -507,9 +465,8 @@ impl Rating {
         let b = dot(plane, s.tip) + offset;
         ((a > 0.) != (b > 0.)).then_some((plane, a))
     }
-    pub(super) fn step(&mut self, hand: &Hand, now: f32, rate: f32, s: Option<Sweep>) -> bool {
-        if (self.crossed && (!self.rate_after || self.after >= 1.)) || now - self.time > 0.4 * rate
-        {
+    pub(super) fn step(&mut self, hand: &Hand, now: f32, s: Option<Sweep>) -> bool {
+        if (self.crossed && (!self.rate_after || self.after >= 1.)) || now - self.time > 0.4 {
             // The BeatLeader recorder still counts the sample that ends it.
             // If that sample is also the first to cross the note, the recorder
             // starts its sum again, and the capped rating is what gets saved.
@@ -534,10 +491,8 @@ impl Rating {
                     let crossing =
                         (s.previous_tip + ray * distance) - (s.previous_base + s.base) * 0.5;
                     if self.rate_before {
-                        self.uncapped[0] = hand.before_uncapped(
-                            rate,
-                            Some(angle(crossing, s.previous_tip - s.previous_base)),
-                        );
+                        let split = angle(crossing, s.previous_tip - s.previous_base);
+                        self.uncapped[0] = hand.before_uncapped(Some(split));
                         self.before = self.uncapped[0].min(1.);
                     }
                     if self.rate_after {
@@ -647,7 +602,7 @@ mod tests {
         assert!(hand.sample(blade).is_none());
         assert!(hand.sample(blade).is_none());
         assert_eq!(hand.movement(blade).unwrap().normal, V::ZERO);
-        assert_eq!(hand.before(1., None), 0.);
+        assert_eq!(hand.before_uncapped(None), 0.);
     }
 
     #[test]
@@ -658,27 +613,12 @@ mod tests {
         let sweep = hand
             .sample(Some(Blade::from_pose(pose(15.), 0.02)))
             .unwrap();
-        let r = Rating::start(
-            &hand,
-            sweep,
-            V(0., 0., -0.65),
-            V::FRONT,
-            Kind::Tap,
-            0.02,
-            1.,
-        );
+        let note = V(0., 0., -0.65);
+        let r = Rating::start(&hand, sweep, note, V::FRONT, Kind::Tap, 0.02);
         assert!(r.crossed);
-        let mut arc = Rating::start(
-            &hand,
-            sweep,
-            V(0., 0., -0.65),
-            V::FRONT,
-            Kind::Head,
-            0.02,
-            1.,
-        );
+        let mut arc = Rating::start(&hand, sweep, note, V::FRONT, Kind::Head, 0.02);
         assert!(arc.crossed && arc.needs_follow_up());
-        assert!(!arc.step(&hand, 0.03, 1., None));
+        assert!(!arc.step(&hand, 0.03, None));
         assert!((r.before - 0.35).abs() < 0.0001);
         assert!((r.after - 0.25).abs() < 0.0001);
     }
@@ -691,13 +631,13 @@ mod tests {
                 .sample(Some(Blade::from_pose(pose(-15.), 0.01)))
                 .unwrap();
             let note = V(0., 0., -0.65);
-            let mut r = Rating::start(&hand, first, note, V::FRONT, Kind::Tap, 0.01, 1.);
+            let mut r = Rating::start(&hand, first, note, V::FRONT, Kind::Tap, 0.01);
             for _ in 0..4 {
-                assert!(r.step(&hand, 0.02, 1., None));
+                assert!(r.step(&hand, 0.02, None));
             }
             assert!(!r.crossed && r.after == 1.);
             let sweep = hand.sample(Some(Blade::from_pose(pose(last), 0.5)));
-            assert!(!r.step(&hand, 0.5, 1., sweep));
+            assert!(!r.step(&hand, 0.5, sweep));
             r.beatleader()[1]
         };
         assert!(ending(-5.) > 1.5);
@@ -712,7 +652,7 @@ mod tests {
         hand.sample(Some(Blade::from_pose(pose(-5.), 0.)));
         let mut s = hand.sample(Some(Blade::from_pose(pose(5.), 0.01))).unwrap();
         let contact = |s: Sweep, strict| {
-            s.contact(
+            s.object_contact(
                 V(0., 0., -0.65),
                 crate::map::axes(137f32.to_radians(), V(0., 0., 1.)),
                 Kind::Tap,
@@ -724,6 +664,8 @@ mod tests {
                 },
                 Collider::Standard,
                 &mut 0,
+                V(1., 1., 1.),
+                [false; 3],
             )
         };
         assert_eq!(contact(s, false), Some(0));
@@ -731,7 +673,7 @@ mod tests {
         s.speed = 2.;
         assert_eq!(contact(s, false), Some(1));
         assert_eq!(
-            s.contact(
+            s.object_contact(
                 V(0.31, 0., -0.65),
                 crate::map::axes(0., V(0., 0., 1.)),
                 Kind::Tap,
@@ -739,9 +681,91 @@ mod tests {
                 false,
                 Mods::default(),
                 Collider::Standard,
-                &mut 0
+                &mut 0,
+                V(1., 1., 1.),
+                [false; 3],
             ),
             None
         );
+    }
+
+    /// A blade that moves 10 cm sideways within 10 ms.
+    fn sweep() -> Sweep {
+        let mut hand = Hand::default();
+        let [_, sweep] = [(-0.1, 0.), (0., 0.01)].map(|(x, time)| {
+            let base = V(x, 0., 0.);
+            let tip = base + V::FRONT;
+            hand.sample(Some(Blade { base, tip, time }))
+        });
+        sweep.unwrap()
+    }
+    fn hit(p: V, shape: Collider, kind: Kind, small: bool, ok: bool) -> Option<u8> {
+        sweep().object_contact(
+            p,
+            crate::map::axes(0., V(0., 0., 1.)),
+            kind,
+            true,
+            ok,
+            Mods {
+                small,
+                pro: matches!(shape, Collider::Pro(_)),
+                ..Mods::default()
+            },
+            shape,
+            &mut 0,
+            V(1., 1., 1.),
+            [false; 3],
+        )
+    }
+    #[test]
+    fn pro_heading_is_good_only_and_trailing_colliders_follow_dropped_frames() {
+        let pro = Collider::Pro(0.1);
+        let head = V(0., 0., -1.6);
+        assert_eq!(hit(head, pro, Kind::Tap, false, true), Some(0));
+        assert_eq!(hit(head, pro, Kind::Tap, false, false), None);
+        assert_eq!(
+            hit(V(0., 0.24, -0.5), pro, Kind::Tap, false, false),
+            Some(2)
+        );
+        assert_eq!(hit(V(0., 0.26, -0.5), pro, Kind::Tap, false, true), None);
+        let late = V(0., 0., 0.44);
+        assert_eq!(hit(late, Collider::Pro(0.49), Kind::Tap, false, true), None);
+        assert_eq!(
+            hit(late, Collider::Pro(0.9), Kind::Tap, false, false),
+            Some(2)
+        );
+    }
+    #[test]
+    fn bomb_and_burst_boundaries() {
+        let test = |y| hit(V(0., y, -0.5), Collider::Standard, Kind::Bomb, false, true);
+        assert_eq!(test(0.18), Some(3));
+        assert_eq!(test(0.18001), None);
+        let small = |y| hit(V(0., y, -0.5), Collider::Link(0.), Kind::Link, true, false);
+        assert_eq!(small(0.0249), Some(2));
+        assert_eq!(small(0.0251), None);
+        let p = V(0., 0., -1.9);
+        assert_eq!(hit(p, Collider::Link(0.), Kind::Link, false, true), None);
+        assert_eq!(
+            hit(p, Collider::Link(0.2), Kind::Link, false, true),
+            Some(0)
+        );
+        assert_eq!(hit(p, Collider::Link(0.2), Kind::Link, false, false), None);
+    }
+    #[test]
+    fn exact_cut_angle_limits_are_exclusive() {
+        for tol in [40f32, 60.] {
+            for side in [-1., 1.] {
+                for change in [-0.001, 0.001] {
+                    let a = (-90. + side * (tol + change)).to_radians();
+                    assert_eq!(
+                        classify(V(a.cos(), a.sin(), 0.), 3., false, true, tol),
+                        (change > 0.) as u8
+                    );
+                }
+            }
+        }
+        assert_eq!(classify(V(0., -1., 10.), 3., false, true, 60.), 0);
+        assert_eq!(classify(V(0., -1., 10.00001), 3., false, true, 60.), 1);
+        assert_eq!(classify(V::FRONT, 2., true, true, 60.), 1);
     }
 }

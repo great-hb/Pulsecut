@@ -94,22 +94,18 @@ fn profile_label(path: &str) -> Option<&'static str> {
 }
 
 fn last_known_hmd(data: &[u8]) -> Option<[String; 2]> {
-    let settings: serde_json::Value = serde_json::from_slice(data).ok()?;
-    let field = |object: &serde_json::Value, key: &str| {
-        object
-            .as_object()?
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, v)| v.clone())
-    };
+    use serde_json::Value;
+    fn field<'a>(object: &'a Value, key: &str) -> Option<&'a Value> {
+        let mut fields = object.as_object()?.iter();
+        fields
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value)
+    }
+    let settings = serde_json::from_slice(data).ok()?;
     let last = field(&settings, "LastKnown")?;
     let names = ["HMDManufacturer", "HMDModel"].map(|key| {
-        field(&last, key)
-            .as_ref()
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_owned()
+        let name = field(last, key).and_then(Value::as_str);
+        name.unwrap_or_default().trim().to_owned()
     });
     (!names.iter().all(String::is_empty)
         && names
@@ -120,54 +116,26 @@ fn last_known_hmd(data: &[u8]) -> Option<[String; 2]> {
 
 // Same registry location and SteamVR LastKnown values as SteamSettings.cs.
 pub(super) fn steam_hmd() -> Option<[String; 2]> {
-    use winapi::um::winreg::{
-        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
-    };
-    let key = "SOFTWARE\\WOW6432Node\\Valve\\Steam\0"
-        .encode_utf16()
-        .collect::<Vec<_>>();
-    let name = "InstallPath\0".encode_utf16().collect::<Vec<_>>();
-    let mut path = [0u16; 1024];
-    let mut size = std::mem::size_of_val(&path) as u32;
-    if unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            key.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
-            null_mut(),
-            path.as_mut_ptr().cast(),
-            &mut size,
-        )
-    } != 0
-    {
-        return None;
-    }
-    let end = path.iter().position(|&ch| ch == 0)?;
-    let dir = std::path::PathBuf::from(String::from_utf16(&path[..end]).ok()?);
-    if !dir.is_absolute() {
-        return None;
-    }
-    let file = dir.join("config/steamvr.vrsettings");
-    if std::fs::metadata(&file).ok()?.len() > 4 * 1024 * 1024 {
-        return None;
-    }
+    use winapi::um::winreg::HKEY_LOCAL_MACHINE;
+    let steam = r"SOFTWARE\WOW6432Node\Valve\Steam";
+    let folder = crate::library::registry_text(HKEY_LOCAL_MACHINE, steam, "InstallPath")?;
+    let file = std::path::Path::new(&folder).join("config/steamvr.vrsettings");
     last_known_hmd(&std::fs::read(file).ok()?)
 }
 
 impl Xr {
     fn path_name(&self, path: Path) -> Option<String> {
-        let get = unsafe { self.load::<PathToString>(b"xrPathToString\0").ok()? };
+        let get = unsafe { self.load::<PathToString>(c"xrPathToString").ok()? };
         read_name(|len, count, buf| unsafe { get(self.instance, path, len, count, buf) })
     }
 
     fn bound_controller_names(&self) -> Option<[String; 2]> {
         let sources = unsafe {
-            self.load::<Enumerate>(b"xrEnumerateBoundSourcesForAction\0")
+            self.load::<Enumerate>(c"xrEnumerateBoundSourcesForAction")
                 .ok()?
         };
         let get = unsafe {
-            self.load::<LocalizedName>(b"xrGetInputSourceLocalizedName\0")
+            self.load::<LocalizedName>(c"xrGetInputSourceLocalizedName")
                 .ok()?
         };
         let info = BoundSourcesInfo {
@@ -205,32 +173,27 @@ impl Xr {
     }
 
     pub(super) fn refresh_controllers(&mut self) {
-        self.active_touch_hands = [false; 2];
+        self.touch_hands = [false; 2];
         self.device.controllers = self.bound_controller_names().unwrap_or_default();
         let Ok(get) = (unsafe {
-            self.load::<GetCurrentInteractionProfile>(b"xrGetCurrentInteractionProfile\0")
+            self.load::<GetCurrentInteractionProfile>(c"xrGetCurrentInteractionProfile")
         }) else {
             return;
         };
-        for (i, hand) in [self.actions.left, self.actions.right]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, hand) in self.actions.hands.into_iter().enumerate() {
             let mut state = XrInteractionProfileState {
                 ty: XR_TYPE_INTERACTION_PROFILE_STATE,
                 next: null_mut(),
                 interaction_profile: 0,
             };
-            if unsafe { get(self.session, hand, &mut state) } < 0 || state.interaction_profile == 0
-            {
+            let result = unsafe { get(self.session, hand, &mut state) };
+            let profile = state.interaction_profile;
+            if result < 0 || profile == 0 {
                 continue;
             }
-            let profile = state.interaction_profile;
-            self.active_touch_hands[i] = is_touch_profile(&self.touch_profiles, profile);
-            let path = self
-                .touch_profiles
-                .iter()
-                .position(|&p| p == profile)
+            let touch = self.touch_profiles.iter().position(|&p| p == profile);
+            self.touch_hands[i] = touch.is_some();
+            let path = touch
                 .map(|n| TOUCH_PROFILE_PATHS[n].to_owned())
                 .or_else(|| self.path_name(profile));
             if let Some(name) = path.as_deref().and_then(profile_label) {

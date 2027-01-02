@@ -22,19 +22,19 @@ const MISTAKES: [(&str, &str); 4] = [
     ("wallsHit", "walls hit"),
 ];
 
-fn moment(v: &Value) -> Option<(String, String)> {
-    let mut seconds = whole(v).filter(|s| *s > 0)?;
+fn moment(v: &Value) -> (String, String) {
+    let mut seconds = whole(v).unwrap_or(0);
+    if seconds <= 0 {
+        return Default::default();
+    }
     if seconds > 100_000_000_000 {
         seconds /= 1000;
     }
     utc(seconds)
-}
-fn date(v: &Value) -> String {
-    moment(v).map(|t| t.0).unwrap_or_default()
-}
-fn timestamp(v: &Value) -> String {
-    moment(v)
-        .map(|t| format!("{} {}", t.0, t.1))
+        .map(|(day, time)| {
+            let stamp = format!("{day} {time}");
+            (day, stamp)
+        })
         .unwrap_or_default()
 }
 fn mods(score: &Value) -> String {
@@ -87,9 +87,6 @@ fn with(v: &Value, f: impl Fn(&Value) -> String) -> Value {
         f(v).into()
     }
 }
-fn full(v: &Value) -> Value {
-    or(v, &Value::Null).clone()
-}
 fn ratio(v: &Value) -> String {
     format!("{:.2}%", number(v) * 100.)
 }
@@ -101,11 +98,11 @@ pub fn row(score: &Value, index: usize) -> Result<Value> {
         whole(pick(score, &["modifiedScore", "score"])).or_else(|| whole(&score["baseScore"]));
     let fc = score["fullCombo"] == true;
     let mods = mods(score);
-    let time = pick(score, &["timeSet", "timeset"]);
+    let (date, timestamp) = moment(pick(score, &["timeSet", "timeset"]));
     let clan = clan(score, player);
     let headset = text(pick(score, &["headsetName", "hmdName"]));
     let controller = text(&score["controllerName"]);
-    let with_pp = &score["withPp"];
+    let pauses = whole(&score["pauses"]);
     let counts = MISTAKES.map(|(field, label)| (whole(&score[field]).map(|n| n.max(0)), label));
     let mistakes = if fc {
         "FC".into()
@@ -130,19 +127,12 @@ pub fn row(score: &Value, index: usize) -> Result<Value> {
             }),
         ),
         ("Modifiers", json!(mods)),
-        (
-            "With PP",
-            if with_pp.is_boolean() {
-                with_pp.clone()
-            } else {
-                Value::Null
-            },
-        ),
+        ("With PP", score["withPp"].as_bool().into()),
         ("Misses", score["missedNotes"].clone()),
         ("Bad cuts", score["badCuts"].clone()),
         ("Bomb cuts", score["bombCuts"].clone()),
         ("Walls hit", score["wallsHit"].clone()),
-        ("Pauses", json!(whole(&score["pauses"]))),
+        ("Pauses", json!(pauses)),
         ("Headset", or(&json!(headset), &score["hmd"]).clone()),
         (
             "Controller",
@@ -189,16 +179,17 @@ pub fn row(score: &Value, index: usize) -> Result<Value> {
         "fc": fc,
         "mistakes": mistakes,
         "mistakeCount": counts.iter().filter_map(|c| c.0).sum::<i64>(),
-        "date": date(time),
-        "timestamp": timestamp(time),
+        "date": date,
+        "timestamp": timestamp,
         "clan": clan,
         "avatar": text(pick(player, &["avatar", "profilePicture", "avatarUrl"])),
-        "pauses": whole(&score["pauses"]),
+        "pauses": pauses,
         "info": info,
     }))
 }
 fn clan_row(score: &Value, index: usize) -> Value {
     let clan = &score["clan"];
+    let (date, timestamp) = moment(&score["timepost"]);
     json!({
         "rank": whole(&score["rank"]).filter(|r| *r != 0).unwrap_or(index as i64),
         "clan": text(&clan["tag"]),
@@ -207,8 +198,8 @@ fn clan_row(score: &Value, index: usize) -> Value {
         "modified": whole(&score["modifiedScore"]),
         "accuracy": percent(&score["accuracy"]),
         "pp": number(&score["pp"]),
-        "date": date(&score["timepost"]),
-        "timestamp": timestamp(&score["timepost"]),
+        "date": date,
+        "timestamp": timestamp,
         "clanRank": clan["rank"],
         "clanPP": clan["pp"],
         "captures": clan["captureLeaderboardsCount"],
@@ -393,7 +384,7 @@ pub fn board(song: &str, mode: &str, level: u64, page: usize, options: &Value) -
     let owner = &entry["clan"];
     let kind = if clans { "clans" } else { "scores" };
     let summary = [
-        status.map(|s| s.to_string()),
+        status.map(ToString::to_string),
         truthy(&diff["stars"]).then(|| format!("{:.2}★", number(&diff["stars"]))),
         truthy(&diff["maxScore"])
             .then(|| format!("Max {}", grouped(number(&diff["maxScore"]).trunc(), 0))),
@@ -418,7 +409,7 @@ pub fn board(song: &str, mode: &str, level: u64, page: usize, options: &Value) -
     if mask >> 7 != 0 {
         types.push(format!("Other ({})", mask & !127));
     }
-    let time = |v: &Value| Value::from(timestamp(v));
+    let time = |v: &Value| Value::from(moment(v).1);
     let mut info = pairs([
         ("Song", details["name"].clone()),
         ("Mapper", details["mapper"].clone()),
@@ -503,9 +494,9 @@ pub fn board(song: &str, mode: &str, level: u64, page: usize, options: &Value) -
         ("bsf", "Better Super Fast"),
     ] {
         let values = ["Stars", "PassRating", "AccRating", "TechRating"]
-            .map(|k| diff["modifiersRating"][format!("{prefix}{k}")].clone());
+            .map(|k| &diff["modifiersRating"][format!("{prefix}{k}")]);
         if values.iter().all(|v| !v.is_null()) {
-            let values = values.map(|v| format!("{:.2}", number(&v))).join(", ");
+            let values = values.map(|v| format!("{:.2}", number(v))).join(", ");
             let title = format!("{title} ratings (stars, pass, accuracy, tech)");
             info.push(json!([title, values]));
         }
@@ -616,7 +607,6 @@ pub fn detail(score_id: &str) -> Result<Value> {
         "invalid BeatLeader score response"
     );
     let player = &score["player"];
-    let fc = &score["fullCombo"];
     let mut result = json!({"info": pairs([
         (
             "FC accuracy",
@@ -628,7 +618,7 @@ pub fn detail(score_id: &str) -> Result<Value> {
             "FC PP",
             with(pick(score, &["fcPp", "fcPP"]), |v| format!("{:.2}", number(v))),
         ),
-        ("Full combo", if fc.is_boolean() { fc.clone() } else { Value::Null }),
+        ("Full combo", score["fullCombo"].as_bool().into()),
         ("Misses", score["missedNotes"].clone()),
         ("Bad cuts", score["badCuts"].clone()),
         ("Bomb cuts", score["bombCuts"].clone()),
@@ -638,7 +628,7 @@ pub fn detail(score_id: &str) -> Result<Value> {
         ("Controller", full(or(&score["controllerName"], &score["controller"]))),
         ("Platform", score["platform"].clone()),
         ("Country", json!(country(score, player))),
-        ("Date", json!(date(pick(score, &["timeSet", "timeset"])))),
+        ("Date", json!(moment(pick(score, &["timeSet", "timeset"])).0)),
         ("Clan", json!(clan(score, player))),
     ])});
     let url = format!("https://api.beatleader.com/score/statistic/{score_id}");

@@ -41,6 +41,11 @@ pub(crate) fn display(
         game.fc_cut[0] as f32 / game.fc_cut[1] as f32
     };
     let progress = (time / duration.max(0.01)).clamp(0., 1.);
+    let shown = if d.hud.remaining {
+        duration - time
+    } else {
+        time
+    };
     let anim = combo_animation(game.combo_break.map(|t| time - t).filter(|&t| t >= 0.));
     let decimals = d.hud.decimals;
     let percent = |a: f32| format!("{:.*}%", decimals, 100. * a);
@@ -88,12 +93,7 @@ pub(crate) fn display(
                 write(d, 0.16, 0.23, name);
                 write(d, -0.13, 0.38, &value)
             };
-            let rating = |j: usize| {
-                d.hud.ratings[j]
-                    .as_ref()
-                    .map_or("", |r| &r.title)
-                    .to_string()
-            };
+            let rating = |j: usize| d.hud.ratings[j].as_ref().map_or("", |r| r.title.as_str());
             match i {
                 0 => {
                     if anim.alpha > 0. {
@@ -149,16 +149,7 @@ pub(crate) fn display(
                     };
                     arc(d, 0., progress, color);
                     arc(d, progress, 1., FAINT);
-                    write(
-                        d,
-                        0.,
-                        0.2,
-                        &format_time(if d.hud.remaining {
-                            duration - time
-                        } else {
-                            time
-                        }),
-                    );
+                    write(d, 0., 0.2, &format_time(shown));
                 }
                 6 => {
                     d.bar(at(-0.95, 0.15), at(0.95, 0.15), 0.024 * k, FAINT);
@@ -174,15 +165,7 @@ pub(crate) fn display(
                         d,
                         -0.065,
                         0.25,
-                        &format!(
-                            "{} of {}",
-                            format_time(if d.hud.remaining {
-                                duration - time
-                            } else {
-                                time
-                            }),
-                            format_time(duration)
-                        ),
+                        &format!("{} of {}", format_time(shown), format_time(duration)),
                     );
                 }
                 7 => {
@@ -203,7 +186,7 @@ pub(crate) fn display(
                     let category = if editing {
                         "True Acc".into()
                     } else {
-                        rating(2)
+                        rating(2).to_owned()
                     };
                     write(d, 0., 0.24, &category);
                 }
@@ -221,7 +204,7 @@ pub(crate) fn display(
                     d,
                     "PERSONAL BEST",
                     (if editing { Some(97.48) } else { d.hud.pb })
-                        .map_or("–".into(), |x| format!("{x:.2}%")),
+                        .map_or_else(|| "–".into(), |x| format!("{x:.2}%")),
                 ),
                 13 => pair(
                     d,
@@ -559,9 +542,6 @@ fn clock(d: &mut Draw, it: crate::counters::Item, baseline: f32) {
 /// Songs keep the position from the HUD editor.
 pub(crate) fn menu_clock(d: &mut Draw, top: f32) {
     let mut it = d.hud.layout[20];
-    if !it.on {
-        return;
-    }
     it.y = it.y.max(top + 0.05 + 0.08 * it.scale);
     d.score_text(|d, a, m| clock(d, it, a - m));
 }
@@ -667,7 +647,7 @@ fn graph(
     }
 }
 
-fn format_time(time: f32) -> String {
+pub(crate) fn format_time(time: f32) -> String {
     let seconds = time.max(0.).floor() as u64;
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }

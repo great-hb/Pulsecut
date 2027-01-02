@@ -99,25 +99,10 @@ impl Profiles {
                 let num = |n: usize, base: f32, min: f32, max: f32| {
                     row[n].as_f64().map_or(base, |a| (a as f32).clamp(min, max))
                 };
-                // Keep custom placements. Move the old stock category out of
-                // the clock's line of sight and use the plugin graph plane.
-                let legacy = match i {
-                    8 => Some(3.61),
-                    10 => Some(-1.92),
-                    _ => None,
-                };
-                let migrate = ((i == 9 && (row[2].as_f64().unwrap_or(0.) + 0.47).abs() < 0.0001)
-                    || (v["layouts"][j][20].is_null()
-                        && legacy
-                            .is_some_and(|y| (row[2].as_f64().unwrap_or(0.) - y).abs() < 0.0001)))
-                    && row[1].as_f64() == Some(0.)
-                    && row[5].as_f64() == Some(7.);
                 it.on = row[0].as_bool().unwrap_or(it.on);
                 it.x = num(1, it.x, -5., 5.);
-                if !migrate {
-                    it.y = num(2, it.y, -3., 6.);
-                    it.depth = num(5, it.depth, 1., 12.);
-                }
+                it.y = num(2, it.y, -3., 6.);
+                it.depth = num(5, it.depth, 1., 12.);
                 it.scale = num(3, 1., 0.3, 2.5);
                 it.color = num(4, 0., 0., 5.) as usize;
                 it.angle = num(6, 0., -180., 180.);

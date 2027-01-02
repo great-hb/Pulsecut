@@ -1,5 +1,5 @@
 //! Recompute base scores from judgment data without reading player names or uploading anything.
-use super::{rated_components, Game, Kind, Mods, Score};
+use super::{points, rated_components, Game, Kind, Mods, Score};
 use crate::{
     bsor::{self, Motion, Replay},
     library, map,
@@ -25,12 +25,7 @@ fn recorded_kind(n: &bsor::Note) -> Kind {
 
 fn recorded_points(n: &bsor::Note) -> u32 {
     let k = recorded_kind(n);
-    let (a, b, c) = rated_components(k, n.before, n.after, n.distance);
-    if k == Kind::Link {
-        k.max()
-    } else {
-        a + b + c
-    }
+    points(k, rated_components(k, n.before, n.after, n.distance))
 }
 
 // Unfinished good cuts advance combo and multiplier before they pay any points.
@@ -394,8 +389,7 @@ fn simulate(r: &Replay, m: &Motion, songs: &[map::Song]) -> Result<Comparison, &
     if titles.peek().is_none() {
         return Err("title missing from library");
     }
-    let schedule = schedule(r);
-    let beats = schedule.as_slice();
+    let beats = &schedule(r);
     let rules = map::lanes::Rules::of(
         m.pulsecut
             .as_ref()
@@ -449,11 +443,7 @@ fn evaluate(
     let last = r.notes.last().unwrap().time;
     let half = m.jump * 0.5 / c.speed;
     c.place_recorded((0.1..=5.).contains(&half).then_some(half), |t| {
-        crate::map::spawn_height(&m.heights, t).unwrap_or(if m.height > 0. {
-            m.height
-        } else {
-            1.8
-        })
+        map::spawn_height(&m.heights, t).unwrap_or(if m.height > 0. { m.height } else { 1.8 })
     });
     let mut game = Game::new(c, mods, m.start);
     let mut hits = vec![None; c.notes.len()];
@@ -467,11 +457,12 @@ fn evaluate(
             game.resume(pauses.next().unwrap().1);
         }
         let dt = frame.elapsed(&mut previous, mods.rate());
-        if with_speed {
-            game.evaluate_frame(c, time, frame.hands, frame.head.p, dt, frame.measured);
+        let measured = if with_speed {
+            frame.measured
         } else {
-            game.tick_frame(c, time, frame.hands, frame.head.p, dt);
-        }
+            [None; 2]
+        };
+        game.evaluate_frame(c, time, frame.hands, frame.head.p, dt, measured);
         for &hit in &game.feedback {
             hits[hit.note_index] = Some(hit);
         }
@@ -495,12 +486,7 @@ fn evaluate(
             audit.differences.push(serde_json::json!({"index":i,"songTime":e.beat_time,"recordedTime":e.time,"recorded":e.event,"expectedPoints":expected,"simulated":null}));
             continue;
         };
-        let event = match h.fault {
-            0 => 0,
-            4 => 2,
-            3 => 3,
-            _ => 1,
-        };
+        let event = h.replay_event();
         if event != e.event || expected.is_some_and(|v| v != h.total) {
             audit.differences.push(serde_json::json!({"index":i,"songTime":e.beat_time,"recordedTime":e.time,"simulatedTime":h.t,
                 "recorded":e.event,"simulated":event,"expectedPoints":expected,"simulatedPoints":h.total,

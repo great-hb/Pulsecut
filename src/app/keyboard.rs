@@ -63,7 +63,7 @@ impl App {
     }
     pub(super) fn cancel_keyboard(&mut self) {
         if let Some(k) = self.keyboard.take() {
-            if self.vr && k.mode == Input::Search && k.original != k.text {
+            if k.mode == Input::Search && k.original != k.text {
                 self.live_search(k.original);
             }
         }
@@ -114,15 +114,9 @@ impl App {
                     self.recordings.query = std::mem::take(&mut k.text);
                     self.recordings.scroll.reset();
                 }
-                Input::Search if self.discover.open => {
-                    *self.discover.input() = std::mem::take(&mut k.text);
-                    self.discover.delay();
-                }
                 Input::Search => {
-                    if k.text != self.query {
-                        self.query = std::mem::take(&mut k.text);
-                        self.refilter();
-                    }
+                    let text = std::mem::take(&mut k.text);
+                    self.live_search(text);
                 }
                 Input::Country | Input::Clan => {
                     if let Err(msg) = self.boards.set_field(mode, &k.text) {
@@ -133,8 +127,7 @@ impl App {
                 }
             },
         }
-        if self.vr && mode == Input::Search && matches!(key, Key::Char(_) | Key::Erase | Key::Clear)
-        {
+        if mode == Input::Search && matches!(key, Key::Char(_) | Key::Erase | Key::Clear) {
             let text = self.keyboard.as_ref().unwrap().text.clone();
             self.live_search(text);
         }
@@ -161,22 +154,19 @@ impl Keyboard {
                 label(d, 187., 78., 23., 956., WHITE, &song.title);
             }
         }
-        {
-            let (x, w) = (48., 1102.);
-            // Keep the end of a long text and the insertion point in view.
-            let mut value = self.text.as_str();
-            while d.measure(value, 30.) > w - 56. {
-                value = &value[value.chars().next().unwrap().len_utf8()..];
-            }
-            button(d, x, 126., w, 60., "", true, Action::None);
-            let (shown, tint, caret) = if value.is_empty() {
-                (hint, MUTED, x + 18.)
-            } else {
-                (value, WHITE, x + 28. + d.measure(value, 30.))
-            };
-            label(d, x + 26., 139.8, 30., w - 40., tint, shown);
-            rect(d, caret, 140., 3., 32., 0.009, GREEN);
+        // Keep the end of a long text and the insertion point in view.
+        let mut value = self.text.as_str();
+        while d.measure(value, 30.) > 1046. {
+            value = &value[value.chars().next().unwrap().len_utf8()..];
         }
+        button(d, 48., 126., 1102., 60., "", true, Action::None);
+        let (shown, tint, caret) = if value.is_empty() {
+            (hint, MUTED, 66.)
+        } else {
+            (value, WHITE, 76. + d.measure(value, 30.))
+        };
+        label(d, 74., 139.8, 30., 1062., tint, shown);
+        rect(d, caret, 140., 3., 32., 0.009, GREEN);
         if !self.note.is_empty() {
             label_lines(d, 49., 197., 16., 1090., HANDS[0], &self.note, 2);
         }
@@ -212,8 +202,8 @@ impl Keyboard {
 }
 #[test]
 fn printable_keyboard_has_every_ascii_symbol() {
-    let mut keys = LOWER.concat() + &UPPER.concat() + " ";
-    let mut set = keys.drain(..).collect::<Vec<_>>();
-    set.sort_unstable();
-    assert_eq!(set, (' '..='~').collect::<Vec<_>>());
+    let text = LOWER.concat() + &UPPER.concat() + " ";
+    let mut keys: Vec<_> = text.chars().collect();
+    keys.sort_unstable();
+    assert_eq!(keys, (' '..='~').collect::<Vec<_>>());
 }

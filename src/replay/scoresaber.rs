@@ -355,13 +355,14 @@ impl File {
 
         let mut r = section(0);
         let version = r.string()?;
-        let mut parts = version.split('.').map(|p| {
-            Some(p)
+        let mut parts = version.split('.');
+        let mut part = || {
+            parts
+                .next()
                 .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|p| p.parse::<u32>().ok())
                 .context("invalid ScoreSaber replay version")
-        });
-        let mut part = || parts.next().context("invalid ScoreSaber replay version")?;
+        };
         let parts = (part()?, part()?, part()?);
         ensure!(parts <= (3, 1, 0), "unsupported ScoreSaber replay version");
         let version3 = parts != (2, 0, 0);
@@ -481,14 +482,7 @@ impl File {
         } else {
             &self.level
         };
-        let difficulty = match self.difficulty {
-            1 => "Easy",
-            3 => "Normal",
-            5 => "Hard",
-            7 => "Expert",
-            9 => "Expert+",
-            _ => "",
-        };
+        let difficulty = crate::online::level_name(self.difficulty as u64).replace("Plus", "+");
         let mut start = self.frames.first().map_or(0., |f| f[0]) as f64;
         if self.version == "ScoreSaberLegacy" {
             // The first keyframe has a score, but no pose when its time is zero.
@@ -554,6 +548,13 @@ fn legacy(data: &[u8]) -> Result<File> {
     };
     let mut class = None;
     let mut keys: Vec<([f32; 22], i32)> = vec![];
+    let array_size = |r: &mut Reader| -> Result<()> {
+        ensure!(
+            (0..=MAX_ITEMS as i32).contains(&r.i32()?),
+            "invalid legacy replay array"
+        );
+        Ok(())
+    };
     let key = |r: &mut Reader| -> Result<([f32; 22], i32)> {
         let v = r.floats::<22>()?;
         r.i32()?; // Combo
@@ -603,11 +604,7 @@ fn legacy(data: &[u8]) -> Result<File> {
                 let rank = r.i32()?;
                 ensure!((1..=32).contains(&rank), "invalid legacy replay array");
                 for _ in 0..rank {
-                    let size = r.i32()?;
-                    ensure!(
-                        (0..=MAX_ITEMS as i32).contains(&size),
-                        "invalid legacy replay array"
-                    );
+                    array_size(r)?;
                 }
                 if (3..=5).contains(&kind) {
                     r.take(rank as usize * 4)?;
@@ -624,11 +621,7 @@ fn legacy(data: &[u8]) -> Result<File> {
             13 => drop(r.u8()?),
             16 => {
                 r.i32()?;
-                let size = r.i32()?;
-                ensure!(
-                    (0..=MAX_ITEMS as i32).contains(&size),
-                    "invalid legacy replay array"
-                );
+                array_size(r)?;
             }
             _ => bail!("unsupported legacy replay record"),
         }
@@ -698,12 +691,11 @@ impl Titles {
             &info["song"]["title"],
         ]
         .into_iter()
-        .filter_map(|title| title.as_str())
-        .map(|title| title.trim().to_owned())
+        .filter_map(Value::as_str)
+        .map(str::trim)
         .find(|title| !title.is_empty());
-        title
+        title.map(str::to_owned)
     }
-    /// Shared details with the title and the path of the recording.
     pub fn describe(&self, file: &File, path: &Path) -> Value {
         let mut out = file.details();
         if let Some(title) = self.find(out["hash"].as_str().unwrap_or("")) {
@@ -733,22 +725,10 @@ pub fn list(folder: &Path) -> Result<Vec<Value>> {
     ensure!(files.len() <= 10_000, "too many replay files in folder");
     files.sort_by_cached_key(|path| path.to_string_lossy().to_lowercase());
     let titles = Titles::near(folder);
-    let mut out = vec![Value::Null; files.len()];
-    let share = files.len().div_ceil(4).max(1);
-    std::thread::scope(|s| {
-        for (files, out) in files.chunks(share).zip(out.chunks_mut(share)) {
-            let titles = &titles;
-            s.spawn(move || {
-                for (path, out) in files.iter().zip(out) {
-                    if let Ok(file) = File::open(path) {
-                        *out = titles.describe(&file, path);
-                    }
-                }
-            });
-        }
+    let rows = crate::process::parallel(&files, 4, |path| {
+        Some(titles.describe(&File::open(path).ok()?, path))
     });
-    out.retain(|row| !row.is_null());
-    Ok(out)
+    Ok(rows.into_iter().flatten().collect())
 }
 
 #[cfg(test)]

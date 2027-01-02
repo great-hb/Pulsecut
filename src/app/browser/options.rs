@@ -144,15 +144,9 @@ fn path() -> Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name("pulsecut-settings.json"))
 }
 fn route_label(s: &audio::Settings) -> &str {
-    match s.route {
-        OutputRoute::Default => "Windows default",
-        OutputRoute::Headset => "Prefer headset",
-        OutputRoute::Device(id) => s
-            .devices
-            .iter()
-            .find(|d| d.id == id)
-            .map_or("Unavailable", |d| d.name.as_str()),
-    }
+    outputs(s)
+        .find(|o| o.0 == s.route)
+        .map_or("Unavailable", |o| o.1)
 }
 // Beat Saber's stored speed order swaps Slower and Super Fast compared with
 // the controls here. Keep the profile format separate from replay codes.
@@ -318,23 +312,18 @@ impl Preferences {
             .filter(|x| x.is_object())
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
-        sound.route = match outputs[output_key].as_str() {
-            Some("Windows default") => OutputRoute::Default,
-            Some("Prefer headset") => OutputRoute::Headset,
-            name => sound
-                .devices
-                .iter()
-                .find(|d| Some(d.name.as_str()) == name)
-                .map(|d| OutputRoute::Device(d.id))
-                .unwrap_or(if vr {
-                    OutputRoute::Headset
-                } else {
-                    OutputRoute::Default
-                }),
-        };
+        let name = outputs[output_key].as_str();
+        let route = self::outputs(&sound)
+            .find(|o| Some(o.1) == name)
+            .map(|o| o.0);
+        sound.route = route.unwrap_or(if vr {
+            OutputRoute::Headset
+        } else {
+            OutputRoute::Default
+        });
         sound.volume = v["music"].as_f64().unwrap_or(1.).clamp(0., 1.) as f32;
         sound.hit_volume = v["hits"].as_f64().unwrap_or(0.8).clamp(0., 1.) as f32;
-        if let Some(&hit) = HitSound::all().iter().find(|x| v["sound"] == x.name()) {
+        if let Some(&hit) = HitSound::ALL.iter().find(|x| v["sound"] == x.name()) {
             sound.hit_sound = hit;
         }
         sound.on_beat = v["hitsOnBeat"] == true;
@@ -371,7 +360,7 @@ impl Preferences {
             left_handed: v["leftHanded"] == true,
             newer: v["newerRules"] == true,
             previews: v["previews"] != false,
-            mirror: v["mirror"].as_bool().unwrap_or(false),
+            mirror: v["mirror"] == true,
             camera_smoothing: v["cameraSmoothing"]
                 .as_u64()
                 .and_then(|n| u8::try_from(n).ok())
@@ -662,7 +651,7 @@ impl App {
             match s.track {
                 Track::Hits => {
                     if let Some(mix) = &self.hits {
-                        mix.hit();
+                        mix.cut(true);
                     }
                 }
                 Track::Color(_) if self.prefs.colors.target < 2 => {
@@ -688,7 +677,7 @@ impl App {
         self.hits = None;
         match audio::HitFeedback::new(&self.prefs.sound) {
             Ok(mixer) => {
-                self.sound_status = mixer.route_name().to_owned();
+                self.sound_status = mixer.route_name.clone();
                 self.hits = Some(mixer);
             }
             Err(e) => self.sound_status = format!("Hit sound unavailable. {e}"),
@@ -811,7 +800,7 @@ impl App {
                 if self.pcm.is_none() {
                     self.preview_cache.tail = Some((i, at, length));
                 }
-                self.sound_status = a.route_name().to_owned();
+                self.sound_status = a.route_name.clone();
                 self.preview_audio = Some(a);
             }
             Err(e) => {
@@ -960,16 +949,15 @@ impl App {
                 let before = s.route;
                 let chosen = if list == AudioList::Outputs {
                     let name = route_label(s).to_owned();
-                    if let Err(e) = s.refresh_devices() {
-                        self.sound_status = e.to_string();
-                    } else if matches!(before, OutputRoute::Device(_)) {
+                    s.devices = audio::list_outputs(&[]);
+                    if matches!(before, OutputRoute::Device(_)) {
                         // Devices change their number when another one comes or goes.
                         let same = outputs(s).find(|o| o.1 == name).map(|o| o.0);
                         s.route = same.unwrap_or(OutputRoute::Headset);
                     }
                     outputs(s).position(|o| o.0 == s.route)
                 } else {
-                    HitSound::all().iter().position(|x| *x == s.hit_sound)
+                    HitSound::ALL.iter().position(|x| *x == s.hit_sound)
                 };
                 self.picker_list.reveal(chosen.unwrap_or(0));
                 if s.route == before {
@@ -1004,7 +992,7 @@ impl App {
             }
             Sound(i) => {
                 self.open_list = None;
-                s.hit_sound = HitSound::all().get(i).copied().unwrap_or(s.hit_sound);
+                s.hit_sound = HitSound::ALL.get(i).copied().unwrap_or(s.hit_sound);
             }
             OnBeat(on) => s.on_beat = on,
             HitOffset(dir) => {
@@ -1023,10 +1011,10 @@ impl App {
         if matches!(setting, Output(_) | List(_)) || self.hits.is_none() {
             self.open_mixer();
         }
-        if let Some(mix) = &self.hits {
-            mix.update_settings(&self.prefs.sound);
+        if let Some(mix) = &mut self.hits {
+            mix.settings = self.prefs.sound.clone();
             if matches!(setting, Test | Output(_) | Sound(_) | HitStart(_)) {
-                mix.hit();
+                mix.cut(true);
             }
         }
         if !matches!(setting, Test) {
@@ -1267,7 +1255,7 @@ impl App {
                     Set(List(AudioList::Outputs)),
                 );
                 let err = self.hits.as_ref().and_then(|m| m.last_error());
-                let status = err.as_deref().unwrap_or(&self.sound_status);
+                let status = err.unwrap_or(&self.sound_status);
                 // The device in use, unless the button already names it.
                 if status != route_label(s) {
                     let broken = self.hits.is_none() || err.is_some();
@@ -1361,7 +1349,7 @@ impl App {
                         drop_list(d, b, list, [left, 226., INNER], &names, chosen, Output);
                     }
                     Some(AudioList::Sounds) => {
-                        let all = HitSound::all();
+                        let all = HitSound::ALL;
                         let names: Vec<_> = all.iter().map(|x| x.name()).collect();
                         let chosen = all.iter().position(|x| *x == s.hit_sound);
                         drop_list(d, b, list, [right, 274., INNER], &names, chosen, Sound);
@@ -1602,7 +1590,6 @@ impl App {
 // Dragging a practice slider moves in coarse steps. The buttons stay precise.
 /// The beat closest to a whole second of the song.
 pub(in crate::app) fn snap_beat(fraction: f32, limit: i32, time: impl Fn(i32) -> f32) -> i32 {
-    let limit = limit.max(0);
     let mut beat = ((fraction * limit as f32).round() as i32).clamp(0, limit);
     let second = time(beat).round();
     let gap = |b: i32| (time(b) - second).abs();

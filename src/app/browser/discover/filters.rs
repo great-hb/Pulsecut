@@ -271,7 +271,7 @@ impl Discover {
         if i < PICKS {
             self.advanced[i]
         } else {
-            self.filters[i - PICKS + 3]
+            self.filters[i - PICKS]
         }
     }
     pub(in crate::app) fn slide(&mut self, i: usize, f: f32) {
@@ -318,7 +318,7 @@ impl Discover {
         }
     }
     fn preset(i: usize) -> PathBuf {
-        base().join(format!("discover-preset-{}.json", i + 1))
+        crate::online::base().join(format!("discover-preset-{}.json", i + 1))
     }
     fn read_preset(i: usize) -> Option<Preset> {
         let saved: Preset = serde_json::from_slice(&std::fs::read(Self::preset(i)).ok()?).ok()?;
@@ -327,19 +327,13 @@ impl Discover {
     }
     pub(super) fn filter_action(&mut self, op: Op, i: usize) -> bool {
         match op {
-            "options" => {
-                self.picker = if self.picker == Some(i) {
-                    None
-                } else {
-                    Some(i)
-                }
-            }
+            "options" => self.picker = (self.picker != Some(i)).then_some(i),
             "dismiss" => self.picker = None,
             "side" => self.side = i,
             "choice" => {
                 if let Some(k) = self.picker.take() {
                     if k >= PICKS {
-                        self.filters[k - PICKS + 3] = i;
+                        self.filters[k - PICKS] = i;
                         self.due = Some(Instant::now());
                         return true;
                     }

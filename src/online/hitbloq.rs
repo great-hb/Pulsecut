@@ -1,6 +1,5 @@
 //! Hitbloq boards.
 use super::*;
-use std::collections::HashMap;
 
 const HOSTS: &[&str] = &["hitbloq.com"];
 const MAPS: &[&str] = &["api.beatsaver.com"];
@@ -63,9 +62,8 @@ pub fn board(song: &str, mode: &str, level: u64, page: usize, options: &Value) -
             .filter(|m| *m > 0.)
             .or_else(|| maximum(song, mode, level));
     }
-    let title = |id: &String| titles.get(id).unwrap_or(id).clone();
     let mut pools = Vec::new();
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(data.len());
     for x in data {
         let device = text(&x["src"]).to_uppercase();
         let accuracy = accuracy(x, most);
@@ -76,11 +74,12 @@ pub fn board(song: &str, mode: &str, level: u64, page: usize, options: &Value) -
             ("Bad cuts", x["bad_cuts"].clone()),
         ]));
         for (pool, rating) in x["cr"].as_object().into_iter().flatten() {
-            if !pools.contains(&title(pool)) {
-                pools.push(title(pool));
+            let title = titles.get(pool).unwrap_or(pool);
+            if !pools.contains(title) {
+                pools.push(title.clone());
             }
             if let Some(rating) = rating.as_f64() {
-                info.push(json!([title(pool), grouped(rating, 2) + " CR"]));
+                info.push(json!([title, grouped(rating, 2) + " CR"]));
             }
         }
         let user = text(&x["user"]);

@@ -1,7 +1,7 @@
 //! Local recordings, BeatLeader export and playback of supported replay files.
 use crate::{
     bsor,
-    game::{verify, Game, Mods},
+    game::{verify, Game, Mods, Score},
     hsv::Profile,
     library::install,
     map::{Chart, Song},
@@ -22,7 +22,6 @@ pub enum Outcome {
     Fail,
     Restart,
     Quit,
-    Unknown,
 }
 pub mod export;
 pub mod scoresaber;
@@ -71,6 +70,11 @@ pub struct Frame {
     pub hands: [Option<Pose>; 2],
     pub pause: f32,
 }
+impl Frame {
+    fn hand_mask(&self) -> u8 {
+        u8::from(self.hands[0].is_some()) + 2 * u8::from(self.hands[1].is_some())
+    }
+}
 
 fn values(p: Pose) -> [f32; 7] {
     [p.p.0, p.p.1, p.p.2, p.q[0], p.q[1], p.q[2], p.q[3]]
@@ -84,15 +88,10 @@ fn pose(a: &[f32], unity: bool) -> Pose {
 }
 fn mods_string(m: Mods) -> String {
     // The order in which BeatLeader's recorder lists them.
-    let fade = m.vision == 1;
     [
-        if fade { "DA" } else { "" },
+        if m.vision == 1 { "DA" } else { "" },
         ["", "FS", "SF", "SS"][m.speed],
-        if fade {
-            ""
-        } else {
-            ["", "", "GN", "NA"][m.vision]
-        },
+        ["", "", "GN", "NA"][m.vision],
         if m.no_bombs { "NB" } else { "" },
         if m.life == 1 { "NF" } else { "" },
         if m.no_walls { "NO" } else { "" },
@@ -107,7 +106,7 @@ fn mods_string(m: Mods) -> String {
     .join(",")
 }
 pub struct Capture {
-    meta: Value,
+    pub(crate) meta: Value,
     frames: Vec<Frame>,
     pause: f32,
     pause_events: Vec<(f32, u64, u64, u64)>,
@@ -129,7 +128,8 @@ impl Capture {
         start: f32,
         offset: f32,
         placement: (Option<f32>, f32, bool),
-        left: bool,
+        chart: &Chart,
+        newer: bool,
         profile: &Profile,
     ) -> Self {
         let d = &song.diffs[diff];
@@ -140,7 +140,7 @@ impl Capture {
             .and_then(Path::file_name)
             .unwrap_or_default()
             .to_string_lossy();
-        let meta = json!({
+        let mut meta = json!({
             "timestamp":SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()),
             "title":song.title, "songSubName":song.subtitle, "artist":song.artist,
             "mapper":d.mapper, "levelAuthorName":song.level_authors, "bpm":song.bpm,
@@ -148,8 +148,12 @@ impl Capture {
             "label":d.label, "environment":d.environment, "folder":dir,
             "start":start, "offset":offset, "spawnValue":placement.0.unwrap_or(d.offset),
             "half":placement.0, "height":placement.1, "autoHeight":placement.2,
-            "profile":profile, "mods":mods_string(mods), "leftHanded":left
+            "profile":profile, "mods":mods_string(mods), "leftHanded":chart.left,
+            "rules":song.version(diff, newer)
         });
+        if chart.recent {
+            meta["recentObjects"] = true.into();
+        }
         Self {
             meta,
             frames: Vec::with_capacity(16384),
@@ -172,14 +176,12 @@ impl Capture {
         colors: [[f32; 4]; 3],
         trail: f32,
         haptics: bool,
-        offsets: Option<[[f32; 6]; 2]>,
+        offsets: [[f32; 6]; 2],
     ) {
         self.meta["playColors"] = json!(colors);
         self.meta["saberTrailIntensity"] = trail.into();
         self.meta["arcsHapticFeedback"] = haptics.into();
-        if let Some(offsets) = offsets {
-            self.meta["controllerOffsets"] = json!(offsets);
-        }
+        self.meta["controllerOffsets"] = json!(offsets);
     }
     pub fn height_input(&mut self, t: f32, dt: f32, eye_y: f32) {
         if self.frames.len() + self.nonplaying.len() < MAX_FRAMES {
@@ -190,17 +192,6 @@ impl Capture {
                 eye_y,
             });
         }
-    }
-    /// Which game version's rules apply, and whether the chart has objects
-    /// that Beat Saber 1.40 plays or scores differently.
-    pub fn set_rules(&mut self, version: &str, recent: bool) {
-        self.meta["rules"] = version.into();
-        if recent {
-            self.meta["recentObjects"] = true.into();
-        }
-    }
-    pub fn set_hash(&mut self, hash: &str) {
-        self.meta["hash"] = hash.into();
     }
     pub fn set_device(&mut self, device: &crate::xr::Device) {
         self.meta["platform"] = device.platform().into();
@@ -238,13 +229,13 @@ impl Capture {
         }
         meta["mods"] = mods_string(applied).into();
         meta["score"] = g.score.raw.into();
-        meta["pendingCuts"] = journal.pending_cuts().into();
+        meta["pendingCuts"] = journal.pending.len().into();
         meta["scores"] = json!(journal.scores);
         meta["combos"] = json!(journal.combos);
         meta["multipliers"] = json!(journal.multipliers);
         meta["energies"] = json!(journal.energies);
         meta["pauseEvents"] = json!(self.pause_events);
-        meta["wallEvents"] = json!(journal
+        meta["wallEvents"] = journal
             .walls
             .iter()
             .map(|event| {
@@ -262,15 +253,16 @@ impl Capture {
                     height
                 ])
             })
-            .collect::<Vec<_>>());
+            .collect();
         meta["modifiedScore"] = g.score.adjusted(g.m).into();
         meta["badCutsCount"] = g.score.bad.into();
         meta["missedCount"] = g.score.missed.into();
         meta["maxCombo"] = g.score.best.into();
         meta["fullCombo"] =
             (g.score.bad + g.score.missed + g.score.hazards + g.score.walls == 0).into();
-        meta["failed"] = g.failed().into();
-        meta["failTime"] = (if g.failed() { time.max(0.) } else { 0. }).into();
+        let failed = g.failed();
+        meta["failed"] = failed.into();
+        meta["failTime"] = (if failed { time.max(0.) } else { 0. }).into();
         meta["endSongTime"] = time.max(0.).into();
         let practice = meta["start"].as_f64().unwrap_or(0.) > 0.;
         meta["practiceSpeed"] = (if practice { g.m.rate() } else { 0. }).into();
@@ -284,14 +276,11 @@ impl Capture {
         meta["exportComplete"] = (self.frames.len() + self.nonplaying.len() < MAX_FRAMES).into();
         if let Some(n) = chart.notes.last() {
             // A custom jump on the last Noodle note is local to that object.
-            let half = meta["half"]
-                .as_f64()
-                .map_or_else(|| chart.half_at(n, time), |x| x as f32);
+            let fixed = meta["half"].as_f64().map(|x| x as f32);
+            let half = fixed.unwrap_or_else(|| chart.half_at(n, time));
             meta["jumpDistance"] = (half * 2. * chart.speed_at(time)).into();
             // BeatLeader reads the distance before the first speed change.
-            let first = meta["half"]
-                .as_f64()
-                .map_or_else(|| n.half_at_speed(chart.speed), |x| x as f32);
+            let first = fixed.unwrap_or_else(|| n.half_at_speed(chart.speed));
             meta["startJumpDistance"] = (first * 2. * chart.speed).into();
         }
         Some(LocalRun {
@@ -348,8 +337,7 @@ impl Capture {
             }
             for frame in self.frames {
                 let [a, b] = frame.hands;
-                let mask = u8::from(a.is_some()) + 2 * u8::from(b.is_some());
-                for x in [frame.t, frame.dt, frame.pause, mask as f32]
+                for x in [frame.t, frame.dt, frame.pause, frame.hand_mask() as f32]
                     .into_iter()
                     .chain(values(frame.head))
                     .chain(values(a.unwrap_or_default()))
@@ -366,7 +354,7 @@ impl Capture {
         if result.is_err() {
             let _ = fs::remove_file(tmp);
         }
-        result.map(|_| name)
+        result.map(|()| name)
     }
 }
 pub(crate) fn recording_file(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -376,26 +364,32 @@ pub(crate) fn recording_file(dir: &Path, name: &str) -> Option<PathBuf> {
     }
     Some(dir.join(name))
 }
-pub(crate) fn local_header(path: &Path) -> Result<Value> {
-    header(&mut fs::File::open(path)?)
+/// Write what the replay list shows about a recording besides its header.
+pub fn save_result(
+    path: &Path,
+    score: &Score,
+    mods: Mods,
+    label: &str,
+    end: Outcome,
+) -> Result<()> {
+    let result = json!({
+        "format":"pulsecut.review.1", "base":score.raw, "adjusted":score.adjusted(mods),
+        "label":label, "end":format!("{end:?}"),
+    });
+    Ok(fs::write(
+        path.with_extension("review.json"),
+        result.to_string(),
+    )?)
 }
-fn review(path: &Path) -> Option<Value> {
+fn saved_result(path: &Path) -> Option<Value> {
     let p = path.with_extension("review.json");
     if fs::metadata(&p).ok()?.len() > 1024 * 1024 {
         return None;
     }
-    let v: Value = serde_json::from_slice(&fs::read(p).ok()?).ok()?;
+    let v = crate::library::read_json(&p).ok()?;
     (v["format"] == "pulsecut.review.1").then_some(v)
 }
-pub(crate) fn clear_review(path: &Path) -> Option<Value> {
-    review(path).filter(|v| {
-        v["end"] == "Clear"
-            && v["practice"] == false
-            && v["playback"] == false
-            && v["autoplay"] == false
-    })
-}
-fn header(file: &mut impl Read) -> Result<Value> {
+fn header(mut file: impl Read) -> Result<(Value, bool)> {
     let mut tag = [0; 8];
     file.read_exact(&mut tag)?;
     ensure!(
@@ -408,7 +402,7 @@ fn header(file: &mut impl Read) -> Result<Value> {
     ensure!(n <= 65536, "oversized replay header");
     let mut buf = vec![0; n];
     file.read_exact(&mut buf)?;
-    Ok(serde_json::from_slice(&buf)?)
+    Ok((serde_json::from_slice(&buf)?, &tag == WITH_HEIGHT))
 }
 
 pub struct Movie {
@@ -528,8 +522,7 @@ impl Movie {
         }
     }
     pub fn local(mut bytes: &[u8]) -> Result<Self> {
-        let extended = bytes.starts_with(WITH_HEIGHT);
-        let meta = header(&mut bytes)?;
+        let (meta, extended) = header(&mut bytes)?;
         let mut inputs = vec![];
         if extended {
             let mut raw = [0; 4];
@@ -542,11 +535,9 @@ impl Movie {
             let (data, rest) = bytes.split_at(n * 16);
             bytes = rest;
             let mut previous = 0;
-            for row in data.chunks_exact(16) {
-                let before = u32::from_le_bytes(row[..4].try_into()?) as usize;
-                let [t, dt, eye_y] = std::array::from_fn(|i| {
-                    f32::from_le_bytes(row[i * 4 + 4..i * 4 + 8].try_into().unwrap())
-                });
+            for &[index, t, dt, eye_y] in data.as_chunks::<4>().0.as_chunks().0 {
+                let before = u32::from_le_bytes(index) as usize;
+                let [t, dt, eye_y] = [t, dt, eye_y].map(f32::from_le_bytes);
                 ensure!(
                     before >= previous
                         && before < bytes.len() / STRIDE
@@ -565,15 +556,14 @@ impl Movie {
             }
         }
         ensure!(
-            bytes.len() % STRIDE == 0 && bytes.len() / STRIDE + inputs.len() <= MAX_FRAMES,
+            bytes.len().is_multiple_of(STRIDE) && bytes.len() / STRIDE + inputs.len() <= MAX_FRAMES,
             "Invalid frame data"
         );
-        let frames = bytes
-            .chunks_exact(STRIDE)
-            .map(|b| {
-                let a: [f32; 25] = std::array::from_fn(|i| {
-                    f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())
-                });
+        let rows = bytes.as_chunks::<4>().0.as_chunks::<25>().0;
+        let frames = rows
+            .iter()
+            .map(|row| {
+                let a = row.map(f32::from_le_bytes);
                 Frame {
                     t: a[0],
                     dt: a[1],
@@ -594,7 +584,7 @@ impl Movie {
         let (events, m) = bsor::from_bytes(bytes)?;
         let mut meta = json!({"title":m.title,"hash":m.hash,"label":m.label,"score":events.score,"start":m.start,
             "mods":events.modifiers,"height":m.height,"jump":m.jump,"gameVersion":events.version,"leftHanded":m.left_handed});
-        let precise = if let Some(extension) = m.pulsecut {
+        let precise = if let Some(mut extension) = m.pulsecut {
             for key in [
                 "height",
                 "offset",
@@ -606,15 +596,15 @@ impl Movie {
                 "profile",
                 "rules",
             ] {
-                if let Some(value) = extension.get(key) {
-                    meta[key] = value.clone();
+                if let Some(value) = extension.get_mut(key) {
+                    meta[key] = value.take();
                 }
             }
-            let dt: Vec<f32> = serde_json::from_value(extension["frameDt"].clone())?;
-            let pauses: Vec<f32> = serde_json::from_value(extension["framePause"].clone())?;
+            let dt: Vec<f32> = serde_json::from_value(extension["frameDt"].take())?;
+            let pauses: Vec<f32> = serde_json::from_value(extension["framePause"].take())?;
             let hands: Vec<u8> = extension
-                .get("frameHands")
-                .map(|v| serde_json::from_value(v.clone()))
+                .get_mut("frameHands")
+                .map(|v| serde_json::from_value(v.take()))
                 .transpose()?
                 .unwrap_or_else(|| vec![3; m.frames.len()]);
             ensure!(
@@ -639,28 +629,24 @@ impl Movie {
             .enumerate()
             .map(|(i, frame)| {
                 let t = frame.time;
-                let mut pause = 0.;
-                while pauses.peek().is_some_and(|x| x.0 < t) {
-                    pause += pauses.next().unwrap().1
-                }
+                let (dt, pause, hands) = if let Some((dts, pauses, masks)) = &precise {
+                    let hands = std::array::from_fn(|h| {
+                        frame.hands[h].filter(|_| masks[i] & (1 << h) != 0)
+                    });
+                    (dts[i], pauses[i], hands)
+                } else {
+                    let mut pause = 0.;
+                    while let Some(p) = pauses.next_if(|p| p.0 < t) {
+                        pause += p.1;
+                    }
+                    (frame.elapsed(&mut previous, rate), pause, frame.hands)
+                };
                 Frame {
                     t,
+                    dt,
+                    pause,
                     head: frame.head,
-                    hands: if let Some((_, _, masks)) = &precise {
-                        std::array::from_fn(|h| {
-                            if masks[i] & (1 << h) != 0 {
-                                frame.hands[h]
-                            } else {
-                                None
-                            }
-                        })
-                    } else {
-                        frame.hands
-                    },
-                    pause: precise.as_ref().map_or(pause, |(_, pauses, _)| pauses[i]),
-                    dt: precise
-                        .as_ref()
-                        .map_or_else(|| frame.elapsed(&mut previous, rate), |(dts, _, _)| dts[i]),
+                    hands,
                     measured: frame.measured,
                 }
             })
@@ -757,7 +743,7 @@ impl Movie {
     pub fn load_chart(&self, song: &Song, diff: usize) -> Result<Chart> {
         let version = self.meta["rules"]
             .as_str()
-            .or(self.meta["gameVersion"].as_str());
+            .or_else(|| self.meta["gameVersion"].as_str());
         let rules = crate::map::lanes::Rules::of(version.unwrap_or(""))
             .handed(self.meta["leftHanded"] == true);
         let c = crate::map::load_timed(song, diff, 1., rules)?;
@@ -775,7 +761,7 @@ impl Movie {
     // Interactive playback follows the recorder. Keep prepare/step independent
     // for offline motion verification, which must never read saved points.
     pub fn viewer(&mut self, c: &mut Chart) -> Result<Game> {
-        let mut game = self.prepare(c)?.with_visuals();
+        let mut game = self.prepare(c).with_visuals();
         if !self.cuts.is_empty() {
             ensure!(
                 self.cuts.len() == self.beats.len(),
@@ -801,7 +787,7 @@ impl Movie {
         }
         frame
     }
-    pub fn prepare(&mut self, c: &mut Chart) -> Result<Game> {
+    fn prepare(&mut self, c: &mut Chart) -> Game {
         let h = self.meta["height"]
             .as_f64()
             .filter(|x| (0.4..=3.5).contains(x))
@@ -816,7 +802,7 @@ impl Movie {
             (self.meta["autoHeight"] == true).then(|| crate::map::HeightTracker::new(c, h));
         self.cursor = 0;
         self.next_input = 0;
-        Ok(Game::new(c, self.mods, self.start))
+        Game::new(c, self.mods, self.start)
     }
     pub fn step(&mut self, c: &mut Chart, g: &mut Game, t: f32) -> Frame {
         while let Some(&f) = self.frames.get(self.cursor).filter(|f| f.t <= t) {
@@ -882,7 +868,7 @@ fn compare_file(file: &Path, songs: &[Song]) -> Result<(String, u64, u64)> {
     let mut m = Movie::load(file)?;
     let (i, j) = m.locate(songs, None)?;
     let mut c = m.load_chart(&songs[i], j)?;
-    let mut game = m.prepare(&mut c)?;
+    let mut game = m.prepare(&mut c);
     m.step(&mut c, &mut game, f32::INFINITY);
     ensure!(
         m.cursor == m.frames.len(),
@@ -957,6 +943,20 @@ pub fn verify_files(path: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn local_summary(path: &Path) -> Result<Value> {
+    let (mut meta, _) = header(fs::File::open(path)?)?;
+    ensure!(meta.is_object(), "not a Pulsecut replay");
+    if let Some(mut r) =
+        saved_result(path).filter(|r| r["base"] == meta["score"] && r["label"] == meta["label"])
+    {
+        meta["end"] = r["end"].take();
+        meta["score"] = r["adjusted"].take();
+    }
+    meta["hsv"] = meta["profile"].is_object().into();
+    meta.as_object_mut().unwrap().remove("profile");
+    Ok(meta)
+}
+
 pub fn list() -> Result<(Vec<Value>, String)> {
     let mut out = Vec::new();
     let mut errors = 0;
@@ -989,24 +989,9 @@ pub fn list() -> Result<(Vec<Value>, String)> {
             let meta = if ext == "bsor" {
                 bsor::summary(&p).map(|(r,m)|json!({"title":m.title,"label":m.label,"score":r.score,"hash":m.hash,"mods":r.modifiers,"failed":r.fail_time>0.,"start":m.start}))
             } else {
-                local_header(&p).map(|mut meta| {
-                    if !meta.is_object() {
-                        return meta;
-                    }
-                    if let Some(mut r) = review(&p)
-                        .filter(|r| r["base"] == meta["score"] && r["label"] == meta["label"])
-                    {
-                        meta["end"] = r["end"].take();
-                        meta["score"] = r["adjusted"].take();
-                    }
-                    meta["hsv"] = meta["profile"].is_object().into();
-                    if let Some(obj) = meta.as_object_mut() {
-                        obj.remove("profile");
-                    }
-                    meta
-                })
+                local_summary(&p)
             };
-            if let Ok(mut v @ Value::Object(_)) = meta {
+            if let Ok(mut v) = meta {
                 v["source"] = src.into();
                 v["file"] = json!(p);
                 out.push(v);
@@ -1027,8 +1012,7 @@ pub fn list() -> Result<(Vec<Value>, String)> {
                 .ok()?
                 .duration_since(UNIX_EPOCH)
                 .ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0));
+            .map_or(0, |d| d.as_secs()));
     }
     out.sort_by_key(|v| std::cmp::Reverse(v["stamp"].as_u64()));
     Ok((out, status))
@@ -1036,13 +1020,6 @@ pub fn list() -> Result<(Vec<Value>, String)> {
 
 // SongCore maps ID to an installed folder name. No path supplied by a
 // recording or cache is ever opened as a chart.
-pub fn locate(
-    songs: &[Song],
-    meta: &Value,
-    selected: Option<(usize, usize)>,
-) -> Result<(usize, usize)> {
-    locate_chart(songs, meta, selected, &[])
-}
 fn locate_chart(
     songs: &[Song],
     meta: &Value,
@@ -1082,7 +1059,7 @@ fn locate_chart(
     // Built-in songs are stored under their level ID.
     dirs.push(hash.to_owned());
     let mut candidates = vec![];
-    let check_hash = hash.len() == 40 && hash.bytes().all(|v| v.is_ascii_hexdigit());
+    let check_hash = crate::online::is_hash(hash);
     for (i, s) in songs.iter().enumerate() {
         let known = s
             .audio
@@ -1106,7 +1083,7 @@ fn locate_chart(
         candidates.sort_by_key(|c| (!c.0, Some(c.1) != selected));
         for (_, pair) in &candidates {
             if let Some(folder) = songs[pair.0].diffs[pair.1].file.parent() {
-                if crate::hub::chart_hash(folder).is_ok_and(|v| v.eq_ignore_ascii_case(hash)) {
+                if crate::online::song_hash(folder).is_ok_and(|v| v.eq_ignore_ascii_case(hash)) {
                     return Ok(*pair);
                 }
             }
@@ -1146,6 +1123,23 @@ fn locate_chart(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn capture(meta: Value) -> Capture {
+        Capture {
+            meta,
+            frames: vec![],
+            pause: 0.,
+            pause_events: vec![],
+            nonplaying: vec![],
+        }
+    }
+
+    fn saved(cap: Capture, score: u64) -> Vec<u8> {
+        // Recording names are timestamps, so parallel tests need separate folders.
+        let dir = crate::online::Temporary::new();
+        let file = cap.save(&dir.join("recordings"), score, false).unwrap();
+        fs::read(file).unwrap()
+    }
+
     #[test]
     fn live_run_preserves_late_controller_bindings_pauses_and_wall_exits() {
         let chart = crate::game::tests::chart_from_json(
@@ -1153,13 +1147,7 @@ mod tests {
         );
         let mut game = Game::new(&chart, Mods::default(), 0.);
         game.record_replay();
-        let mut cap = Capture {
-            meta: json!({"start":0., "mods":""}),
-            frames: vec![],
-            pause: 0.,
-            pause_events: vec![],
-            nonplaying: vec![],
-        };
+        let mut cap = capture(json!({"start":0., "mods":""}));
         let mut device = crate::xr::Device {
             runtime: "SteamVR".into(),
             headset: "Index".into(),
@@ -1219,13 +1207,7 @@ mod tests {
         };
         let mut game = Game::new(&chart, mods, 0.);
         game.record_replay();
-        let cap = Capture {
-            meta: json!({"mods":mods_string(mods),"start":0.}),
-            frames: vec![],
-            pause: 0.,
-            pause_events: vec![],
-            nonplaying: vec![],
-        };
+        let cap = capture(json!({"mods":mods_string(mods),"start":0.}));
         for depleted in [false, true] {
             game.score.raw = 100000;
             game.score.depleted = depleted;
@@ -1252,7 +1234,7 @@ mod tests {
         let mut m = Movie::load(Path::new(&file))?;
         let (_, diff) = m.locate(std::slice::from_ref(&song), None)?;
         let mut chart = m.load_chart(&song, diff)?;
-        let mut game = m.prepare(&mut chart)?;
+        let mut game = m.prepare(&mut chart);
         game.record_replay();
         let height = m.meta["height"].as_f64().unwrap() as f32;
         for i in 0..m.frames.len() {
@@ -1260,17 +1242,17 @@ mod tests {
             m.step(&mut chart, &mut game, t);
             game.journal.as_mut().unwrap().height(
                 t,
-                m.tracking.as_ref().map_or(height, |tr| tr.current_height()),
+                m.tracking
+                    .as_ref()
+                    .map_or(height, crate::map::HeightTracker::current_height),
             );
         }
         assert_eq!(game.score.raw, m.saved(m.end()));
         let end = m.end();
         let mut cap = Capture {
-            meta: m.meta,
             frames: m.frames,
-            pause: 0.,
-            pause_events: vec![],
             nonplaying: m.nonplaying,
+            ..capture(m.meta)
         };
         cap.set_device(&crate::xr::Device {
             runtime: "Oculus".into(),
@@ -1298,7 +1280,7 @@ mod tests {
         assert_eq!(bl.saved(end), game.score.raw);
         assert_eq!(bl.frames.len(), cap.frames.len());
         let mut replay_chart = bl.load_chart(&song, diff)?;
-        let mut played = bl.prepare(&mut replay_chart)?;
+        let mut played = bl.prepare(&mut replay_chart);
         bl.step(&mut replay_chart, &mut played, f32::INFINITY);
         assert_eq!(played.score.raw, game.score.raw);
         eprintln!(
@@ -1313,13 +1295,7 @@ mod tests {
     }
     #[test]
     fn detector_only_frames_survive_rewind_without_scoring() {
-        let mut cap = Capture {
-            meta: json!({"start":0.,"mods":"","autoHeight":true,"height":1.7}),
-            frames: vec![],
-            pause: 0.,
-            pause_events: vec![],
-            nonplaying: vec![],
-        };
+        let mut cap = capture(json!({"start":0.,"mods":"","autoHeight":true,"height":1.7}));
         let head = Pose {
             p: V(0., 1.6, 0.),
             ..Pose::default()
@@ -1329,13 +1305,7 @@ mod tests {
         cap.height_input(0., 0.1, 1.2);
         cap.record_pause(0., Duration::from_millis(100), SystemTime::now());
         cap.push(0.01, 0.01, head, [None; 2]);
-        // Recording names are timestamps, so parallel tests need separate folders.
-        let dir = std::env::temp_dir().join(format!("pulsecut-detector-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let file = cap.save(&dir, 0, false).unwrap();
-        let data = fs::read(&file).unwrap();
-        fs::remove_file(file).unwrap();
-        fs::remove_dir(&dir).unwrap();
+        let data = saved(cap, 0);
         assert!(data.starts_with(WITH_HEIGHT));
         let mut m = Movie::local(&data).unwrap();
         assert_eq!(m.frames.len(), 2);
@@ -1351,30 +1321,21 @@ mod tests {
             live.update(&mut chart, song, dt, eye, true);
         }
         for _ in 0..2 {
-            let mut g = m.prepare(&mut chart).unwrap();
+            let mut g = m.prepare(&mut chart);
             m.step(&mut chart, &mut g, 1.);
             let tr = m.tracking.as_ref().unwrap();
             assert_eq!(tr.current_height(), live.current_height());
-            assert_eq!(tr.momentum(), live.momentum());
+            assert_eq!(tr.weight, live.weight);
             assert_eq!(g.score.raw, 0);
         }
         assert!(Movie::local(&data[..data.len() - STRIDE]).is_err());
     }
     #[test]
     fn local_round_trip_preserves_absent_hand_pause_and_time() {
-        let mut cap = Capture {
-            meta: json!({"start":0.,"mods":"FS,SA"}),
-            frames: vec![],
-            pause: 0.,
-            pause_events: vec![],
-            nonplaying: vec![],
-        };
+        let mut cap = capture(json!({"start":0.,"mods":"FS,SA"}));
         cap.record_pause(0., Duration::from_secs(4), SystemTime::now());
         cap.push(0.2, 0.01, Pose::default(), [None, Some(Pose::default())]);
-        let temp = std::env::temp_dir();
-        let file = cap.save(&temp, 101, false).unwrap();
-        let b = fs::read(&file).unwrap();
-        fs::remove_file(file).unwrap();
+        let b = saved(cap, 101);
         let m = Movie::local(&b).unwrap();
         assert_eq!(m.saved(0.), 101);
         assert!(m.frames[0].hands[0].is_none());

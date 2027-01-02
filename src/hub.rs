@@ -42,11 +42,10 @@ pub fn avatars(urls: Vec<String>, done: &mpsc::Sender<(String, Vec<u8>)>) {
             s.spawn(|| {
                 while let Some(url) = urls.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let image = crate::http::fetch(url, HOSTS, "", 3 * 1024 * 1024).ok();
-                    let mut pixels = crate::covers::squares(&[image], 64);
-                    if pixels.iter().all(|&p| p == 0) {
-                        pixels.clear();
-                    }
-                    let _ = done.send((url.clone(), pixels));
+                    let pixels = image
+                        .and_then(|image| crate::covers::square(&image, 64))
+                        .filter(|pixels| pixels.iter().any(|&p| p > 0));
+                    let _ = done.send((url.clone(), pixels.unwrap_or_default()));
                 }
             });
         }
@@ -59,10 +58,6 @@ pub fn board(
     page: usize,
     mut options: Value,
 ) -> Result<Value> {
-    ensure!(
-        matches!(provider, "ss" | "bl" | "acc" | "hb"),
-        "Unknown provider"
-    );
     if provider == "ss" && dir.join("song.ost").is_file() {
         // ScoreSaber has no maximum score for built-in songs.
         options["maxScore"] = built_in_maximum(dir, label)?.into();
@@ -81,9 +76,8 @@ fn built_in_maximum(dir: &Path, label: &str) -> Result<u64> {
     Ok(chart.max_score)
 }
 fn remote(provider: &str, key: &str) -> Result<Movie> {
-    ensure!(!key.is_empty(), "No downloadable replay available");
     let data = online::replay(key)?;
-    if data.starts_with(&0x442d3d69i32.to_le_bytes()) {
+    if data.starts_with(&crate::bsor::MAGIC.to_le_bytes()) {
         return Movie::bl(&data);
     }
     ensure!(
@@ -100,8 +94,7 @@ pub enum Output {
     Watch(Movie),
 }
 
-// A slow service must not delay the other board or create a growing fleet
-// of helper processes while the player is skipping through songs.
+// Keep one worker per service and skip stale jobs when the player changes songs.
 type BoardJob = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 pub struct BoardWorkers([Option<mpsc::Sender<BoardJob>>; HB]);
@@ -140,9 +133,7 @@ pub fn has_replay(row: &Value) -> bool {
         .any(|key| row[*key].as_str().is_some_and(|s| !s.is_empty()))
 }
 
-/// Which optional columns are used anywhere on the loaded leaderboard.
-/// Keep them aligned as more scores arrive, even when the first player
-/// has no country, no points, or no replay.
+/// Keep columns aligned even when the first score lacks a country, points or replay.
 #[derive(Default)]
 pub struct ScoreColumns {
     pub country: bool,
@@ -204,7 +195,6 @@ impl Hub {
             let _ = tx.send(job());
         });
     }
-    /// The scores after the last loaded ones can be requested.
     pub fn wants_more(&self) -> bool {
         let rested = self
             .failed
@@ -266,7 +256,7 @@ impl Hub {
                 {
                     self.page = page as usize - 1;
                 }
-                self.more = data["more"].as_bool().unwrap_or(false);
+                self.more = data["more"] == true;
                 self.rows = serde_json::from_value(data["rows"].take()).unwrap_or_default();
                 self.columns = ScoreColumns::default();
                 for row in &self.rows {
@@ -306,24 +296,13 @@ impl Hub {
             _ => "local",
         }
     }
-    pub fn load(&mut self, tab: usize, page: usize, dir: PathBuf, label: String, options: Value) {
-        if self.busy() {
-            return;
-        }
+    pub fn load(&mut self, tab: usize) {
         self.reset();
         self.tab = tab;
-        self.page = page;
-        if tab == REPLAYS {
-            if self.files.is_none() {
-                self.task("Reading local replay folders…", || {
-                    let (a, b) = replay::list()?;
-                    Ok(Output::Files(a, b))
-                });
-            }
-        } else if (1..=HB).contains(&tab) {
-            let key = self.provider();
-            self.task("Requesting public scores…", move || {
-                Ok(Output::Rows(board(key, &dir, &label, page + 1, options)?))
+        if tab == REPLAYS && self.files.is_none() {
+            self.task("Reading local replay folders…", || {
+                let (a, b) = replay::list()?;
+                Ok(Output::Files(a, b))
             });
         }
     }
@@ -366,10 +345,11 @@ impl Hub {
                 });
                 return Ok(());
             }
-            let value = row["replay"].as_str().unwrap_or_default().to_string();
-            if value.is_empty() {
-                bail!("Replay unavailable");
-            }
+            let value = row["replay"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .context("Replay unavailable")?
+                .to_owned();
             // AccSaber indexes scores whose replays are hosted by BL or SS.
             let key = if key == "acc" {
                 match value.split_once(':') {
@@ -381,7 +361,7 @@ impl Hub {
                 key
             };
             self.task("Downloading replay…", move || {
-                Ok(Output::Watch(remote(key, &value)?))
+                remote(key, &value).map(Output::Watch)
             });
         }
         Ok(())

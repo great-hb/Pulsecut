@@ -347,7 +347,7 @@ impl Asset {
         ensure!(version >= 17 && r.byte()? == 0, "Unknown game file version");
         r.take(3)?;
         if version >= 22 {
-            let (_, _) = (r.big()?, r.big_long()?);
+            r.take(12)?;
             base = r.big_long()?;
             r.take(8)?;
         }

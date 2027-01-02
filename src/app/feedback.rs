@@ -5,26 +5,20 @@ use super::*;
 pub struct Pulse {
     pub seconds: f32,
     pub strength: f32,
-    pub hz: f32,
 }
 impl Pulse {
-    const fn new(seconds: f32, strength: f32, hz: f32) -> Self {
-        Self {
-            seconds,
-            strength,
-            hz,
-        }
+    const fn new(seconds: f32, strength: f32) -> Self {
+        Self { seconds, strength }
     }
 }
 // Generic impulse durations, with the Touch clip durations where available.
-// Unity's normalized frequency is not an OpenXR frequency in hertz.
-const CUT: Pulse = Pulse::new(0.130, 1., 0.);
-const TOUCH_CUT: Pulse = Pulse::new(0.140, 1., 0.);
-const LINK: Pulse = Pulse::new(0.070, 1., 0.);
-const BOMB: Pulse = Pulse::new(0.250, 1., 0.);
-const BAD: Pulse = Pulse::new(0.120, 0.818, 0.);
-const HOVER: Pulse = Pulse::new(0.010, 1., 0.);
-const STOP: Pulse = Pulse::new(0., 0., 0.);
+const CUT: Pulse = Pulse::new(0.130, 1.);
+const TOUCH_CUT: Pulse = Pulse::new(0.140, 1.);
+const LINK: Pulse = Pulse::new(0.070, 1.);
+const BOMB: Pulse = Pulse::new(0.250, 1.);
+const BAD: Pulse = Pulse::new(0.120, 0.818);
+const HOVER: Pulse = Pulse::new(0.010, 1.);
+const STOP: Pulse = Pulse::new(0., 0.);
 
 fn hit_pulse(touch: bool, kind: map::Kind, fault: u8) -> Pulse {
     if !touch {
@@ -75,7 +69,7 @@ impl Feedback {
     pub fn dispatch(&mut self, xr: &crate::xr::Xr) {
         for (hand, pulse) in self.take().into_iter().enumerate() {
             if let Some(p) = pulse {
-                xr.haptic(hand, p.seconds, p.strength, p.hz);
+                xr.haptic(hand, p.seconds, p.strength);
             }
         }
     }
@@ -114,7 +108,7 @@ impl Feedback {
         let play = |sound: Option<(f32, bool)>| {
             if let (Some(m), Some((_, good))) = (hits, sound) {
                 // Good cuts that sound on the beat have their own way there.
-                if !good || !m.on_beat() {
+                if !good || !m.settings.on_beat {
                     m.cut(good);
                 }
             }
@@ -136,7 +130,7 @@ impl Feedback {
             }
             if rumble && h.hand < 2 {
                 let pulse = hit_pulse(self.touch[h.hand], h.kind, h.fault);
-                if self.pending[h.hand].map_or(true, |old| old.seconds <= pulse.seconds) {
+                if self.pending[h.hand].is_none_or(|old| old.seconds <= pulse.seconds) {
                     self.pending[h.hand] = Some(pulse);
                     self.remaining[h.hand] = pulse.seconds;
                     self.continuous[h.hand] = false;
@@ -154,14 +148,14 @@ impl Feedback {
         song: Option<&audio::Audio>,
         hits: Option<&audio::HitFeedback>,
     ) {
-        let (Some(song), Some(hits)) = (song, hits.filter(|m| m.on_beat())) else {
+        let (Some(song), Some(hits)) = (song, hits.filter(|m| m.settings.on_beat)) else {
             return;
         };
         let (start, now) = song.span();
         let music = Music {
             start,
             now,
-            rate: song.rate(),
+            rate: song.rate,
             early: hits.early(),
         };
         self.due(g, c, dt, music);
@@ -262,9 +256,6 @@ fn clash(left: Pose, right: Pose) -> bool {
     closest.dot(closest) < 0.08 * 0.08
 }
 
-fn intersects(pose: Pose, center: V, extent: V) -> bool {
-    intersects_local(pose.p - center, pose.dir(V::FRONT), extent)
-}
 fn intersects_local(delta: V, axis: V, extent: V) -> bool {
     let mut min: f32 = 0.;
     let mut max: f32 = 1.;
@@ -324,7 +315,8 @@ impl Feedback {
                 let center = V(w.center.0, w.center.1, z);
                 let extent = V(w.ext.0, w.ext.1, (w.end - w.t) * speed * 0.5);
                 for (i, hand) in hands.iter().enumerate() {
-                    wall[i] |= hand.is_some_and(|p| intersects(p, center, extent));
+                    wall[i] |= hand
+                        .is_some_and(|p| intersects_local(p.p - center, p.dir(V::FRONT), extent));
                 }
             }
         }
@@ -346,7 +338,7 @@ impl Feedback {
                 } else {
                     0.75
                 };
-                self.pending[i] = Some(Pulse::new(1. / 60., level, 0.));
+                self.pending[i] = Some(Pulse::new(1. / 60., level));
             } else if self.continuous[i] {
                 self.pending[i] = Some(STOP);
             }
@@ -392,7 +384,7 @@ mod tests {
         f.contact(&g, &c, hands, 0.53, 0.03);
         assert_eq!(f.take(), [None; 2]);
         f.contact(&g, &c, hands, 0.72, 0.19);
-        assert_eq!(f.take(), [Some(Pulse::new(1. / 60., 0.319, 0.)), None]);
+        assert_eq!(f.take(), [Some(Pulse::new(1. / 60., 0.319)), None]);
         f.contact(&g, &c, hands, 1., 0.28);
         assert_eq!(f.take(), [Some(STOP), None]);
         g.tick(&c, 1.26, [None; 2], head);
@@ -516,7 +508,7 @@ mod tests {
         let mut g = Game::new(&c, Mods::default(), 0.);
         g.tick(&c, 0.5, [None; 2], V(0., 1.6, 0.));
         let mut f = Feedback::default();
-        let impulse = Some(Pulse::new(1. / 60., 0.75, 0.));
+        let impulse = Some(Pulse::new(1. / 60., 0.75));
         let hands = [Some(blade(1., 1.6)), Some(blade(0., 1.6))];
         f.contact(&g, &c, hands, 0.5, 0.2);
         assert_eq!(f.take(), [None, impulse]);

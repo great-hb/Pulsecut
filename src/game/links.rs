@@ -14,7 +14,7 @@ pub(super) struct Links {
     free: Vec<(f32, f32)>,
     /// The game sorts the notes a saber touches by a radius it reads when it
     /// resizes a link. It takes that from the box's far corner in the world.
-    radii: Vec<f32>,
+    pub radii: Vec<f32>,
 }
 
 /// Radius of a link that was never resized. The game reads it when it creates
@@ -22,10 +22,6 @@ pub(super) struct Links {
 pub(super) const RADIUS: f32 = 1.1;
 
 impl Links {
-    pub fn radius(&self, i: usize) -> f32 {
-        self.radii[i]
-    }
-
     /// The far corner of the box as the link stands now. A link rolls into its
     /// direction during the first eighth of its jump.
     fn corner(s: &Sample, grown: f32) -> f32 {
@@ -173,8 +169,8 @@ mod tests {
         let n = &c.notes[ids[0]];
         let far = n.t - n.half_at_speed(c.speed) - 0.5;
         let waiting = n.sample_at(far, head, c.speed).p;
-        assert_eq!(links.radius(ids[0]), -waiting.2);
-        assert!(links.radius(ids[0]) > 1.);
+        assert_eq!(links.radii[ids[0]], -waiting.2);
+        assert!(links.radii[ids[0]] > 1.);
         // Resizing during the jump measures the box where it was a frame ago.
         links.moved(
             &c,
@@ -192,7 +188,7 @@ mod tests {
         let (s, k) = (s.abs(), k.abs());
         // A link's box is 0.8 m wide and 0.2 m high.
         let far = (p.0 + 0.4 * k + 0.1 * s).max(p.1 + 0.4 * s + 0.1 * k);
-        assert_eq!(links.radius(ids[0]), far.max(0.25 - p.2));
+        assert_eq!(links.radii[ids[0]], far.max(0.25 - p.2));
         depths[ids[0]] = 0.7;
         depths[ids[1]] = 0.9;
         done[ids[0]] = true;

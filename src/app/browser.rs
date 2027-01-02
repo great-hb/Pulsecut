@@ -13,7 +13,7 @@ mod ranking;
 mod recordings;
 mod scroll;
 pub(super) use folders::Folders;
-pub(super) use recordings::{play_button, recording_path, Recordings};
+pub(super) use recordings::{recording_path, Recordings};
 pub(super) use scroll::Scroll;
 mod sabers;
 pub(super) use library::{Library, Wing, BG};
@@ -124,21 +124,12 @@ fn dropdown(
 }
 fn dropdown_surface(d: &mut Draw, x: f32, y: f32, w: f32, h: f32) {
     round(d, x, y, w, h, 14., -0.002, [0.16, 0.46, 0.56, 1.]);
-    round(d, x + 2., y + 2., w - 4., h - 4., 12., -0.001, library::BG);
+    round(d, x + 2., y + 2., w - 4., h - 4., 12., -0.001, BG);
 }
 /// A titled group of controls inside a panel.
 fn group(d: &mut Draw, [x, y, w, h]: [f32; 4], title: &str) {
     round(d, x, y, w, h, 18., -0.016, HAIRLINE);
-    round(
-        d,
-        x + 1.5,
-        y + 1.5,
-        w - 3.,
-        h - 3.,
-        16.5,
-        -0.010,
-        library::BG,
-    );
+    round(d, x + 1.5, y + 1.5, w - 3., h - 3., 16.5, -0.010, BG);
     line(d, x + 24., y + 20., 27., w - 48., WHITE, title);
 }
 mod icons;
@@ -444,11 +435,12 @@ pub(super) fn button(
         Action::Discover("search" | "pick" | "updates" | "pools" | "side" | "scope", _) => {
             title != "Discover"
         }
-        Action::Library(BrowseAction::List(None)) | Action::OnlyFavorites => true,
-        Action::Wing(_) | Action::Board(_) => !title.is_empty(),
-        Action::ReplaySource(_)
+        Action::Library(BrowseAction::List(None))
+        | Action::OnlyFavorites
+        | Action::ReplaySource(_)
         | Action::Score(ScoreAction::View(_))
-        | Action::Adjust(Adjust::Page(_)) => y >= 0.,
+        | Action::Adjust(Adjust::Page(_)) => true,
+        Action::Wing(_) | Action::Board(_) => !title.is_empty(),
         Action::Options(Section::Audio | Section::Display) => y >= 0.,
         Action::SongFolders => y == SETTINGS_TAB_Y,
         Action::Mode(_) => true,
@@ -544,7 +536,7 @@ pub(super) fn button(
         WHITE
     };
     let icon = match a {
-        Action::Start if !primary => Some(Icon::Restart),
+        Action::Start if !primary => Some(Icon::Reset),
         Action::Start | Action::Pause | Action::Watch(_) => Some(Icon::Play),
         Action::Input(Input::Search | Input::Replay) => Some(Icon::Search),
         Action::Library(BrowseAction::Open(Drawer::Playlists)) => Some(Icon::List),
@@ -687,7 +679,6 @@ pub(super) fn clock(seconds: f32) -> String {
 fn mode(label: &str) -> &str {
     label.rsplit_once(' ').map_or("", |p| p.0)
 }
-/// The name shown for a mode.
 pub(super) fn mode_name(mode: &str) -> &str {
     match mode {
         "OneSaber" => "One saber",

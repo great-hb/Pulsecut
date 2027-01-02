@@ -132,14 +132,13 @@ fn curve(v: &Value) -> Option<Vec<(f64, f64)>> {
 }
 
 fn lookup(curve: &[(f64, f64)], x: f64) -> f64 {
-    let last = curve.len() - 1;
-    if x <= 0. || x < curve[last].0 {
+    if x <= 0. || x < curve[curve.len() - 1].0 {
         return 0.;
     }
     if x >= curve[0].0 {
         return curve[0].1;
     }
-    let i = curve.partition_point(|p| p.0 > x).clamp(1, last);
+    let i = curve.partition_point(|p| p.0 > x);
     let (high, low) = (curve[i - 1], curve[i]);
     low.1 + (x - low.0) / (high.0 - low.0) * (high.1 - low.1)
 }

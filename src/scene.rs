@@ -158,14 +158,17 @@ fn level_keeps_the_same_line_of_sight() {
         }
     }
 }
+#[cfg(test)]
+fn check_ray(menu: MenuSurface, hand: V, x: f32, y: f32) {
+    let aim = crate::camera::aim(hand, menu.curved(panel(x, y, 0.)) - hand);
+    let (u, v) = menu.pointer(aim).unwrap();
+    assert!((x - u).abs() < 0.01 && (y - v).abs() < 0.01);
+}
 #[test]
 fn rays_land_on_the_turned_practice_panel() {
     let menu = MenuSurface::beside_lanes(1.275);
     for (x, y) in [(20., 30.), (360., 300.), (1180., 680.)] {
-        let hand = V(-0.2, 1.1, -0.3);
-        let aim = crate::camera::aim(hand, menu.curved(panel(x, y, 0.)) - hand);
-        let (u, v) = menu.pointer(aim).unwrap();
-        assert!((x - u).abs() < 0.01 && (y - v).abs() < 0.01);
+        check_ray(menu, V(-0.2, 1.1, -0.3), x, y);
     }
 }
 #[test]
@@ -175,9 +178,7 @@ fn rays_land_on_outer_controls_at_all_sizes() {
         for x in [-1092., -620., -80., 600., 1170., 1825., 2290.] {
             for y in [-54., 19., 350., 668.] {
                 for hand in [V(-0.37, 1.08, -0.4), V(0.28, 1.23, -0.2)] {
-                    let aim = crate::camera::aim(hand, menu.curved(panel(x, y, 0.)) - hand);
-                    let (u, v) = menu.pointer(aim).unwrap();
-                    assert!((x - u).abs() < 0.01 && (y - v).abs() < 0.01);
+                    check_ray(menu, hand, x, y);
                 }
             }
         }
@@ -210,20 +211,19 @@ pub fn label_lines(
     let mut line = String::new();
     let mut row = 0;
     for word in text.split_whitespace() {
-        let next = if line.is_empty() {
-            word.to_owned()
-        } else {
-            format!("{line} {word}")
-        };
-        if !line.is_empty() && d.measure(&next, h * UNIT) > width * UNIT {
-            label(d, x, y + row as f32 * (h + 4.), h, width, c, &line);
+        let end = line.len();
+        if end > 0 {
+            line.push(' ');
+        }
+        line.push_str(word);
+        if end > 0 && d.measure(&line, h * UNIT) > width * UNIT {
+            label(d, x, y + row as f32 * (h + 4.), h, width, c, &line[..end]);
             row += 1;
             if row >= lines {
                 return;
             }
-            line = word.to_owned();
-        } else {
-            line = next;
+            line.clear();
+            line.push_str(word);
         }
     }
     if row < lines {
@@ -236,9 +236,7 @@ pub fn centered(d: &mut Draw, p: V, h: f32, color: C, text: &str) {
 }
 pub fn feet(d: &mut Draw) {
     // Constant geometry, drawn every frame in songs and menus.
-    d.cached_solids(crate::draw::FEET_CACHE, &[], |d| {
-        feet_at(d, V::ZERO, V::FRONT)
-    });
+    d.cached_solids(FEET_CACHE, &[], |d| feet_at(d, V::ZERO, V::FRONT));
 }
 pub fn feet_at(d: &mut Draw, origin: V, forward: V) {
     let right = forward.cross(V(0., 1., 0.));
@@ -311,6 +309,11 @@ struct Strand {
     saber: Option<(V, bool)>,
 }
 impl Strand {
+    fn step_length(pair: &[V], span: f32, speed: f32) -> f32 {
+        let step = pair[1] - pair[0];
+        V(step.0, step.1, step.2 * span * speed).len()
+    }
+
     // The practice preview has no saber and shows every lane straight ahead.
     fn new(
         c: &Chart,
@@ -329,15 +332,12 @@ impl Strand {
             speed,
             half,
             hit_plane: depth - crate::map::HIT_DEPTH,
-            lift: c.arc_lift(arc),
+            lift: arc.lift,
             ends: c.arc_ends(arc, time, g.head, speed),
             length: arc
                 .path
                 .windows(2)
-                .map(|w| {
-                    let step = w[1] - w[0];
-                    V(step.0, step.1, step.2 * span * speed).len()
-                })
+                .map(|w| Self::step_length(w, span, speed))
                 .sum(),
             fades: [arc.held, arc.tail.is_some()].map(|note| if note { 0.4 } else { 1. }),
             saber: pull.and_then(|pull| {
@@ -420,8 +420,6 @@ fn draw_arcs(d: &mut Draw, c: &Chart, g: &Game, time: f32) {
             Some(motion) => motion.place(v),
             None => turned(v, arc.turn),
         };
-        let span = arc.end - arc.start;
-        let path = &arc.path;
         let strand = Strand::new(
             c,
             g,
@@ -433,10 +431,9 @@ fn draw_arcs(d: &mut Draw, c: &Chart, g: &Game, time: f32) {
         );
         points.clear();
         let mut walked = 0.;
-        for w in path.windows(2) {
-            let [from, to] = [w[0].2, w[1].2].map(|f| offset + span * f);
-            let step = w[1] - w[0];
-            let size = V(step.0, step.1, step.2 * span * speed).len();
+        for w in arc.path.windows(2) {
+            let [from, to] = [w[0].2, w[1].2].map(|f| offset + strand.span * f);
+            let size = Strand::step_length(w, strand.span, speed);
             let before = walked;
             walked += size;
             if to < 0. {
@@ -545,7 +542,7 @@ pub fn play(
     }
     objects(d, c, g, t);
     d.idle_hand = c.idle_hand();
-    d.blades(c.blades(poses));
+    d.poses = c.blades(poses);
     hits::render(d, &g.feedback, t, g.rate, hsv);
     if c.rotates {
         let (sin, cos) = g.heading.angle.to_radians().sin_cos();
@@ -573,7 +570,7 @@ pub fn objects(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
             if w.t < g.practice_start || (w.fake && decorations >= 192) {
                 continue;
             }
-            let Some(sample) = w.sample(t, c.depth(g.head, w.turn), speed, half) else {
+            let Some(mut sample) = w.sample(t, c.depth(g.head, w.turn), speed, half) else {
                 continue;
             };
             let e = sample.size;
@@ -596,16 +593,13 @@ pub fn objects(d: &mut Draw, c: &Chart, g: &Game, t: f32) {
                 }
                 decorations += 1;
             }
-            // Projected depth, not beat order: parent tracks can cross or reverse.
-            let sample = if flat {
-                let mut sample = sample.level(w.turn);
+            if flat {
+                sample = sample.level(w.turn);
                 sample.p.2 += g.head.2 - c.depth(g.head, w.turn);
-                sample
-            } else {
-                sample
-            };
+            }
             walls.push((depth, i, sample));
         }
+        // Projected depth, not beat order: parent tracks can cross or reverse.
         walls.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         for (_, i, sample) in &walls {
             let w = &c.walls[*i];
@@ -706,7 +700,7 @@ mod arc_tests {
                     let strand = Strand::new(&c, &g, arc, time, (speed, 0.6), Some(false), None);
                     let (p, _) = strand.at(path, 0.);
                     let block = c.sample(n, time, g.head).p;
-                    let gap = p.1 - block.1 - (path.1 - n.p.1 + c.arc_lift(arc));
+                    let gap = p.1 - block.1 - (path.1 - n.p.1 + arc.lift);
                     assert!(gap.abs() < 0.1, "{height} {note} {left} {gap}");
                 }
             }

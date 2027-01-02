@@ -17,7 +17,6 @@ pub(in crate::app) enum Icon {
     Star(bool),
     Play,
     Stop,
-    Restart,
     Practice,
     Check,
     Close,
@@ -215,7 +214,7 @@ impl Icon {
                 path(d, &[(12., 13.5), (14.8, 9.3)]);
                 path(d, &[(18.8, 6.2), (20.4, 4.6)]);
             }
-            Restart | Reset | Replay => {
+            Reset | Replay => {
                 arc(d, 12., 12.5, 8.8, -146., 176.);
                 path(d, &[(4.5, 2.), (4.5, 7.5), (10., 7.5)]);
                 if matches!(self, Replay) {

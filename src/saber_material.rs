@@ -6,7 +6,6 @@ use crate::{
 use anyhow::{ensure, Result};
 
 /// Material properties in the order of the mesh renderer's slots.
-#[derive(Clone)]
 pub struct Material {
     /// Use the color of the hand.
     pub custom: bool,
@@ -28,7 +27,7 @@ impl Surface {
     /// An unknown material is drawn in the color of the hand.
     pub fn new(vertices: Vec<V>, material: Option<&Material>) -> Result<Self> {
         ensure!(
-            !vertices.is_empty() && vertices.len() % 3 == 0,
+            !vertices.is_empty() && vertices.len().is_multiple_of(3),
             "Invalid saber surface"
         );
         // This also rejects positions that are not numbers.
@@ -36,8 +35,9 @@ impl Surface {
             vertices.iter().all(|p| p.len() < 100.),
             "Invalid mesh transform"
         );
-        let (color, light) = material.map_or(([0.; 3], [0.; 3]), |m| (m.color, m.light));
-        let (glow, bloom) = material.map_or((0., 0.), |m| (m.glow, m.bloom));
+        let (color, light, glow, bloom) = material
+            .map(|m| (m.color, m.light, m.glow, m.bloom))
+            .unwrap_or_default();
         let attributes = color.iter().chain(&light).chain([&glow, &bloom]);
         ensure!(
             attributes.copied().all(f32::is_finite),
@@ -47,7 +47,7 @@ impl Surface {
         let [x, y, z] = light;
         Ok(Self {
             vertices,
-            custom: material.map_or(true, |m| m.custom),
+            custom: material.is_none_or(|m| m.custom),
             color: [r, g, b, 1.],
             light: V(x, y, z).unit(),
             glow,

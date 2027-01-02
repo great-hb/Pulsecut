@@ -91,7 +91,6 @@ pub fn songs() -> Result<Vec<Song>> {
         return Ok(vec![]);
     };
     if index()["stamp"] != stamp.as_str() {
-        fs::create_dir_all(root.parent().context("No cache folder")?)?;
         import::run(&data.join("StreamingAssets"), &root, &stamp)?;
     }
     let songs: Vec<_> = packs()
@@ -107,9 +106,15 @@ pub fn is_song(path: &Path) -> bool {
 }
 /// The full song as an Ogg stream.
 pub fn audio(path: &Path) -> Result<Vec<u8>> {
-    let song: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let song = crate::library::read_json(path)?;
     let source = song["source"].as_str().context("Damaged song")?;
     import::audio(Path::new(source))
+}
+/// The short copy next to the song and where it starts in the full song.
+pub fn preview(path: &Path) -> Option<(PathBuf, f32)> {
+    let song = crate::library::read_json(path).ok()?;
+    let start = song["previewStart"].as_f64()? as f32;
+    Some((path.with_file_name("preview.ogg"), start))
 }
 #[cfg(test)]
 mod tests {
@@ -121,10 +126,4 @@ mod tests {
         assert!(!needs_newer("PopStars", "Standard Expert+"));
         assert!(!needs_newer("Crystallized", "Standard Expert+"));
     }
-}
-/// The short copy next to the song and where it starts in the full song.
-pub fn preview(path: &Path) -> Option<(PathBuf, f32)> {
-    let song: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    let start = song["previewStart"].as_f64()? as f32;
-    Some((path.with_file_name("preview.ogg"), start))
 }

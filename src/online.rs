@@ -31,10 +31,7 @@ pub fn base() -> PathBuf {
     if cfg!(test) {
         return env!("CARGO_MANIFEST_DIR").into();
     }
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| Some(p.parent()?.to_path_buf()))
-        .unwrap_or_default()
+    crate::library::home()
 }
 
 pub fn get(url: &str, hosts: &[&str]) -> Result<Value> {
@@ -47,7 +44,7 @@ pub const REPLAY_LIMIT: usize = 64 << 20;
 /// A download kept in target/discover for this many seconds.
 pub fn cached(url: &str, hosts: &[&str], keep: u64, limit: usize) -> Result<Vec<u8>> {
     let name = format!("{:x}", sha2::Sha256::digest(url));
-    let path = base().join("target/discover").join(&name);
+    let path = discover::cache().join(name);
     let fresh = fs::metadata(&path)
         .and_then(|m| m.modified())
         .is_ok_and(|t| t.elapsed().map_or(true, |age| age.as_secs() < keep));
@@ -67,6 +64,27 @@ pub fn unique() -> String {
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     format!("{}-{count}", std::process::id())
 }
+/// A folder that disappears again, unless its content was moved away.
+pub struct Temporary(pub PathBuf);
+#[cfg(test)]
+impl Temporary {
+    pub fn new() -> Self {
+        let folder = std::env::temp_dir().join(format!("pulsecut-{}", unique()));
+        fs::create_dir_all(&folder).unwrap();
+        Self(folder)
+    }
+}
+impl std::ops::Deref for Temporary {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 /// Write a file completely before it replaces the old one.
 pub fn store(path: &Path, body: &[u8]) -> std::io::Result<()> {
     if let Some(folder) = path.parent() {
@@ -79,8 +97,6 @@ pub fn store(path: &Path, body: &[u8]) -> std::io::Result<()> {
     }
     done
 }
-
-// Values
 
 /// Whether a value is neither missing, zero nor empty.
 pub fn truthy(v: &Value) -> bool {
@@ -99,6 +115,9 @@ pub fn or<'a>(a: &'a Value, b: &'a Value) -> &'a Value {
     } else {
         b
     }
+}
+fn full(v: &Value) -> Value {
+    or(v, &Value::Null).clone()
 }
 /// The first of these fields that exists.
 pub fn pick<'a>(v: &'a Value, names: &[&str]) -> &'a Value {
@@ -170,8 +189,6 @@ pub fn rank_change(v: &Value) -> Value {
     }
 }
 
-// Text
-
 /// A number with separators between thousands.
 pub fn grouped(v: f64, places: usize) -> String {
     let plain = format!("{:.places$}", v.abs());
@@ -232,9 +249,9 @@ pub fn pairs<const N: usize>(items: [(&str, Value); N]) -> Vec<Value> {
         .map(|(k, v)| json!([k, shown(&v)]))
         .collect()
 }
-/// UTC date and time of a Unix time in seconds.
-pub fn utc(seconds: i64) -> Option<(String, String)> {
-    let days = seconds.div_euclid(86400) + 719_468;
+/// Gregorian year, month and day from days since the Unix epoch.
+pub(crate) fn civil_date(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
     let era = days.div_euclid(146_097);
     let day = days.rem_euclid(146_097);
     let year = (day - day / 1460 + day / 36524 - day / 146_096) / 365;
@@ -243,6 +260,11 @@ pub fn utc(seconds: i64) -> Option<(String, String)> {
     let d = rest - (153 * month + 2) / 5 + 1;
     let m = if month < 10 { month + 3 } else { month - 9 };
     let y = year + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
+/// UTC date and time of a Unix time in seconds.
+pub fn utc(seconds: i64) -> Option<(String, String)> {
+    let (y, m, d) = civil_date(seconds.div_euclid(86400));
     let s = seconds.rem_euclid(86400);
     (1..=9999).contains(&y).then(|| {
         (
@@ -252,8 +274,6 @@ pub fn utc(seconds: i64) -> Option<(String, String)> {
     })
 }
 
-// Charts
-
 struct Chart {
     root: PathBuf,
     text: String,
@@ -262,10 +282,11 @@ struct Chart {
 fn read(folder: &Path) -> Result<Chart> {
     let broken = || anyhow!("cannot read chart Info.dat");
     let root = folder.canonicalize().map_err(|_| broken())?;
-    let raw = fs::read(root.join("Info.dat")).map_err(|_| broken())?;
-    let text = String::from_utf8(raw).map_err(|_| broken())?;
+    let mut text = fs::read_to_string(root.join("Info.dat")).map_err(|_| broken())?;
     // SongCore drops a byte order mark before it hashes the text.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
     let info: Value = serde_json::from_str(&text).map_err(|_| broken())?;
     ensure!(info.is_object(), "invalid chart Info.dat");
     Ok(Chart { root, text, info })
@@ -339,16 +360,17 @@ impl Chart {
         }
         Ok(files)
     }
-    fn hash(&self) -> Result<String> {
+    fn hash(&self, files: Vec<PathBuf>) -> Result<String> {
         let mut sum = Sha1::new();
         sum.update(&self.text);
-        for path in self.files()? {
+        for path in files {
             sum.update(fs::read(path).map_err(|_| anyhow!("cannot read chart data"))?);
         }
         Ok(format!("{:x}", sum.finalize()))
     }
     fn has(&self, mode: &str, level: u64) -> bool {
-        let same = |v: &Value| text(v).to_lowercase() == mode.to_lowercase();
+        let mode = mode.to_lowercase();
+        let same = |v: &Value| text(v).to_lowercase() == mode;
         if self.v4() {
             return self.maps().as_array().into_iter().flatten().any(|map| {
                 same(pick(map, &["characteristic", "_characteristic"]))
@@ -370,7 +392,8 @@ impl Chart {
 }
 /// SongCore's level ID for a song folder, in lower case.
 pub fn song_hash(folder: &Path) -> Result<String> {
-    read(folder)?.hash()
+    let chart = read(folder)?;
+    chart.hash(chart.files()?)
 }
 pub fn difficulty(v: &Value) -> Option<u64> {
     if let Some(n) = v.as_f64() {
@@ -402,7 +425,7 @@ fn select(label: &str) -> Result<(String, u64)> {
         level.context("invalid chart mode or difficulty")?,
     ))
 }
-fn is_hash(level: &str) -> bool {
+pub(crate) fn is_hash(level: &str) -> bool {
     level.len() == 40 && level.bytes().all(|b| b.is_ascii_hexdigit())
 }
 /// Name a chart the way each service does. Built-in songs have a level ID and
@@ -427,7 +450,6 @@ fn fill_accuracy(result: &mut Value, most: f64) {
         }
     }
 }
-/// More details about one score.
 pub fn detail(provider: &str, score: &str) -> Result<Value> {
     match provider {
         "bl" => beatleader::detail(score),
@@ -456,24 +478,6 @@ pub fn board(
     page: usize,
     options: &Value,
 ) -> Result<Value> {
-    ensure!((1..=1_000_000).contains(&page), "invalid page");
-    let (mode, level) = select(label)?;
-    let chart = read(folder)?;
-    ensure!(
-        chart.has(&mode, level),
-        "selected chart difficulty was not found"
-    );
-    ensure!(
-        !chart.files()?.is_empty(),
-        "chart has no readable beatmap data"
-    );
-    let song = if chart.info["builtIn"] == true {
-        let name = chart.root.file_name().unwrap_or_default();
-        name.to_string_lossy().into_owned()
-    } else {
-        chart.hash()?
-    };
-    let song = board_id(provider, song)?;
     let fetch = match provider {
         "bl" => beatleader::board,
         "ss" => scoresaber::board,
@@ -481,6 +485,22 @@ pub fn board(
         "hb" => hitbloq::board,
         _ => bail!("Unknown provider"),
     };
+    ensure!((1..=1_000_000).contains(&page), "invalid page");
+    let (mode, level) = select(label)?;
+    let chart = read(folder)?;
+    ensure!(
+        chart.has(&mode, level),
+        "selected chart difficulty was not found"
+    );
+    let files = chart.files()?;
+    ensure!(!files.is_empty(), "chart has no readable beatmap data");
+    let song = if chart.info["builtIn"] == true {
+        let name = chart.root.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    } else {
+        chart.hash(files)?
+    };
+    let song = board_id(provider, song)?;
     let mut result = fetch(&song, &mode, level, page, options)?;
     if song.starts_with("ost_") {
         fill_accuracy(&mut result, number(&options["maxScore"]));
@@ -549,8 +569,7 @@ mod tests {
 
     #[test]
     fn songs_hash_like_songcore() {
-        let dir = std::env::temp_dir().join(format!("pulsecut-hash-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = Temporary::new();
         let sum = |parts: &[&str]| format!("{:x}", Sha1::digest(parts.concat()));
         let put = |name: &str, body: &str| fs::write(dir.join(name), body).unwrap();
         put("song.ogg", "audio");
@@ -570,6 +589,5 @@ mod tests {
         );
         put("Info.dat", &info.replace("b.dat", "../b.dat"));
         assert!(song_hash(&dir).is_err());
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -25,11 +25,6 @@ pub(crate) struct Rules {
     /// The chart was mirrored for left-handed play.
     pub left: bool,
 }
-impl Default for Rules {
-    fn default() -> Self {
-        Self::of(BASE)
-    }
-}
 impl Rules {
     pub(crate) fn of(version: &str) -> Self {
         let mut parts = version.split('.').map(|v| v.parse::<u32>());
@@ -75,7 +70,6 @@ pub(super) struct Turns {
     stored: bool,
 }
 impl Turns {
-    /// Before 1.38, early events also turned the objects on their own beat.
     pub(super) fn new(m: &J, early: bool) -> Self {
         let mut events: Vec<(f32, bool, i32)> = if m["rotationEvents"].is_array() {
             list(&m["rotationEvents"])
@@ -143,9 +137,6 @@ mod tests {
         assert!((turned(right, -90) - V(0., 1., -2.)).len() < 1e-5);
     }
 
-    fn at(chart: &str, beats: &[f32]) -> Vec<i32> {
-        lanes(chart, beats, false)
-    }
     fn lanes(chart: &str, beats: &[f32], early: bool) -> Vec<i32> {
         let turns = Turns::new(&serde_json::from_str(chart).unwrap(), early);
         beats
@@ -156,11 +147,11 @@ mod tests {
     #[test]
     fn events_turn_later_objects_only() {
         let old = r#"{"_events":[{"_time":4,"_type":15,"_value":4},{"_time":2,"_type":14,"_value":0},{"_time":3,"_type":1,"_value":3}]}"#;
-        assert_eq!(at(old, &[2., 2.5, 4., 5.]), [0, -60, -60, -45]);
+        assert_eq!(lanes(old, &[2., 2.5, 4., 5.], false), [0, -60, -60, -45]);
         let new = r#"{"rotationEvents":[{"b":0,"e":0,"r":30},{"b":1,"e":1,"r":-45}]}"#;
-        assert_eq!(at(new, &[0., 1., 2.]), [30, 30, -15]);
+        assert_eq!(lanes(new, &[0., 1., 2.], false), [30, 30, -15]);
         let left = r#"{"rotationEvents":[{"b":0,"e":0,"r":-30}]}"#;
-        assert_eq!(at(left, &[0., 1.]), [0, -30]);
+        assert_eq!(lanes(left, &[0., 1.], false), [0, -30]);
     }
     #[test]
     fn early_events_turned_their_own_beat_before_1_38() {

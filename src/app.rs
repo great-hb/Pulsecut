@@ -12,8 +12,7 @@ use crate::{
 };
 use crate::{
     hub::{self, Hub},
-    replay::Outcome,
-    replay::{self, Capture, Movie},
+    replay::{self, Capture, LocalRun, Movie, Outcome},
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -167,12 +166,10 @@ pub struct Control {
     pub select: [bool; 2],
     pub back: bool,
     pub dx: i32,
-    pub dy: i32,
     pub scroll: f32,
 }
-// One missing controller keeps its previous pose while the other is
-// active. Preserve the tracking origin and do not invent an initial pose.
-// Both unavailable still triggers the existing VR safety pause.
+// A missing controller keeps its last pose while the other one is tracked, and has
+// none until it was seen once. Losing both pauses the run.
 #[derive(Default)]
 struct LastBlades([Option<Pose>; 2]);
 
@@ -193,21 +190,21 @@ impl LastBlades {
 #[test]
 fn vr_single_hand_tracking_gap_respects_previous_pose_and_pause() {
     let mut saved = LastBlades::default();
-    let left = Some(Pose {
+    let left = Pose {
         p: V(-0.2, 1.3, 0.),
         ..Pose::default()
-    });
-    let right = Some(Pose {
+    };
+    let right = Pose {
         p: V(0.3, 1.1, 0.),
         ..Pose::default()
-    });
+    };
     assert!(saved.update([None, None]).is_none());
-    assert!(saved.update([left, None]).unwrap()[1].is_none());
-    let both = saved.update([None, right]).unwrap();
-    assert_eq!(both[0].unwrap().p, left.unwrap().p);
-    assert_eq!(both[1].unwrap().p, right.unwrap().p);
+    assert!(saved.update([Some(left), None]).unwrap()[1].is_none());
+    let both = saved.update([None, Some(right)]).unwrap();
+    assert_eq!(both[0].unwrap().p, left.p);
+    assert_eq!(both[1].unwrap().p, right.p);
     assert!(saved.update([None, None]).is_none());
-    assert!(LastBlades::default().update([None, right]).unwrap()[0].is_none());
+    assert!(LastBlades::default().update([None, Some(right)]).unwrap()[0].is_none());
 }
 
 type ChartTask = (
@@ -221,7 +218,7 @@ pub struct App {
     device: crate::xr::Device,
     pub interactive: bool,
     pub feedback: feedback::Feedback,
-    prefs: Preferences,
+    pub prefs: Preferences,
     section: Section,
     from_options: bool,
     menu_height: Option<f32>,
@@ -229,7 +226,7 @@ pub struct App {
     reset_view: Option<view::Reset>,
     tip_capture: view::TipCapture,
     pub restore_floor: bool,
-    covers: crate::covers::Covers,
+    pub covers: crate::covers::Covers,
     favorites_only: bool,
     sort: usize,
     sort_data: browser::SortData,
@@ -284,7 +281,7 @@ pub struct App {
     folders: browser::Folders,
     board: Board,
     rows: Vec<Value>,
-    error: String,
+    pub error: String,
     audio: Option<Audio>,
     game: Option<Game>,
     duration: f32,
@@ -307,7 +304,7 @@ pub struct App {
     last: Instant,
 
     paused_at: Option<(Instant, SystemTime)>,
-    hub: Hub,
+    pub hub: Hub,
     record: bool,
     recording_dir: PathBuf,
     capture: Option<Capture>,
@@ -315,11 +312,10 @@ pub struct App {
     last_recording: Option<PathBuf>,
     replay_origin: Option<Page>,
     // Keep the original score and chart intact across seeks and replay restarts.
-    before_movie: Option<(Chart, Option<Game>, Value)>,
+    before_movie: Option<(Chart, Option<Game>)>,
     movie: Option<Movie>,
     pending_movie: Option<Movie>,
     embedded: bool,
-    review: Value,
 }
 // Solo ResumeFromPause finishes one 60 Hz frame after the ring empties.
 const RESUME_SECONDS: f32 = 61. / 60.;
@@ -485,7 +481,6 @@ impl App {
             movie: None,
             pending_movie: None,
             embedded: true,
-            review: Value::Null,
         };
         a.draw.hud.apply(&a.prefs.hud);
         a.draw.note_scale = a.prefs.note_size as f32 * 0.01;
@@ -606,21 +601,16 @@ impl App {
     }
     fn read_chart(&mut self) {
         self.training = false;
-        self.original = None;
         self.start = 0;
         self.start_pending = false;
         self.library.changed();
-        self.chart = None;
-        self.loading_chart = None;
         self.peak = 0.;
         if self.error.starts_with("Chart: ") {
             self.error.clear();
         }
-        let Some(&idx) = self.filter.get(self.sel) else {
-            return;
-        };
-        let song = &self.songs[idx];
-        self.rows = self.board.top(&song.diffs[self.diff].file);
+        if let Some(&idx) = self.filter.get(self.sel) {
+            self.rows = self.board.top(&self.songs[idx].diffs[self.diff].file);
+        }
         self.request_chart();
     }
     fn request_chart(&mut self) {
@@ -651,11 +641,7 @@ impl App {
         thread::spawn(move || {
             let _ = send.send(library::songs(&root).map(|songs| {
                 let mut data = browser::SortData::load(&songs);
-                let board = Board::load(
-                    &songs,
-                    "pulsecut-scores.jsonl".into(),
-                    Path::new(replay::STORE),
-                );
+                let board = Board::load("pulsecut-scores.jsonl".into(), Path::new(replay::STORE));
                 data.local_history(&songs, &board);
                 (songs, data, board)
             }));
@@ -739,13 +725,10 @@ impl App {
     }
     fn can_start(&self) -> bool {
         (self.chart.is_some() || self.loading_chart.is_some())
-            && (self.pcm.is_some() || self.decoder.loading())
+            && (self.pcm.is_some() || self.decoder.active.is_some())
     }
     pub fn ready(&self) -> bool {
         self.pcm.is_some() && self.chart.is_some()
-    }
-    pub fn status(&self) -> &str {
-        &self.error
     }
     pub fn preview(&mut self, time: f32) {
         self.menu_frame = false;
@@ -798,11 +781,11 @@ impl App {
         let mut stereo = crate::draw::msaa::StereoBench::new(eye_w, eye_h);
         println!(
             "{} at {}x{} | {} | {} notes, MSAA {} | no present, audio or XR runtime",
-            w.renderer(),
+            Window::renderer(),
             w.w,
             w.h,
             self.songs[self.filter[self.sel]].title,
-            if self.draw.notes.enabled() {
+            if self.draw.notes.is_some() {
                 "GPU"
             } else {
                 "CPU"
@@ -828,7 +811,7 @@ impl App {
             let mut counts = [0usize; 5];
             for i in 0..660 {
                 if i == 60 {
-                    w.finish();
+                    Window::finish();
                     if let Some(s) = stereo.as_mut() {
                         s.take_gpu_ms();
                     }
@@ -874,13 +857,12 @@ impl App {
                 }
                 if let (true, Some(s)) = (vr, stereo.as_ref()) {
                     for (eye, fov) in fovs.into_iter().enumerate() {
-                        s.bind_eye(eye);
+                        let destination = s.bind_eye(eye);
                         let pose = Pose {
                             p: head.point(V(if eye == 0 { -0.032 } else { 0.032 }, 0., 0.)),
                             ..head
                         };
-                        self.draw
-                            .render_to(pose, fov, eye_w, eye_h, s.destination(eye));
+                        self.draw.render_to(pose, fov, eye_w, eye_h, destination);
                     }
                     s.unbind();
                 }
@@ -893,7 +875,7 @@ impl App {
                     *total += n;
                 }
             }
-            w.finish();
+            Window::finish();
             let seconds = start.elapsed().as_secs_f64();
             let gpu = stereo.as_mut().map_or(f64::NAN, |s| s.take_gpu_ms());
             println!(
@@ -921,74 +903,56 @@ impl App {
             }
         }
     }
-    fn review_run(&mut self, end: Outcome) {
-        let Some(g) = self.game.as_ref() else { return };
+    /// Save a run that ended, with its outcome and final score beside it.
+    fn save_run(&mut self, end: Outcome) {
+        self.last_recording = None;
+        let (Some(g), Some(mut c)) = (&self.game, self.capture.take()) else {
+            return;
+        };
         let song = &self.songs[self.filter[self.sel]];
         let d = &song.diffs[self.diff];
-        let hash = if let Some(id) = song.built_in_id() {
-            id.to_owned()
-        } else if self.capture.is_some() {
-            d.file
+        let hash = match song.built_in_id() {
+            Some(id) => id.to_owned(),
+            None => d
+                .file
                 .parent()
                 .and_then(|p| hub::chart_hash(p).ok())
-                .unwrap_or_default()
-        } else {
-            String::new()
+                .unwrap_or_default(),
         };
+        c.meta["hash"] = hash.as_str().into();
         let mut bsor = None;
-        let file = self.capture.take().and_then(|mut c| {
-            c.set_hash(&hash);
-            if self.vr && self.movie.is_none() && !self.prefs.mods.auto {
-                if let Some((at, start)) = self.paused_at {
-                    c.record_pause(self.time, at.elapsed(), start);
-                }
-                if matches!(end, Outcome::Clear | Outcome::Fail) {
-                    if let Some(run) = c.local_run(g, self.chart.as_ref().unwrap(), end, self.time)
-                    {
-                        if !run.notes.is_empty() && !hash.is_empty() {
-                            bsor = Some(run.bsor());
-                        }
-                    }
-                }
+        if self.vr && !self.prefs.mods.auto {
+            if let Some((at, start)) = self.paused_at {
+                c.record_pause(self.time, at.elapsed(), start);
             }
-            match c.save(&self.recording_dir, g.score.raw, g.failed()) {
-                Ok(path) => {
-                    if let Some(result) = bsor {
-                        let dest = path.with_extension("bsor");
-                        if let Err(error) = result.and_then(|bytes| {
-                            std::fs::write(&dest, bytes)?;
-                            Ok(())
-                        }) {
-                            self.error = format!("Saved PCUT only. BSOR export failed. {error}");
-                        }
-                    }
-                    self.hub.files = None;
-                    Some(path)
-                }
-                Err(e) => {
-                    self.error = format!("Recording failed. {e}");
-                    None
-                }
-            }
-        });
-        self.review = serde_json::json!({
-"format":"pulsecut.review.1","base":g.score.raw,"adjusted":g.score.adjusted(g.m),"combo":g.score.best,
-"badCuts":g.score.bad,"misses":g.score.missed,"bombs":g.score.hazards,"walls":g.score.walls,
-"practice":self.training || self.start!=0,"playback":self.movie.is_some(),"autoplay":g.m.auto,"vr":self.vr,
-"hash":hash,"label":d.label,"endSongTime":self.time,"modifiers":g.m.labels(),
-"energy":g.score.energy,"end":format!("{end:?}")});
-        if self.movie.is_some() {
-            return;
-        }
-        self.last_recording = file.clone();
-        if let Some(p) = file {
-            if let Err(e) = std::fs::write(p.with_extension("review.json"), self.review.to_string())
-            {
-                self.error = format!("Could not save local results. {e}");
+            if matches!(end, Outcome::Clear | Outcome::Fail) && !hash.is_empty() {
+                bsor = c
+                    .local_run(g, self.chart.as_ref().unwrap(), end, self.time)
+                    .filter(|run| !run.notes.is_empty())
+                    .map(LocalRun::bsor);
             }
         }
+        let path = match c.save(&self.recording_dir, g.score.raw, g.failed()) {
+            Ok(path) => path,
+            Err(e) => {
+                self.error = format!("Recording failed. {e}");
+                return;
+            }
+        };
+        if let Some(data) = bsor {
+            let saved =
+                data.and_then(|data| Ok(std::fs::write(path.with_extension("bsor"), data)?));
+            if let Err(e) = saved {
+                self.error = format!("Saved PCUT only. BSOR export failed. {e}");
+            }
+        }
+        if let Err(e) = replay::save_result(&path, &g.score, g.m, &d.label, end) {
+            self.error = format!("Could not save local results. {e}");
+        }
+        self.hub.files = None;
+        self.last_recording = Some(path);
     }
-    pub fn show_hub(&mut self, tab: usize, page: usize) {
+    pub fn show_hub(&mut self, tab: usize) {
         if tab <= hub::HB {
             // Command-line board requests select the same library panel as a click.
             self.page = Page::Library;
@@ -1000,10 +964,10 @@ impl App {
                 self.library.keep_board();
             }
         } else {
-            self.load_page(tab, page, true)
+            self.load_page(tab, true)
         }
     }
-    fn load_page(&mut self, tab: usize, page: usize, seek: bool) {
+    fn load_page(&mut self, tab: usize, seek: bool) {
         // Changing views must never block on a background score request.
         if matches!(self.page, Page::Library | Page::Results | Page::Options) {
             self.hub.reset();
@@ -1011,24 +975,12 @@ impl App {
         if self.pending_movie.is_some() || self.hub.busy() {
             return;
         }
-        let diff = self
-            .filter
-            .get(self.sel)
-            .map(|&i| &self.songs[i].diffs[self.diff]);
         if tab == hub::REPLAYS && seek {
             self.recordings = Default::default();
         }
         self.boards.prepare(tab);
         self.page = Page::Hub;
-        self.hub.load(
-            tab,
-            page,
-            diff.and_then(|d| d.file.parent())
-                .unwrap_or(Path::new("."))
-                .to_owned(),
-            diff.map_or_else(String::new, |d| d.label.clone()),
-            Value::Null,
-        );
+        self.hub.load(tab);
     }
     pub fn hub_ready(&self) -> bool {
         (self.page == Page::Hub
@@ -1038,12 +990,6 @@ impl App {
             && self.pending_movie.is_none()
             && !self.hub.busy()
             && !self.boards.loading_images()
-    }
-    pub fn loading_covers(&self) -> bool {
-        self.covers.loading()
-    }
-    pub fn board_status(&self) -> &str {
-        &self.hub.status
     }
     fn begin_watch(&mut self) {
         self.replay_origin = Some(self.page);
@@ -1065,10 +1011,9 @@ impl App {
     fn close_replay(&mut self) {
         self.hub.cancel_view();
         self.pending_movie = None;
-        if let Some((chart, game, review)) = self.before_movie.take() {
+        if let Some((chart, game)) = self.before_movie.take() {
             self.chart = Some(chart);
             self.game = game;
-            self.review = review;
         }
         self.restore_selection();
         self.page = match self.replay_origin.take() {
@@ -1087,14 +1032,7 @@ impl App {
         let selected = self.filter.get(self.sel).map(|i| (*i, self.diff));
         let (i, j) = movie.locate(&self.songs, selected)?;
         if selected != Some((i, j)) {
-            self.recordings.bookmark(
-                self.sel,
-                self.diff,
-                self.library.top,
-                self.start,
-                &self.query,
-                self.favorites_only,
-            );
+            self.bookmark_selection();
             self.query.clear();
             self.favorites_only = false;
             self.filter = (0..self.songs.len()).collect();
@@ -1124,12 +1062,12 @@ impl App {
             .chart
             .replace(replay_chart)
             .context("Missing original chart")?;
-        self.before_movie = Some((original, self.game.take(), self.review.take()));
+        self.before_movie = Some((original, self.game.take()));
         self.capture = None;
         self.height_tracker = None;
         self.movie = Some(m);
         self.embedded = true;
-        if let Err(e) = self.start() {
+        if let Err(e) = self.start_run(None) {
             self.movie = None;
             return Err(e);
         }
@@ -1158,10 +1096,11 @@ impl App {
         self.preview_pending = false;
         self.trails.clear();
         self.feedback.skip(&game);
-        let a = match Audio::play_with_settings(
+        let a = match Audio::play(
             data.clone(),
             offset,
             m.mods.rate() * m.speed,
+            false,
             &self.prefs.sound,
         ) {
             Ok(a) => a,
@@ -1172,7 +1111,7 @@ impl App {
                 return Err(e);
             }
         };
-        self.sound_status = a.route_name().to_owned();
+        self.sound_status = a.route_name.clone();
         self.audio = Some(a);
         self.game = Some(game);
         self.time = t;
@@ -1250,9 +1189,6 @@ impl App {
         // Between the clock and the peak difficulty message.
         centered(&mut self.draw, V(0., 2.45, -3.4), 0.079, GREEN, &m.label(t));
     }
-    fn start(&mut self) -> Result<()> {
-        self.start_run(None)
-    }
     /// Start a run. A position rebuilds the practice run there and leaves it paused.
     fn start_run(&mut self, held: Option<f32>) -> Result<()> {
         self.resume_at = None;
@@ -1316,14 +1252,11 @@ impl App {
         } else {
             Game::new(c, mods, start)
         };
-        let audio_start = game.song_time();
+        let audio_start = game.last;
         self.opening = if self.training { 0 } else { OPENING };
-        let a = if held.is_some() || self.opening > 0 {
-            Audio::hold_with_settings(data.clone(), audio_start, rate, &self.prefs.sound)?
-        } else {
-            Audio::play_with_settings(data.clone(), audio_start, rate, &self.prefs.sound)?
-        };
-        self.sound_status = a.route_name().to_owned();
+        let wait = held.is_some() || self.opening > 0;
+        let a = Audio::play(data.clone(), audio_start, rate, wait, &self.prefs.sound)?;
+        self.sound_status = a.route_name.clone();
         let jump_half = self.prefs.jump_half(rate, c.speed, self.placement.0);
         c.place(jump_half, |_| self.placement.1);
         self.height_tracker = (self.vr && self.placement.2 && !self.prefs.mods.auto)
@@ -1348,13 +1281,12 @@ impl App {
                 start,
                 self.prefs.audio_offset_ms as f32 * 0.001,
                 (jump_half, self.placement.1, self.height_tracker.is_some()),
-                c.left,
+                c,
+                self.prefs.newer,
                 &self.profile,
             )
         });
         if let Some(capture) = &mut self.capture {
-            let song = &self.songs[self.filter[self.sel]];
-            capture.set_rules(song.version(self.diff, self.prefs.newer), c.recent);
             capture.set_device(&self.device);
             let scheme = self.draw.scheme.unwrap_or(HANDS);
             let model = &self.prefs.model;
@@ -1366,7 +1298,7 @@ impl App {
                 ],
                 model.trail.opacity,
                 self.prefs.haptics,
-                Some(self.controllers.replay_offsets()),
+                self.controllers.replay_offsets(),
             );
         }
         self.paused_at = held.map(|_| (Instant::now(), SystemTime::now()));
@@ -1384,26 +1316,24 @@ impl App {
     fn finish(&mut self) {
         self.feedback.stop();
         self.trails.clear();
-        // Unfinished swings have advanced the multiplier, but have no award yet.
         self.page = Page::Results;
         self.audio = None;
         if self.movie.is_some() {
-            self.review_run(Outcome::Unknown);
             return;
         }
-        self.review_run(if self.game.as_ref().unwrap().failed() {
+        self.save_run(if self.game.as_ref().unwrap().failed() {
             Outcome::Fail
         } else {
             Outcome::Clear
         });
         let g = self.game.as_ref().unwrap();
         let s = &g.score;
-        if !g.failed() && !self.prefs.mods.auto && !self.training && self.start == 0 {
-            let song = &self.songs[self.filter[self.sel]];
-            let file = &song.diffs[self.diff].file;
+        if !g.failed() && !self.prefs.mods.auto && !self.training {
+            let idx = self.filter[self.sel];
+            let diff = &self.songs[idx].diffs[self.diff];
             let acc = 100. * s.raw as f32 / self.chart.as_ref().unwrap().max_score.max(1) as f32;
             if let Err(e) = self.board.record(
-                file,
+                &diff.file,
                 s.adjusted(self.prefs.mods),
                 acc,
                 s.best,
@@ -1416,12 +1346,12 @@ impl App {
                 self.error = e.to_string();
             }
             self.sort_data.played(
-                self.filter[self.sel],
-                &self.songs[self.filter[self.sel]].diffs[self.diff].label,
-                self.board.played_files().count(),
+                idx,
+                &diff.label,
+                self.board.rows.len(),
                 self.board.rows.last().unwrap_or(&Value::Null),
             );
-            self.rows = self.board.top(file);
+            self.rows = self.board.top(&diff.file);
         }
     }
     pub fn open_controllers(&mut self) {
@@ -1582,8 +1512,8 @@ impl App {
             Shuffle => {
                 let n = self.filter.len();
                 if n > 1 {
-                    let tick = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
+                    let tick = SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
                         .unwrap_or_default()
                         .subsec_nanos();
                     self.select((self.sel + 1 + tick as usize % (n - 1)) % n);
@@ -1612,7 +1542,7 @@ impl App {
             Tweak(edit) => {
                 if let Err(e) = self.controllers.edit(edit) {
                     self.controllers.failed = true;
-                    self.controllers.message = format!("{e}");
+                    self.controllers.message = e.to_string();
                 }
             }
             Back if self.page == Page::Controllers => {
@@ -1623,9 +1553,9 @@ impl App {
                     Page::Library
                 };
             }
-            Tab(i) => self.show_hub(i, 0),
+            Tab(i) => self.show_hub(i),
             ChartReplays => {
-                self.show_hub(hub::REPLAYS, 0);
+                self.show_hub(hub::REPLAYS);
                 self.recordings.selected = true;
             }
             ExitMenu => {
@@ -1667,7 +1597,7 @@ impl App {
                 if self.hub.tab == hub::REPLAYS {
                     self.hub.files = Option::None;
                 }
-                self.load_page(self.hub.tab, self.hub.page, false)
+                self.load_page(self.hub.tab, false)
             }
             Watch(i) => {
                 if !self.hub.busy() {
@@ -1713,7 +1643,7 @@ impl App {
                 if (self.page == Page::Paused && self.movie.is_none()) || self.editing_practice() {
                     // Practice from a normal run ends that run.
                     let leaving = self.editing_practice() && !self.training;
-                    self.review_run(if leaving {
+                    self.save_run(if leaving {
                         Outcome::Quit
                     } else {
                         Outcome::Restart
@@ -1721,9 +1651,8 @@ impl App {
                 }
                 if self.page == Page::Options && self.section == Section::Practice {
                     self.training = true;
-                    self.start = self.practice_values().0;
                 }
-                if let Err(e) = self.start() {
+                if let Err(e) = self.start_run(Option::None) {
                     self.error = format!("{e:#}");
                 }
             }
@@ -1749,7 +1678,7 @@ impl App {
             Back => {
                 self.resume_at = Option::None;
                 if self.page == Page::Paused && self.movie.is_none() {
-                    self.review_run(Outcome::Quit);
+                    self.save_run(Outcome::Quit);
                 }
                 if self.training {
                     if let Some(c) = self.original.take() {
@@ -1858,9 +1787,6 @@ impl App {
             BrowseFolder => self.browse_folder(),
             ChooseFile(i) => {
                 if let Page::Equipment(kind) = self.page {
-                    if i >= self.picker(kind).files.len() {
-                        return;
-                    }
                     if self.error.starts_with("Saber") || self.error.starts_with("HSV") {
                         self.error.clear();
                     }
@@ -1910,7 +1836,7 @@ impl App {
             }
         }
     }
-    fn countdown(&mut self, now: Instant, until: Instant, hands: [Option<Pose>; 2], head: Pose) {
+    fn countdown(&mut self, now: Instant, until: Instant, hands: [Option<Pose>; 2]) {
         self.menu_frame = false;
         let t = (RESUME_SECONDS - until.saturating_duration_since(now).as_secs_f32()).max(0.);
         // The menu rises slightly, then slides out while the ring fades in.
@@ -1943,18 +1869,11 @@ impl App {
             profile,
             movie.is_some(),
         );
-        let eye = if self.vr && head.p.1 > 0. {
-            head
-        } else if self.view.p.1 > 0. {
-            self.view
-        } else {
-            Pose {
+        if !self.vr && self.view.p.1 <= 0. {
+            self.view = Pose {
                 p: V(0., 1.6, 0.),
                 ..Default::default()
-            }
-        };
-        if !self.vr {
-            self.view = eye;
+            };
         }
         if !(5. / 60. ..1.).contains(&t) {
             return;
@@ -2022,15 +1941,15 @@ impl App {
                 && !self.ready()
                 && self.loading_chart.is_none()
                 && !self.error.is_empty()
-                && (self.chart.is_none() || self.pcm.is_none())
             {
                 self.pending_movie = None;
                 self.hub.status = self.error.clone();
             }
-            if self.ready() && self.pending_movie.is_some() {
-                let m = self.pending_movie.take().unwrap();
-                if let Err(e) = self.play_movie(m) {
-                    self.hub.status = e.to_string()
+            if self.ready() {
+                if let Some(m) = self.pending_movie.take() {
+                    if let Err(e) = self.play_movie(m) {
+                        self.hub.status = e.to_string()
+                    }
                 }
             }
         }
@@ -2071,6 +1990,7 @@ impl App {
                 .follow(head, dt, self.prefs.camera_smoothing as f32);
         }
         let pressed = |key| !vr && w.keys.contains(&key);
+        let held = |key| unsafe { GetForegroundWindow() == w.hwnd && GetAsyncKeyState(key) < 0 };
         let mut back = pressed(VK_ESCAPE) || ctl.back;
         let mut space = pressed(VK_SPACE);
         let confirm = pressed(VK_RETURN);
@@ -2103,7 +2023,7 @@ impl App {
                 back = false;
                 space = false;
             } else if now < until {
-                self.countdown(now, until, hands, head);
+                self.countdown(now, until, hands);
                 return;
             } else {
                 self.resume(now);
@@ -2113,13 +2033,11 @@ impl App {
         }
         if self.page == Page::Playing {
             let mut missing = false;
-            if self.vr && self.movie.is_none() {
-                if !self.prefs.mods.auto {
-                    if let Some(tracked) = self.last_blades.update(hands) {
-                        hands = tracked;
-                    } else {
-                        missing = true;
-                    }
+            if self.vr && self.movie.is_none() && !self.prefs.mods.auto {
+                if let Some(tracked) = self.last_blades.update(hands) {
+                    hands = tracked;
+                } else {
+                    missing = true;
                 }
             }
             if back || space || missing {
@@ -2136,7 +2054,7 @@ impl App {
                 if vr {
                     self.draw
                         .wrap_menu(MenuSurface::new(height, self.prefs.menu_scale, false), &[]);
-                    self.draw.blades(hands);
+                    self.draw.poses = hands;
                 }
                 return;
             } else {
@@ -2159,9 +2077,6 @@ impl App {
                     return;
                 }
                 if !self.vr {
-                    let held = |key| unsafe {
-                        GetForegroundWindow() == w.hwnd && GetAsyncKeyState(key) < 0
-                    };
                     let mut buttons = [held(VK_LBUTTON), held(VK_RBUTTON)];
                     // Either button swings the only saber.
                     if let Some(idle) = self.chart.as_ref().and_then(|c| c.idle_hand()) {
@@ -2198,17 +2113,18 @@ impl App {
                     .as_ref()
                     .unwrap()
                     .skip(t, self.duration, self.prefs.skip);
-                if !ctl.held.iter().any(|x| *x) && !ctl.select.iter().any(|x| *x) {
+                if !ctl.held.contains(&true) && !ctl.select.contains(&true) {
                     self.skip_ready = true
                 }
                 if let Some((to, _)) = skip {
-                    if pressed(0x49) || (vr && self.skip_ready && ctl.select.iter().any(|x| *x)) {
+                    if pressed(0x49) || (vr && self.skip_ready && ctl.select.contains(&true)) {
                         self.skip_ready = false;
                         let rate = self.game.as_ref().unwrap().rate;
-                        match Audio::play_with_settings(
+                        match Audio::play(
                             self.pcm.as_ref().unwrap().clone(),
                             to,
                             rate,
+                            false,
                             &self.prefs.sound,
                         ) {
                             Ok(audio) => {
@@ -2389,7 +2305,6 @@ impl App {
         }
         if !over_list && self.page != Page::Library {
             ctl.dx = 0;
-            ctl.dy = 0;
         }
         let wheel = if !vr && (over_list || over_charts) {
             w.wheel
@@ -2402,9 +2317,7 @@ impl App {
             let at = if vr {
                 points[hand].filter(|_| ctl.held[hand])
             } else {
-                let down =
-                    unsafe { GetForegroundWindow() == w.hwnd && GetAsyncKeyState(VK_LBUTTON) < 0 };
-                down.then_some(pointer)
+                held(VK_LBUTTON).then_some(pointer)
             };
             at.filter(|_| !clicked && !back).map(|p| p.1)
         };
@@ -2542,7 +2455,7 @@ impl App {
                 let step = pressed(VK_DOWN) as i32 - pressed(VK_UP) as i32 - wheel
                     + 4 * (pressed(VK_NEXT) as i32 - pressed(VK_PRIOR) as i32);
                 if step != 0 {
-                    self.library.scroll_sort(step);
+                    self.library.scroll_rows(step, self.filter.len());
                 }
             } else if self.library.drawer == Some(browser::Drawer::Playlists) {
                 self.library
@@ -2551,7 +2464,7 @@ impl App {
                     + 2 * (pressed(VK_NEXT) as i32 - pressed(VK_PRIOR) as i32)
                     - if over_list { wheel } else { 0 };
                 if step != 0 {
-                    self.library.scroll_playlists(step);
+                    self.library.scroll_rows(step, self.filter.len());
                 }
             } else {
                 self.library
@@ -2641,11 +2554,7 @@ impl App {
                 )
         );
         let target = targets[hand].filter(|_| vr && repeatable && !back);
-        let held = if vr {
-            ctl.held[hand]
-        } else {
-            unsafe { GetForegroundWindow() == w.hwnd && GetAsyncKeyState(VK_LBUTTON) < 0 }
-        };
+        let held = if vr { ctl.held[hand] } else { held(VK_LBUTTON) };
         if clicked && !back {
             self.release_slider();
             if let (
@@ -2736,13 +2645,11 @@ impl App {
             }
             self.draw.wrap_menu(surface, &rays[..count]);
             if keyboard_plane.is_none() {
-                self.draw.blades(hands);
-            }
-            if keyboard_plane.is_none()
-                && self.wide_frame
-                && self.library.wing == browser::Wing::Sabers
-            {
-                if self.prefs.trails {
+                self.draw.poses = hands;
+                if self.wide_frame
+                    && self.library.wing == browser::Wing::Sabers
+                    && self.prefs.trails
+                {
                     self.trails.draw_with(
                         &mut self.draw,
                         hands,
@@ -2771,31 +2678,16 @@ impl App {
                     self.menu_eye,
                     it.x.hypot(it.depth),
                 );
-                self.draw.menu_clock(top);
-            } else if self.wide_frame {
-                let (x, y, w) = match self.discover.clock_left() {
-                    Some(x) => (x, -118., 225.),
-                    None => (1306., -71., 320.),
-                };
-                browser::mid(
-                    &mut self.draw,
-                    x,
-                    y,
-                    24.,
-                    w,
-                    MUTED,
-                    &crate::scene::hud::local_time(),
-                );
+                self.draw.beyond_menu(|d| hud::menu_clock(d, top));
             } else {
-                browser::mid(
-                    &mut self.draw,
-                    507.,
-                    -22.,
-                    15.,
-                    186.,
-                    MUTED,
-                    &crate::scene::hud::local_time(),
-                );
+                let (x, y, size, w) = if !self.wide_frame {
+                    (507., -22., 15., 186.)
+                } else if let Some(x) = self.discover.clock_left() {
+                    (x, -118., 24., 225.)
+                } else {
+                    (1306., -71., 24., 320.)
+                };
+                browser::mid(&mut self.draw, x, y, size, w, MUTED, &hud::local_time());
             }
         }
         if self.lanes_frame {
@@ -2817,9 +2709,6 @@ impl App {
             }
         }
         self.act(action);
-    }
-    pub fn spectating(&self) -> bool {
-        self.prefs.mirror
     }
     fn half_extents(&self) -> (f32, f32) {
         match (self.wide_frame, self.vr) {
@@ -3069,8 +2958,7 @@ fn desktop_session() -> Result<()> {
     let _device = crate::audio::DEVICE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let dir = std::env::temp_dir().join(format!("pulsecut-smoke-{}", std::process::id()));
-    fs::create_dir(&dir)?;
+    let dir = crate::online::Temporary::new();
     silent_song(
         &dir,
         24_000,
@@ -3078,23 +2966,9 @@ fn desktop_session() -> Result<()> {
     )?;
     let mut w = Window::new(true)?;
     w.poll();
-    let mut a = App::new(
-        dir.clone(),
-        Some(dir.join("none.saber")),
-        Some(dir.join("none.json")),
-        false,
-    )?;
-    a.prefs.board = 0;
+    let mut a = test_app(&dir, false)?;
     let deadline = Instant::now() + Duration::from_secs(12);
-    while !a.ready() {
-        a.tasks();
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "audio decode timeout {}",
-            a.error
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    load_song(&mut a, deadline)?;
     a.preview(0.02);
     crate::draw::msaa::check_stereo(&mut a.draw);
     a.page = Page::Library;
@@ -3194,9 +3068,7 @@ fn desktop_session() -> Result<()> {
     assert!(a.library.setup_open && a.library.wing == browser::Wing::Mods);
     w.click = false;
     update(&mut a, &w);
-    if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
-        w.snapshot(&PathBuf::from(dir).join("desktop-setup.png"))?;
-    }
+    save_snapshot(&w, "desktop-setup")?;
     for (x, wing) in [(532., browser::Wing::Sabers), (236., browser::Wing::Mods)] {
         w.click = true;
         w.mouse = (x, 50.);
@@ -3205,10 +3077,8 @@ fn desktop_session() -> Result<()> {
         update(&mut a, &w);
         assert!(a.library.wing == wing);
         assert_eq!(a.draw.hologram.is_some(), wing == browser::Wing::Sabers);
-        if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
-            if a.draw.hologram.is_some() {
-                w.snapshot(&PathBuf::from(dir).join("desktop-sabers.png"))?;
-            }
+        if a.draw.hologram.is_some() {
+            save_snapshot(&w, "desktop-sabers")?;
         }
     }
     w.click = true;
@@ -3223,7 +3093,7 @@ fn desktop_session() -> Result<()> {
         let settle = |a: &mut App, w: &Window| {
             for _ in 0..12 {
                 update(a, w);
-                thread::sleep(std::time::Duration::from_millis(16));
+                thread::sleep(Duration::from_millis(16));
             }
         };
         a.discover_snapshot("search");
@@ -3356,9 +3226,7 @@ fn desktop_session() -> Result<()> {
     }
     assert!(a.page == Page::Results);
     update(&mut a, &w);
-    if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
-        w.snapshot(&PathBuf::from(dir).join("results.png"))?;
-    }
+    save_snapshot(&w, "results")?;
     assert_eq!(a.game.as_ref().unwrap().score.raw, 115);
     assert!(a.rows.is_empty());
     w.keys = vec![VK_ESCAPE];
@@ -3366,28 +3234,28 @@ fn desktop_session() -> Result<()> {
     assert!(a.page == Page::Library);
     w.keys.clear();
     a.prefs.mods.auto = false;
-    a.recording_dir = dir.clone();
-    a.start()?;
+    a.recording_dir = dir.0.clone();
+    a.start_run(None)?;
     for _ in 0..OPENING + 4 {
         update(&mut a, &w);
         thread::sleep(Duration::from_millis(8));
     }
     a.act(Action::Pause);
     a.act(Action::Back);
-    let file = fs::read_dir(&dir)?
+    let file = fs::read_dir(&dir.0)?
         .flatten()
         .map(|e| e.path())
         .find(|p| p.extension().is_some_and(|x| x == "pcut"))
         .context("missing recording")?;
-    let review: Value = serde_json::from_slice(&fs::read(file.with_extension("review.json"))?)?;
-    assert_eq!(review["end"], "Quit");
+    let end = |file: &Path| replay::local_summary(file).map(|m| m["end"].clone());
+    assert_eq!(end(&file)?, "Quit");
     replay::verify_files(&file, &dir)?;
-    assert_eq!(review["hash"].as_str().unwrap().len(), 40);
     let movie = Movie::load(&file)?;
+    assert_eq!(movie.meta["hash"].as_str().unwrap().len(), 40);
     a.draw.hud.title = "Another song     Standard Easy".into();
     a.queue_movie(movie)?;
     update(&mut a, &w);
-    assert!(a.movie.is_some(), "{}", a.board_status());
+    assert!(a.movie.is_some(), "{}", a.hub.status);
     // A replay shows its own song and difficulty.
     let song = &a.songs[a.filter[a.sel]];
     let shown = format!("{}     {}", song.title, song.diffs[a.diff].label);
@@ -3397,10 +3265,9 @@ fn desktop_session() -> Result<()> {
         a.finish()
     }
     assert!(a.page == Page::Results);
-    assert_eq!(a.review["playback"], true);
     assert!(a.rows.is_empty());
     assert_eq!(
-        fs::read_dir(&dir)?
+        fs::read_dir(&dir.0)?
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "pcut"))
             .count(),
@@ -3409,25 +3276,20 @@ fn desktop_session() -> Result<()> {
     a.act(Action::Back);
     // Exercise a recorded run without touching the player's score file or services.
     let scores = dir.join("fixture-scores.jsonl");
-    a.board = Board::load(&a.songs, scores.clone(), &dir);
-    a.start()?;
+    a.board = Board::load(scores.clone(), &dir);
+    a.start_run(None)?;
     while a.page == Page::Playing {
         update(&mut a, &w);
         anyhow::ensure!(Instant::now() < deadline, "Live fixture timed out");
         thread::sleep(Duration::from_millis(6));
     }
-    let original = a.review.clone();
+    let points = |a: &App| a.game.as_ref().map(|g| (g.score.raw, g.score.best));
+    let original = points(&a);
     let run = a.last_recording.clone().context("Missing live recording")?;
-    assert_eq!(original["end"], "Clear");
+    assert_eq!(end(&run)?, "Clear");
     assert_eq!(a.rows.len(), 1);
     assert_eq!(recording_path(&dir, &a.rows[0]).as_ref(), Some(&run));
-    // An old, unlinked score can match the clear, but never the quit above.
-    let mut old = a.rows[0].clone();
-    old.as_object_mut().unwrap().remove("recording");
-    fs::write(&scores, old.to_string())?;
-    let file = &a.songs[0].diffs[0].file;
-    let old_scores = Board::load(&a.songs, scores.clone(), &dir).top(file);
-    assert_eq!(recording_path(&dir, &old_scores[0]).as_ref(), Some(&run));
+    let saved = fs::read_to_string(&scores)?;
     let click = |a: &mut App, w: &mut Window, xy| {
         w.mouse = xy;
         w.click = true;
@@ -3441,27 +3303,22 @@ fn desktop_session() -> Result<()> {
             anyhow::ensure!(Instant::now() < until, "Local replay timed out");
             thread::sleep(Duration::from_millis(4));
         }
-        anyhow::ensure!(a.watching(), "Playback failed. {}", a.board_status());
+        anyhow::ensure!(a.watching(), "Playback failed. {}", a.hub.status);
         Ok(())
     };
     update(&mut a, &w);
-    if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
-        w.snapshot(&PathBuf::from(dir).join("results-watch.png"))?;
-    }
+    save_snapshot(&w, "results-watch")?;
     click(&mut a, &mut w, (555., 621.));
     wait_for_replay(&mut a, &w)?;
     a.finish();
-    assert_eq!(a.review["playback"], true);
     click(&mut a, &mut w, (179., 620.));
     assert!(a.page == Page::Results && a.movie.is_none());
-    assert_eq!(a.review, original);
+    assert_eq!(points(&a), original);
     assert_eq!(a.last_recording.as_ref(), Some(&run));
     click(&mut a, &mut w, (179., 620.));
     assert!(a.page == Page::Library);
     update(&mut a, &w);
-    if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
-        w.snapshot(&PathBuf::from(dir).join("desktop-local.png"))?;
-    }
+    save_snapshot(&w, "desktop-local")?;
     // A chart that needs the newer rules shows the switch on and ignores presses.
     let audio = a.songs[0].audio.clone();
     let setup_open = a.library.setup_open;
@@ -3473,9 +3330,7 @@ fn desktop_session() -> Result<()> {
         }
         w.mouse = (0., 0.);
         update(&mut a, &w);
-        if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
-            w.snapshot(&PathBuf::from(dir).join(format!("{name}.png")))?;
-        }
+        save_snapshot(&w, name)?;
         let forced = folder.is_some();
         assert_eq!(a.songs[0].needs_newer(0), forced);
         for on in [true, false] {
@@ -3491,9 +3346,7 @@ fn desktop_session() -> Result<()> {
     wait_for_replay(&mut a, &w)?;
     a.act(Action::Pause);
     update(&mut a, &w);
-    if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
-        w.snapshot(&PathBuf::from(dir).join("desktop-replay-pause.png"))?;
-    }
+    save_snapshot(&w, "desktop-replay-pause")?;
     click(&mut a, &mut w, (837., 466.));
     assert!(a.watching() && a.resume_at.is_none());
     a.act(Action::Pause);
@@ -3524,21 +3377,11 @@ fn desktop_session() -> Result<()> {
     assert!(a.replay_origin.is_some());
     a.act(Action::Back);
     assert!(!a.hub.busy() && a.replay_origin.is_none() && a.page == Page::Hub);
-    assert_eq!(fs::read_to_string(&scores)?, old.to_string());
+    assert_eq!(fs::read_to_string(&scores)?, saved);
     // Use this window's existing WGL context to exercise real panel hit tests.
-    let mut vr = App::new(
-        dir.clone(),
-        Some(dir.join("none.saber")),
-        Some(dir.join("none.json")),
-        true,
-    )?;
-    vr.prefs.board = 0;
+    let mut vr = test_app(&dir, true)?;
     vr.controllers = Editor::new(dir.join("local-controls.json"));
-    while !vr.ready() {
-        vr.tasks();
-        anyhow::ensure!(Instant::now() < deadline, "VR fixture failed to load");
-        thread::sleep(Duration::from_millis(10));
-    }
+    load_song(&mut vr, deadline)?;
     vr_session(&mut vr, &mut w)?;
     // Check both wall styles in the actual gameplay renderer.
     fs::write(
@@ -3555,9 +3398,7 @@ fn desktop_session() -> Result<()> {
     let walls = |a: &mut App, name: &str| -> Result<_> {
         a.preview(0.93);
         a.desktop(&w);
-        if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
-            w.snapshot(&PathBuf::from(dir).join(format!("{name}.png")))?;
-        }
+        save_snapshot(&w, name)?;
         Ok(w.pixels())
     };
     let outlines = walls(&mut a, "wall-outlines")?;
@@ -3651,11 +3492,45 @@ fn desktop_session() -> Result<()> {
         w.keys.clear();
         w.chars.clear();
         update(&mut a, &w);
-        if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
-            w.snapshot(&PathBuf::from(dir).join(format!("{name}.png")))?;
-        }
+        save_snapshot(&w, name)?;
     }
-    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+/// An app for the songs in a folder, without the player's saber and hit score files.
+#[cfg(test)]
+fn test_app(dir: &Path, vr: bool) -> Result<App> {
+    let mut a = App::new(
+        dir.to_owned(),
+        Some(dir.join("none.saber")),
+        Some(dir.join("none.json")),
+        vr,
+    )?;
+    a.prefs.board = 0;
+    Ok(a)
+}
+
+/// Waits until the selected song can be played.
+#[cfg(test)]
+fn load_song(a: &mut App, deadline: Instant) -> Result<()> {
+    while !a.ready() {
+        a.tasks();
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "Song failed to load. {}",
+            a.error
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// Saves the window as a picture when PULSECUT_TEST_SNAPSHOTS names a folder.
+#[cfg(test)]
+fn save_snapshot(w: &Window, name: &str) -> Result<()> {
+    if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
+        w.snapshot(&PathBuf::from(dir).join(format!("{name}.png")))?;
+    }
     Ok(())
 }
 
@@ -3685,7 +3560,7 @@ fn silent_song(dir: &Path, frames: u32, map: &str) -> Result<()> {
 /// Swings through every note in VR until the results appear.
 #[cfg(test)]
 fn play_through(a: &mut App, w: &Window, pause: bool) -> Result<()> {
-    a.start()?;
+    a.start_run(None)?;
     let chart = a.chart.as_ref().unwrap();
     let notes: Vec<_> = chart.notes.iter().map(|n| (n.t, n.p, n.hand)).collect();
     let last = notes.last().unwrap().0;
@@ -3735,8 +3610,7 @@ fn recordings_start_pause_and_end_like_the_mods() -> Result<()> {
     let _device = crate::audio::DEVICE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let dir = std::env::temp_dir().join(format!("pulsecut-run-{}", std::process::id()));
-    fs::create_dir(&dir)?;
+    let dir = crate::online::Temporary::new();
     silent_song(
         &dir,
         96_000,
@@ -3744,27 +3618,16 @@ fn recordings_start_pause_and_end_like_the_mods() -> Result<()> {
     )?;
     let mut w = Window::new(true)?;
     w.poll();
-    let mut a = App::new(
-        dir.clone(),
-        Some(dir.join("none.saber")),
-        Some(dir.join("none.json")),
-        true,
-    )?;
-    a.prefs.board = 0;
-    a.recording_dir = dir.clone();
+    let mut a = test_app(&dir, true)?;
+    a.recording_dir = dir.0.clone();
     a.controllers = Editor::new(dir.join("local-controls.json"));
     a.controllers.draft.hands = [[0.; 7]; 2];
     a.controllers.edit(controllers::Edit::Toggle)?;
-    let deadline = Instant::now() + Duration::from_secs(12);
-    while !a.ready() {
-        a.tasks();
-        anyhow::ensure!(Instant::now() < deadline, "VR fixture failed to load");
-        thread::sleep(Duration::from_millis(10));
-    }
+    load_song(&mut a, Instant::now() + Duration::from_secs(12))?;
     // Loading the library replaces the board. Install the test board afterwards
     // so these simulated plays cannot be appended to the player's score file.
     let scores = dir.join("fixture-scores.jsonl");
-    a.board = Board::load(&a.songs, scores.clone(), &dir);
+    a.board = Board::load(scores.clone(), &dir);
     // One paused run with automatic height, then one with a fixed height.
     for paused in [true, false] {
         a.placement = (None, 1.7, paused);
@@ -3810,7 +3673,6 @@ fn recordings_start_pause_and_end_like_the_mods() -> Result<()> {
         a.act(Action::Back);
     }
     assert_eq!(fs::read_to_string(&scores)?.lines().count(), 2);
-    fs::remove_dir_all(dir)?;
     Ok(())
 }
 
@@ -3869,13 +3731,8 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
             },
         )
     };
-    let capture = |name: &str| -> Result<()> {
-        if let Some(dir) = std::env::var_os("PULSECUT_TEST_SNAPSHOTS") {
-            w.snapshot(&PathBuf::from(dir).join(format!("{name}.png")))?;
-        }
-        Ok(())
-    };
-    assert!(!a.spectating());
+    let capture = |name: &str| save_snapshot(w, name);
+    assert!(!a.prefs.mirror);
     aim(a, 0, 733., -57., false);
     assert!(a
         .feedback
@@ -3896,7 +3753,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         back(a);
     };
     mirror(a);
-    assert!(a.running && a.spectating() && a.page == Page::Library && a.query.is_empty());
+    assert!(a.running && a.prefs.mirror && a.page == Page::Library && a.query.is_empty());
     a.draw.render(
         camera::aim(V(0., 1.6, 0.), V(0., -1., 0.)),
         [-0.29, 0.29, -0.175, 0.175],
@@ -3946,7 +3803,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     aim(a, 0, 65., 208., true);
     aim(a, 1, 65., 272., true);
     assert_eq!(a.sort, 0);
-    if a.sort_data.list_count() == 0 {
+    if a.sort_data.lists.is_empty() {
         aim(a, 1, 912., 45., true);
         assert!(a.page == Page::Songs);
         back(a);
@@ -4427,7 +4284,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     assert_eq!(a.filter.len(), 1);
     back(a);
     assert!(a.query.is_empty());
-    a.show_hub(0, 0);
+    a.show_hub(0);
     assert!(a.page == Page::Library && a.prefs.board == 0);
     aim(a, 0, 2100., 114., true);
     assert!(a.page == Page::Hub && a.hub.tab == hub::REPLAYS && a.recordings.selected);
@@ -4497,9 +4354,9 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     aim(a, 1, 1065., 640., true);
     assert!(a.page == Page::Playing && a.menu_frame);
     aim(a, 0, 570., 630., false);
-    assert!(!a.menu_frame && a.spectating());
+    assert!(!a.menu_frame && a.prefs.mirror);
     back(a);
-    assert!(a.page == Page::Paused && a.menu_frame && a.spectating());
+    assert!(a.page == Page::Paused && a.menu_frame && a.prefs.mirror);
     back(a);
     assert!(a.page == Page::Paused && a.audio.is_some() && a.resume_at.is_some());
     a.resume_at = Some(Instant::now() + Duration::from_millis(650));
@@ -4522,9 +4379,9 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
     assert!(a.reset_view.is_none() && a.prefs.view == view::Calibration::default());
     assert!(a.page == Page::Paused && a.resume_at.is_none());
     aim(a, 0, 904., 567., true);
-    assert!(!a.spectating());
+    assert!(!a.prefs.mirror);
     aim(a, 1, 904., 567., true);
-    assert!(a.spectating());
+    assert!(a.prefs.mirror);
     aim(a, 1, 233., 474., true);
     assert!(a.page == Page::Library);
     // Optional live UI check against a public Standard Hard map with replays.
@@ -4541,7 +4398,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
             aim(a, 1, 922., 615., false);
-            if a.ready() && !a.loading_covers() {
+            if a.ready() && !a.covers.loading() {
                 break;
             }
             anyhow::ensure!(Instant::now() < until, "Map or cover timed out");
@@ -5076,7 +4933,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         assert!(a.page == Page::Library && a.hub.tab == hub::ACC);
     }
     mirror(a);
-    assert!(a.page == Page::Library && !a.spectating() && a.running);
+    assert!(a.page == Page::Library && !a.prefs.mirror && a.running);
     if let Some(root) = std::env::var_os("PULSECUT_TEST_LIBRARY") {
         // Scrolling through art must not replace the selected chart or audio.
         a.interactive = false;
@@ -5372,15 +5229,15 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         aim(a, 0, 1160., 49., true);
         aim(a, 1, 240., 209., false);
         a.desktop(w);
-        if a.sort_data.list_count() > 0 {
+        if !a.sort_data.lists.is_empty() {
             assert!(a.library.drawer == Some(browser::Drawer::Playlists));
             capture("song-playlists")?;
         } else {
             assert!(a.keyboard.is_some());
             capture("playlist-create")?;
         }
-        println!("{} installed playlists", a.sort_data.list_count());
-        if a.sort_data.list_count() > 6 {
+        println!("{} installed playlists", a.sort_data.lists.len());
+        if a.sort_data.lists.len() > 6 {
             aim(a, 1, 1242., 684., true);
             aim(a, 1, 1242., 684., false);
             assert!(a.library.playlist_first() > 0);
@@ -5390,7 +5247,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
             aim(a, 0, 1242., 115., false);
             assert_eq!(a.library.playlist_first(), 0);
         }
-        if a.sort_data.list_count() > 0 {
+        if !a.sort_data.lists.is_empty() {
             aim(a, 0, 215., 260., true);
             assert!(a.library.filters.native && a.library.filters.playlist == Some(0));
             let original = a.filter.clone();
@@ -5401,16 +5258,11 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
             assert!(a.library.filters.playlist == Some(0) && a.filter == original);
             aim(a, 0, 21., 42., true);
             assert_eq!(a.filter.len(), a.songs.len());
-            a.select(selected);
         } else {
             back(a);
-            a.select(selected);
         }
-        a.board = Board::load(
-            &a.songs,
-            "pulsecut-scores.jsonl".into(),
-            Path::new(replay::STORE),
-        );
+        a.select(selected);
+        a.board = Board::load("pulsecut-scores.jsonl".into(), Path::new(replay::STORE));
         let mut linked = 0;
         for s in &a.songs {
             for diff in &s.diffs {
@@ -5427,7 +5279,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(40);
         loop {
             aim(a, 1, 386., 190., false);
-            if a.hub_ready() && !a.loading_covers() {
+            if a.hub_ready() && !a.covers.loading() {
                 break;
             }
             anyhow::ensure!(Instant::now() < deadline, "Replay library timed out.");
@@ -5514,7 +5366,7 @@ fn vr_session(a: &mut App, w: &mut Window) -> Result<()> {
                 loop {
                     a.update(w, [None; 2], Pose::default(), Control::default());
                     if a.ready()
-                        && !a.loading_covers()
+                        && !a.covers.loading()
                         && a.library.pending.is_none()
                         && !a.hub.busy()
                         && !a.boards.loading_images()

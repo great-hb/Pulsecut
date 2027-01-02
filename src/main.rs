@@ -4,6 +4,7 @@ mod audio;
 mod bc7;
 mod bsor;
 mod camera;
+mod com;
 mod controllers;
 mod counters;
 mod covers;
@@ -34,7 +35,7 @@ use crate::{
 use anyhow::{bail, ensure, Result};
 use std::{
     cell::RefCell,
-    path::PathBuf,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -70,8 +71,6 @@ fn run() -> Result<()> {
     let mut watch = None;
     let mut page = None;
     let mut report = None;
-    let mut traces = None;
-    let mut trace_report = None;
     let mut scores = None;
     let mut score_report = None;
     let mut settings = false;
@@ -82,9 +81,9 @@ fn run() -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("{arg} needs a value"))
         };
         match arg.as_str() {
-            "--import-easyoffset" => return controllers::import(std::path::Path::new(&value()?)),
+            "--import-easyoffset" => return controllers::import(Path::new(&value()?)),
             "--controllers" => settings = true,
-            "--replay" => watch = Some(replay::Movie::load(std::path::Path::new(&value()?))?),
+            "--replay" => watch = Some(replay::Movie::load(Path::new(&value()?))?),
             "--boards" => {
                 page = Some(match value()?.as_str() {
                     "local" => 0,
@@ -97,41 +96,6 @@ fn run() -> Result<()> {
                 })
             }
             "--motion-report" => report = Some(PathBuf::from(value()?)),
-            "--stress-samples" => {
-                let seed = value()?.parse::<u32>()?;
-                ensure!(seed > 0, "Expected a nonzero stress seed");
-                let test = value()?;
-                let path = PathBuf::from(value()?);
-                return match test.as_str() {
-                    "collision" => game::collision_checks::generate(&path, seed),
-                    "height" => game::movement::heights(&path, seed),
-                    "saber" => game::movement::generate(&path, seed),
-                    _ => bail!("Expected collision, height or saber"),
-                };
-            }
-            "--mod-test-samples" => {
-                return game::mod_checks::generate(std::path::Path::new(&value()?))
-            }
-            "--collision-test-samples" => {
-                return game::collision_checks::generate(std::path::Path::new(&value()?), 0)
-            }
-            "--score-test-samples" => {
-                return game::score_checks::generate(std::path::Path::new(&value()?))
-            }
-            "--height-test-samples" => {
-                return game::movement::heights(std::path::Path::new(&value()?), 0)
-            }
-            "--saber-test-samples" => {
-                return game::movement::generate(std::path::Path::new(&value()?), 0)
-            }
-            "--movement-samples" => {
-                return game::trace::movement_samples(
-                    std::path::Path::new(&value()?),
-                    std::path::Path::new(&value()?),
-                );
-            }
-            "--verify-traces" => traces = Some(PathBuf::from(value()?)),
-            "--trace-report" => trace_report = Some(PathBuf::from(value()?)),
             "--verify-motion" => motion = Some(PathBuf::from(value()?)),
             "--verify-replays" => verify_files = Some(PathBuf::from(value()?)),
             "--verify-scores" => scores = Some(PathBuf::from(value()?)),
@@ -154,18 +118,8 @@ fn run() -> Result<()> {
             "--preview" => preview = Some(value()?.parse::<f32>()?),
             "--help" | "-h" => {
                 println!("Pulsecut starts in VR. Use --desktop for desktop play.");
-                println!("pulsecut --height-test-samples NEW_BINARY_FILE");
-                println!("pulsecut --stress-samples SEED collision|height|saber NEW_BINARY_FILE");
-                println!("pulsecut --saber-test-samples NEW_BINARY_FILE");
-                println!("pulsecut --score-test-samples NEW_FILE");
-                println!("pulsecut --mod-test-samples NEW_FILE");
-                println!("pulsecut --collision-test-samples NEW_FILE");
                 println!("pulsecut --verify-scores FILE_OR_DIR [--score-report NEW_FILE]");
-                println!("pulsecut --movement-samples TRACE NEW_BINARY_FILE");
                 println!("pulsecut --import-easyoffset FILE | --controllers [--vr]");
-                println!(
-                    "pulsecut --verify-traces FILE_OR_DIR [--levels DIR] [--trace-report NEW_FILE]"
-                );
                 println!("pulsecut [--vr] [--msaa 0|2|4|8] [--levels DIR] [--saber FILE] [--hsv FILE] [--replay FILE | --boards local|bl|ss|acc|hb|replays] [--check | --scan | --xr-check | --benchmark | --verify-replays FILE_OR_DIR | --verify-scores FILE_OR_DIR | --verify-motion FILE_OR_DIR [--motion-report FILE] | --snapshot FILE [--preview SECONDS]]");
                 return Ok(());
             }
@@ -174,11 +128,7 @@ fn run() -> Result<()> {
     }
     if let Some(path) = scores {
         ensure!(
-            traces.is_none()
-                && trace_report.is_none()
-                && report.is_none()
-                && motion.is_none()
-                && verify_files.is_none(),
+            report.is_none() && motion.is_none() && verify_files.is_none(),
             "Choose one verification mode"
         );
         return game::verify::run(&path, score_report.as_deref());
@@ -186,17 +136,6 @@ fn run() -> Result<()> {
     ensure!(
         score_report.is_none(),
         "--score-report requires --verify-scores"
-    );
-    if let Some(path) = traces {
-        ensure!(
-            report.is_none() && motion.is_none() && verify_files.is_none(),
-            "Choose one verification mode"
-        );
-        return game::trace::run(&path, &root, trace_report.as_deref());
-    }
-    ensure!(
-        trace_report.is_none(),
-        "--trace-report requires --verify-traces"
     );
     if let Some(path) = motion {
         return game::verify::motion(&path, &root, report.as_deref());
@@ -240,14 +179,13 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let mut headset = if vr {
-        Some(xr::Xr::new().map_err(|err| {
+        Some(xr::Xr::new().inspect_err(|err| {
             if let Ok(exe) = std::env::current_exe() {
                 let _ = std::fs::write(
                     exe.with_file_name("Pulsecut-XR.log"),
                     format!("OpenXR startup failed. {err:#}\n"),
                 );
             }
-            err
         })?)
     } else {
         None
@@ -260,7 +198,7 @@ fn run() -> Result<()> {
     if settings {
         app.open_controllers();
     }
-    let mut last = ([false; 2], false, 0, 0);
+    let mut last = ([false; 2], false, 0);
     let mut showing = false;
     let mut repeat = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(180);
@@ -270,7 +208,7 @@ fn run() -> Result<()> {
                 app.queue_movie(m)?;
             }
             if let Some(tab) = page.take() {
-                app.show_hub(tab, 0);
+                app.show_hub(tab);
             }
         }
         if let Some(xr) = &mut headset {
@@ -280,21 +218,16 @@ fn run() -> Result<()> {
             let cell = RefCell::new(&mut app);
             let running = xr.frame(
                 |runtime, hands, head, b| {
-                    let axis = |v: f32| if v.abs() > 0.65 { v.signum() as i32 } else { 0 };
-                    // The library uses continuous vertical input. Secondary menus
-                    // still use discrete steps for tabs and pages.
-                    let (x, y) = if b.x.abs() > b.y.abs() {
-                        (axis(b.x), 0)
-                    } else {
-                        (0, axis(b.y))
-                    };
-                    let step = (x, y) != (last.2, last.3) || Instant::now() >= repeat;
+                    // Sideways, the stick moves in steps that repeat while it is held.
+                    let sideways = b.x.abs() > b.y.abs().max(0.65);
+                    let x = if sideways { b.x.signum() as i32 } else { 0 };
+                    let step = x != last.2 || Instant::now() >= repeat;
                     if step {
-                        let delay = if (x, y) != (last.2, last.3) { 350 } else { 125 };
+                        let delay = if x != last.2 { 350 } else { 125 };
                         repeat = Instant::now() + Duration::from_millis(delay);
                     }
                     let ctl = Control {
-                        touch: runtime.touch_hands(),
+                        touch: runtime.touch_hands,
                         grips: b.grips,
                         grip_tracked: b.grip_tracked,
                         head_tracked: b.head_tracked,
@@ -304,10 +237,9 @@ fn run() -> Result<()> {
                         select: std::array::from_fn(|i| b.select[i] && !last.0[i]),
                         back: b.back && !last.1,
                         dx: if step { x } else { 0 },
-                        dy: if step { y } else { 0 },
                         scroll: if b.y.abs() >= b.x.abs() { b.y } else { 0. },
                     };
-                    last = (b.select, b.back, x, y);
+                    last = (b.select, b.back, x);
                     let mut game = cell.borrow_mut();
                     game.sync_device(&runtime.device);
                     game.update_frame(&w, hands, head, ctl, Some(runtime));
@@ -323,7 +255,7 @@ fn run() -> Result<()> {
             if !running {
                 break;
             }
-            let show = app.spectating();
+            let show = app.prefs.mirror;
             if show {
                 app.desktop(&w);
                 w.swap();
@@ -334,12 +266,14 @@ fn run() -> Result<()> {
             }
         } else {
             app.update(&w, [None; 2], Pose::default(), Control::default());
-            if bench {
+            if bench || snapshot.is_some() {
                 ensure!(
                     Instant::now() < deadline,
                     "waiting for chart. {}",
-                    app.status()
+                    app.error
                 );
+            }
+            if bench {
                 if !app.ready() {
                     thread::sleep(Duration::from_millis(10));
                     continue;
@@ -348,16 +282,11 @@ fn run() -> Result<()> {
                 break;
             }
             if let Some(path) = &snapshot {
-                ensure!(
-                    Instant::now() < deadline,
-                    "waiting for chart. {}",
-                    app.status()
-                );
                 if requested_movie && app.hub_ready() && !app.watching() && app.ready() {
-                    bail!("Replay could not start. {}", app.board_status())
+                    bail!("Replay could not start. {}", app.hub.status)
                 }
                 if (needs_chart && !app.ready())
-                    || preview.is_none() && app.loading_covers()
+                    || preview.is_none() && app.covers.loading()
                     || requested_board && !app.hub_ready()
                     || requested_movie && !app.watching()
                 {

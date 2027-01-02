@@ -8,7 +8,7 @@ type DecodeJob = (PathBuf, Sender<Result<Vec<u8>>>);
 // request owns its reply channel so superseded results cannot reach Play.
 pub(super) struct Decoder {
     jobs: Sender<DecodeJob>,
-    active: Option<(PathBuf, Receiver<Result<Vec<u8>>>)>,
+    pub(super) active: Option<(PathBuf, Receiver<Result<Vec<u8>>>)>,
     warm: Option<(PathBuf, Vec<u8>)>,
     hover: Option<(usize, Option<Instant>)>,
 }
@@ -41,9 +41,6 @@ impl Decoder {
         }
     }
 
-    pub(super) fn loading(&self) -> bool {
-        self.active.is_some()
-    }
     fn request(&mut self, path: &Path) {
         if self.active.as_ref().is_some_and(|(p, _)| p == path) {
             return;
@@ -179,11 +176,9 @@ impl App {
             || self.filter.is_empty()
             || self.page != Page::Library
         {
-            if !cache.clips.is_empty() || !cache.wanted.is_empty() {
-                cache.clips.clear();
-                cache.wanted.clear();
-                cache.invalidate();
-            }
+            cache.clips.clear();
+            cache.wanted.clear();
+            cache.invalidate();
             return;
         }
         if self.library.drawer == Some(browser::Drawer::Playlists)

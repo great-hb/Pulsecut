@@ -12,7 +12,7 @@ const MAX_PROFILE_BYTES: usize = 32 * 1024;
 const MAX_LIST_ITEMS: usize = 32;
 const MAX_STRING_BYTES: usize = 512;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 enum Mode {
     None,
     Format,
@@ -23,7 +23,6 @@ enum Mode {
     Directions,
 }
 
-#[derive(Clone)]
 struct Judgment {
     threshold: u32,
     text: String,
@@ -31,19 +30,16 @@ struct Judgment {
     fade: bool,
 }
 
-#[derive(Clone)]
 struct Segment {
     threshold: f32,
     text: String,
 }
 
-#[derive(Clone)]
 struct ColoredText {
     text: String,
     color: [f32; 4],
 }
 
-#[derive(Clone)]
 struct BadCut {
     text: String,
     color: [f32; 4],
@@ -127,7 +123,10 @@ impl Profile {
             false,
             legacy,
         )?;
-        let chain_link = read_colored(obj.get("chainLinkDisplay"), "chain link display")?;
+        let chain_link = obj
+            .get("chainLinkDisplay")
+            .map(|x| read_colored(x, "chain link display"))
+            .transpose()?;
         let before_segments = read_segments(
             obj.get("beforeCutAngleJudgments"),
             "before cut angle judgments",
@@ -210,14 +209,7 @@ impl Profile {
     /// Choose and format the display for a successful hit or failure.
     pub fn display(&self, hit: &Feedback) -> Display {
         let (text, color) = if hit.fault != 0 {
-            let Some(display) = self.failure(hit) else {
-                return Display {
-                    runs: Vec::new(),
-                    fixed: None,
-                    offset: V::ZERO,
-                };
-            };
-            display
+            self.failure(hit).unwrap_or_default()
         } else {
             self.success(hit)
         };
@@ -230,11 +222,11 @@ impl Profile {
 
     fn success(&self, hit: &Feedback) -> (String, [f32; 4]) {
         if hit.kind == Kind::Link {
-            let display = self.chain_link.as_ref().cloned().unwrap_or(ColoredText {
-                text: "<u>%s".to_owned(),
-                color: [1.0; 4],
-            });
-            return (format_template(&display.text, self, hit), display.color);
+            let (text, color) = self
+                .chain_link
+                .as_ref()
+                .map_or(("<u>%s", [1.0; 4]), |x| (x.text.as_str(), x.color));
+            return (format_template(text, self, hit), color);
         }
 
         if hit.kind == Kind::Chain && self.chain_head_judgments.is_empty() {
@@ -248,32 +240,23 @@ impl Profile {
         let Some((index, judgment)) = choose_judgment(judgments, hit.total) else {
             return (hit.total.to_string(), [0.8, 0.8, 0.8, 1.0]);
         };
-        let mut text = format_template(&judgment.text, self, hit);
-        match self.mode {
-            Mode::None => text = format!("{}\n{}", judgment.text, hit.total),
-            Mode::Format => {}
-            Mode::TextOnly => text = judgment.text.clone(),
-            Mode::Numeric => text = hit.total.to_string(),
-            Mode::ScoreOnTop => text = format!("{}\n{}", hit.total, judgment.text),
-            Mode::Directions => text = format!("{}\n{}", judgment.text, direction_arrow(hit)),
-        }
-        let color = if judgment.fade {
-            index
-                .checked_sub(1)
-                .and_then(|previous| judgments.get(previous))
-                .map_or(judgment.color, |previous| {
-                    let range = previous.threshold.saturating_sub(judgment.threshold);
-                    if range == 0 {
-                        judgment.color
-                    } else {
-                        let amount = (hit.total.saturating_sub(judgment.threshold) as f32
-                            / range as f32)
-                            .clamp(0.0, 1.0);
-                        fade_color(judgment.color, previous.color, amount)
-                    }
-                })
-        } else {
-            judgment.color
+        let text = match self.mode {
+            Mode::None => format!("{}\n{}", judgment.text, hit.total),
+            Mode::Format => format_template(&judgment.text, self, hit),
+            Mode::TextOnly => judgment.text.clone(),
+            Mode::Numeric => hit.total.to_string(),
+            Mode::ScoreOnTop => format!("{}\n{}", hit.total, judgment.text),
+            Mode::Directions => format!("{}\n{}", judgment.text, direction_arrow(hit)),
+        };
+        let color = match index.checked_sub(1) {
+            // The score lies between this threshold and the higher one before it.
+            Some(previous) if judgment.fade => {
+                let previous = &judgments[previous];
+                let range = previous.threshold - judgment.threshold;
+                let amount = (hit.total - judgment.threshold) as f32 / range as f32;
+                fade_color(judgment.color, previous.color, amount)
+            }
+            _ => judgment.color,
         };
         (text, color)
     }
@@ -348,12 +331,8 @@ fn format_template(template: &str, profile: &Profile, hit: &Feedback) -> String 
             'd' => direction_arrow(hit).to_owned(),
             's' => hit.total.to_string(),
             'p' => {
-                let maximum = hit.kind.max();
-                if maximum == 0 {
-                    "0".to_owned()
-                } else {
-                    (((hit.total as f32 / maximum as f32) * 100.0).round() as u32).to_string()
-                }
+                let share = hit.total as f32 / hit.kind.max() as f32;
+                ((share * 100.0).round() as u32).to_string()
             }
             'n' => "\n".to_owned(),
             _ => {
@@ -384,14 +363,9 @@ fn direction_arrow(hit: &Feedback) -> &'static str {
 }
 
 fn fade_color(from: [f32; 4], to: [f32; 4], amount: f32) -> [f32; 4] {
-    let mut color = [0.0; 4];
-    for i in 0..4 {
-        color[i] = from[i] + (to[i] - from[i]) * amount;
-    }
-    color
+    std::array::from_fn(|i| from[i] + (to[i] - from[i]) * amount)
 }
 
-#[derive(Clone, Copy)]
 struct TextStyle {
     scale: f32,
     baseline: f32,
@@ -401,9 +375,9 @@ struct TextStyle {
 
 fn rich_text_runs(value: &str, base_color: [f32; 4]) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
-    let mut sizes = vec![1.0_f32];
-    let mut colors = vec![base_color];
-    let mut scripts = vec![(1.0_f32, 0.0_f32)];
+    let mut sizes = Vec::new();
+    let mut colors = Vec::new();
+    let mut scripts = Vec::new();
     let mut underline_depth = 0_u32;
     let mut offset = 0;
     while let Some(open_rel) = value[offset..].find('<') {
@@ -414,24 +388,15 @@ fn rich_text_runs(value: &str, base_color: [f32; 4]) -> Vec<Run> {
             current_style(&sizes, &colors, &scripts, underline_depth, base_color),
         );
         let Some(close_rel) = value[open + 1..].find('>') else {
-            append_run(
-                &mut runs,
-                &value[open..],
-                current_style(&sizes, &colors, &scripts, underline_depth, base_color),
-            );
-            offset = value.len();
+            offset = open;
             break;
         };
         let close = open + 1 + close_rel;
         let tag = value[open + 1..close].trim();
         if tag.eq_ignore_ascii_case("/size") {
-            if sizes.len() > 1 {
-                sizes.pop();
-            }
+            sizes.pop();
         } else if tag.eq_ignore_ascii_case("/color") {
-            if colors.len() > 1 {
-                colors.pop();
-            }
+            colors.pop();
         } else if tag.eq_ignore_ascii_case("sup") || tag.eq_ignore_ascii_case("sub") {
             let (scale, baseline) = scripts.last().copied().unwrap_or((1.0, 0.0));
             scripts.push((
@@ -444,9 +409,7 @@ fn rich_text_runs(value: &str, base_color: [f32; 4]) -> Vec<Run> {
                     },
             ));
         } else if tag.eq_ignore_ascii_case("/sup") || tag.eq_ignore_ascii_case("/sub") {
-            if scripts.len() > 1 {
-                scripts.pop();
-            }
+            scripts.pop();
         } else if tag.eq_ignore_ascii_case("u") {
             underline_depth += 1;
         } else if tag.eq_ignore_ascii_case("/u") {
@@ -471,13 +434,11 @@ fn rich_text_runs(value: &str, base_color: [f32; 4]) -> Vec<Run> {
         }
         offset = close + 1;
     }
-    if offset < value.len() {
-        append_run(
-            &mut runs,
-            &value[offset..],
-            current_style(&sizes, &colors, &scripts, underline_depth, base_color),
-        );
-    }
+    append_run(
+        &mut runs,
+        &value[offset..],
+        current_style(&sizes, &colors, &scripts, underline_depth, base_color),
+    );
     runs
 }
 
@@ -592,7 +553,6 @@ fn read_judgments(
     allow_first_fade: bool,
 ) -> Result<Vec<Judgment>> {
     let source = array_or_empty(value, name)?;
-    validate_list_len(source.len(), name)?;
     if required && source.is_empty() {
         bail!("{name} is empty");
     }
@@ -601,7 +561,7 @@ fn read_judgments(
         let obj = item
             .as_object()
             .with_context(|| format!("{name} entry is invalid"))?;
-        let threshold = optional_integer(obj.get("threshold"), 0, name)?;
+        let threshold = optional_integer(obj.get("threshold"), name)?;
         if threshold > u16::MAX as u64 {
             bail!("{name} contains an out-of-range threshold");
         }
@@ -616,7 +576,9 @@ fn read_judgments(
         });
     }
     values.sort_by(|a, b| b.threshold.cmp(&a.threshold));
-    validate_unique_thresholds(values.iter().map(|x| x.threshold as f32), name)?;
+    if values.windows(2).any(|x| x[0].threshold == x[1].threshold) {
+        bail!("{name} contains duplicate thresholds");
+    }
     if !allow_first_fade && values.first().is_some_and(|x| x.fade) {
         bail!("the first {name} entry cannot fade");
     }
@@ -629,7 +591,6 @@ fn read_segments(
     float_thresholds: bool,
 ) -> Result<Vec<Segment>> {
     let source = array_or_empty(value, name)?;
-    validate_list_len(source.len(), name)?;
     let mut values = Vec::with_capacity(source.len());
     for item in source {
         let obj = item
@@ -653,51 +614,39 @@ fn read_segments(
         });
     }
     values.sort_by(|a, b| b.threshold.total_cmp(&a.threshold));
-    validate_unique_thresholds(values.iter().map(|x| x.threshold), name)?;
+    if values.windows(2).any(|x| x[0].threshold == x[1].threshold) {
+        bail!("{name} contains duplicate thresholds");
+    }
     Ok(values)
 }
 
-fn read_colored(value: Option<&Value>, name: &str) -> Result<Option<ColoredText>> {
-    let Some(value) = value else { return Ok(None) };
+fn read_colored(value: &Value, name: &str) -> Result<ColoredText> {
     let obj = value
         .as_object()
         .with_context(|| format!("{name} entry is invalid"))?;
-    Ok(Some(ColoredText {
+    Ok(ColoredText {
         text: optional_text(obj.get("text"), name)?,
         color: read_color(obj.get("color"))?,
-    }))
+    })
 }
 
 fn read_colored_list(value: Option<&Value>, name: &str) -> Result<Vec<ColoredText>> {
-    let source = array_or_empty(value, name)?;
-    validate_list_len(source.len(), name)?;
-    source
+    array_or_empty(value, name)?
         .iter()
-        .map(|item| {
-            let obj = item
-                .as_object()
-                .with_context(|| format!("{name} entry is invalid"))?;
-            Ok(ColoredText {
-                text: optional_text(obj.get("text"), name)?,
-                color: read_color(obj.get("color"))?,
-            })
-        })
+        .map(|item| read_colored(item, name))
         .collect()
 }
 
 fn read_bad_cuts(value: Option<&Value>) -> Result<Vec<BadCut>> {
-    let source = array_or_empty(value, "bad cut displays")?;
-    validate_list_len(source.len(), "bad cut displays")?;
-    source
+    array_or_empty(value, "bad cut displays")?
         .iter()
         .map(|item| {
             let obj = item
                 .as_object()
                 .context("bad cut display entry is invalid")?;
             let kind = match obj.get("type") {
-                None => 0,
-                Some(Value::Number(_)) => {
-                    let number = optional_integer(obj.get("type"), 0, "bad cut display type")?;
+                None | Some(Value::Number(_)) => {
+                    let number = optional_integer(obj.get("type"), "bad cut display type")?;
                     u8::try_from(number).unwrap_or(u8::MAX)
                 }
                 Some(Value::String(name)) => {
@@ -723,51 +672,26 @@ fn read_bad_cuts(value: Option<&Value>) -> Result<Vec<BadCut>> {
 
 fn read_vector(value: Option<&Value>, name: &str) -> Result<Option<V>> {
     let Some(value) = value else { return Ok(None) };
-    let components = if let Some(array) = value.as_array() {
-        if array.len() < 3 {
-            bail!("{name} must have three components");
-        }
-        [
-            number_or_zero(array.first()),
-            number_or_zero(array.get(1)),
-            number_or_zero(array.get(2)),
-        ]
-    } else if let Some(obj) = value.as_object() {
-        [
-            number_or_zero(obj.get("x").or_else(|| obj.get("X"))),
-            number_or_zero(obj.get("y").or_else(|| obj.get("Y"))),
-            number_or_zero(obj.get("z").or_else(|| obj.get("Z"))),
-        ]
-    } else {
-        bail!("{name} must be a vector");
-    };
-    Ok(Some(V(components[0], components[1], components[2])))
+    match value {
+        Value::Array(list) if list.len() < 3 => bail!("{name} must have three components"),
+        Value::Array(_) | Value::Object(_) => {}
+        _ => bail!("{name} must be a vector"),
+    }
+    let [x, y, z] = read_numbers(value, [["x", "X"], ["y", "Y"], ["z", "Z"]], 0.0);
+    Ok(Some(V(x, y, z)))
 }
 
 fn read_color(value: Option<&Value>) -> Result<[f32; 4]> {
     let Some(value) = value else {
         return Ok([1.0; 4]);
     };
-    let channels = if let Some(array) = value.as_array() {
-        if array.len() < 4 {
-            bail!("color must have at least four channels");
-        }
-        [
-            number_or_one(array.first()),
-            number_or_one(array.get(1)),
-            number_or_one(array.get(2)),
-            number_or_one(array.get(3)),
-        ]
-    } else if let Some(obj) = value.as_object() {
-        [
-            number_or_one(obj.get("r").or_else(|| obj.get("R"))),
-            number_or_one(obj.get("g").or_else(|| obj.get("G"))),
-            number_or_one(obj.get("b").or_else(|| obj.get("B"))),
-            number_or_one(obj.get("a").or_else(|| obj.get("A"))),
-        ]
-    } else {
-        bail!("color must be an array or object");
-    };
+    match value {
+        Value::Array(list) if list.len() < 4 => bail!("color must have at least four channels"),
+        Value::Array(_) | Value::Object(_) => {}
+        _ => bail!("color must be an array or object"),
+    }
+    let names = [["r", "R"], ["g", "G"], ["b", "B"], ["a", "A"]];
+    let channels = read_numbers(value, names, 1.0);
     Ok(channels.map(|c| c.clamp(0.0, 1.0)))
 }
 
@@ -778,11 +702,7 @@ fn parse_hex_color(value: &str) -> Option<[f32; 4]> {
     }
     let expanded;
     let hex = match hex.len() {
-        3 => {
-            expanded = hex.chars().flat_map(|c| [c, c]).collect::<String>();
-            expanded.as_str()
-        }
-        4 => {
+        3 | 4 => {
             expanded = hex.chars().flat_map(|c| [c, c]).collect::<String>();
             expanded.as_str()
         }
@@ -799,31 +719,16 @@ fn parse_hex_color(value: &str) -> Option<[f32; 4]> {
 }
 
 fn array_or_empty<'a>(value: Option<&'a Value>, name: &str) -> Result<&'a [Value]> {
-    match value {
-        None | Some(Value::Null) => Ok(&[]),
+    let list = match value {
+        None | Some(Value::Null) => return Ok(&[]),
         Some(value) => value
             .as_array()
-            .map(Vec::as_slice)
-            .with_context(|| format!("{name} must be a list")),
-    }
-}
-
-fn validate_list_len(len: usize, name: &str) -> Result<()> {
-    if len > MAX_LIST_ITEMS {
+            .with_context(|| format!("{name} must be a list"))?,
+    };
+    if list.len() > MAX_LIST_ITEMS {
         bail!("{name} contains more than {MAX_LIST_ITEMS} entries");
     }
-    Ok(())
-}
-
-fn validate_unique_thresholds(values: impl Iterator<Item = f32>, name: &str) -> Result<()> {
-    let mut seen = Vec::new();
-    for value in values {
-        if seen.iter().any(|previous: &f32| *previous == value) {
-            bail!("{name} contains duplicate thresholds");
-        }
-        seen.push(value);
-    }
-    Ok(())
+    Ok(list)
 }
 
 fn optional_text(value: Option<&Value>, name: &str) -> Result<String> {
@@ -857,42 +762,34 @@ fn read_optional_integer(
     Ok(fallback)
 }
 
-fn optional_integer(value: Option<&Value>, fallback: u64, name: &str) -> Result<u64> {
+fn optional_integer(value: Option<&Value>, name: &str) -> Result<u64> {
     match value {
-        None => Ok(fallback),
+        None => Ok(0),
         Some(value) => value
             .as_u64()
             .with_context(|| format!("{name} must be a non-negative integer")),
     }
 }
 
-fn number_or_zero(value: Option<&Value>) -> f32 {
-    value
-        .and_then(Value::as_f64)
-        .map(|x| x as f32)
-        .filter(|x| x.is_finite())
-        .unwrap_or(0.0)
-}
-
-fn number_or_one(value: Option<&Value>) -> f32 {
-    value
-        .and_then(Value::as_f64)
-        .map(|x| x as f32)
-        .filter(|x| x.is_finite())
-        .unwrap_or(1.0)
+/// The numbers of a list, or those of an object under either spelling of their names.
+fn read_numbers<const N: usize>(value: &Value, names: [[&str; 2]; N], fallback: f32) -> [f32; N] {
+    std::array::from_fn(|i| {
+        let [lower, upper] = names[i];
+        value
+            .get(i)
+            .or_else(|| value.get(lower))
+            .or_else(|| value.get(upper))
+            .and_then(Value::as_f64)
+            .map(|x| x as f32)
+            .filter(|x| x.is_finite())
+            .unwrap_or(fallback)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::game::Feedback;
-    use std::{
-        fs,
-        path::PathBuf,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-
-    static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 
     fn feedback(fault: u8) -> Feedback {
         Feedback {
@@ -917,13 +814,7 @@ mod tests {
     }
 
     fn load_json(text: &str) -> Profile {
-        let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-        let path: PathBuf =
-            std::env::temp_dir().join(format!("hsv-profile-{}-{id}.json", std::process::id()));
-        fs::write(&path, text).unwrap();
-        let result = Profile::load(&path);
-        let _ = fs::remove_file(&path);
-        result.unwrap()
+        Profile::from_bytes(text.as_bytes()).unwrap()
     }
 
     #[test]
@@ -1004,19 +895,9 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_versions_and_oversized_text() {
-        let path = std::env::temp_dir().join(format!("hsv-invalid-{}.json", std::process::id()));
-        fs::write(
-            &path,
-            r#"{"majorVersion":3,"minorVersion":8,"judgments":[{}]}"#,
-        )
-        .unwrap();
-        assert!(Profile::load(&path).is_err());
-        fs::write(
-            &path,
-            format!(r#"{{"judgments":[{{"text":"{}"}}]}}"#, "x".repeat(513)),
-        )
-        .unwrap();
-        assert!(Profile::load(&path).is_err());
-        let _ = fs::remove_file(path);
+        let version = r#"{"majorVersion":3,"minorVersion":8,"judgments":[{}]}"#;
+        assert!(Profile::from_bytes(version.as_bytes()).is_err());
+        let text = format!(r#"{{"judgments":[{{"text":"{}"}}]}}"#, "x".repeat(513));
+        assert!(Profile::from_bytes(text.as_bytes()).is_err());
     }
 }

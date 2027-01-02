@@ -23,13 +23,9 @@ pub struct Model {
     pub trail: Option<(f32, f32)>,
 }
 
-fn is_whacker(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("whacker"))
-}
-fn open(path: &Path) -> Result<Opened> {
+fn open(path: &Path, whacker: bool) -> Result<Opened> {
     let mut data = fs::read(path)?;
-    if is_whacker(path) {
+    if whacker {
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))?;
         let mut entry = |name: &str, limit: u64| -> Result<Vec<u8>> {
             let mut out = Vec::new();
@@ -62,7 +58,6 @@ fn half(bits: u16) -> f64 {
         -value
     }
 }
-/// The corners of every triangle in a mesh.
 fn corners(mesh: &Field, bundle: &Opened) -> Result<Vec<Point>> {
     let vertices = &mesh["m_VertexData"];
     let (count, indices) = (
@@ -103,10 +98,11 @@ fn corners(mesh: &Field, bundle: &Opened) -> Result<Vec<Point>> {
             *stride = offset.saturating_add(width * dimension).max(*stride);
         }
     }
-    let mut stride = strides[&stream];
-    if strides.len() == 1 && raw.len() % count == 0 {
-        stride = raw.len() / count;
-    }
+    let stride = if strides.len() == 1 && raw.len().is_multiple_of(count) {
+        raw.len() / count
+    } else {
+        strides[&stream]
+    };
     let before = strides.iter().filter(|(&s, _)| s < stream);
     let start = offset
         + before
@@ -159,8 +155,8 @@ fn transform(p: Point, t: &Field) -> Point {
 fn material(object: &Field) -> Option<Material> {
     let saved = &object["m_SavedProperties"];
     let find = |group: &str, name: &str| {
-        let mut pairs = saved[group].list().iter().rev();
-        let pair = pairs.find(|p| p["first"].text() == name);
+        let pairs = saved[group].list();
+        let pair = pairs.iter().rfind(|p| p["first"].text() == name);
         pair.map(|p| &p["second"])
     };
     let scalar = |name| find("m_Floats", name).map_or(0., Field::real) as f32;
@@ -189,7 +185,10 @@ fn depth(transforms: &HashMap<i64, Field>, mut key: i64) -> Option<f64> {
 }
 
 pub fn load(path: &Path) -> Result<Model> {
-    let bundle = open(path)?;
+    let whacker = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("whacker"));
+    let bundle = open(path, whacker)?;
     let asset = &bundle.asset;
     let mut meshes = HashMap::new();
     let mut transforms = HashMap::new();
@@ -251,7 +250,7 @@ pub fn load(path: &Path) -> Result<Model> {
 
     let mut sabers = [vec![], vec![]];
     let mut counts = [0; 2];
-    let mirror = is_whacker(path) && !names.values().any(|n| n == "rightsaber");
+    let mirror = whacker && !names.values().any(|n| n == "rightsaber");
     for (object, mesh) in filters {
         let (Some(mesh), Some(&place)) = (meshes.get(&mesh), by_object.get(&object)) else {
             continue;
@@ -287,7 +286,7 @@ pub fn load(path: &Path) -> Result<Model> {
         }
 
         let hand = labels[side].contains("right") as usize;
-        let used = slots.get(&object).map_or(&[][..], |s| s);
+        let used = slots.get(&object).map_or(&[][..], Vec::as_slice);
         let parts = mesh["m_SubMeshes"].list();
         let ranges: Vec<_> = if used.len() > 1 && parts.len() == used.len() {
             let range = |p: &Field| {

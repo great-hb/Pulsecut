@@ -7,6 +7,7 @@ use crate::math::V;
 use anyhow::{ensure, Context, Result};
 pub(crate) use noodle::ArcMotion;
 use noodle::{Animation, Lane, WallMotion};
+pub(crate) use rotation::euler_zxy;
 use serde_json::Value as J;
 use std::{
     fs,
@@ -51,10 +52,8 @@ fn read(path: &Path) -> Result<J> {
         }
         _ => String::from_utf8(raw)?,
     };
-    Ok(
-        serde_json::from_str(txt.trim_start_matches('\u{feff}').trim_end_matches('\0'))
-            .with_context(|| path.display().to_string())?,
-    )
+    serde_json::from_str(txt.trim_start_matches('\u{feff}').trim_end_matches('\0'))
+        .with_context(|| path.display().to_string())
 }
 fn child(dir: &Path, file: &str) -> Result<PathBuf> {
     ensure!(
@@ -112,13 +111,12 @@ impl Song {
             .zip(self.diffs.get(index))
             .is_some_and(|(id, diff)| crate::ost::needs_newer(id, &diff.label))
     }
+    pub(crate) fn folder_name(&self) -> Option<&str> {
+        self.audio.parent()?.file_name()?.to_str()
+    }
     /// The level ID of a built-in song, which is also its folder name.
     pub(crate) fn built_in_id(&self) -> Option<&str> {
-        self.audio
-            .parent()
-            .filter(|_| self.built_in)?
-            .file_name()?
-            .to_str()
+        self.built_in.then_some(self)?.folder_name()
     }
 }
 // ScoreSaber credits the whole level, with all mappers before the lighters.
@@ -179,12 +177,11 @@ pub fn song(dir: &Path) -> Result<Song> {
             }
         };
         let custom = get(d, "_customData|customData");
-        let noodle = list(get(custom, "_requirements|requirements"))
+        let required = list(get(custom, "_requirements|requirements"));
+        let noodle = required
             .iter()
-            .any(|r| {
-                r.as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("Noodle Extensions"))
-            });
+            .filter_map(J::as_str)
+            .any(|s| s.eq_ignore_ascii_case("Noodle Extensions"));
         let environments = list(get(&info, "_environmentNames|environmentNames"));
         let indexed = get(d, "_environmentNameIdx|environmentNameIdx")
             .as_u64()
@@ -221,7 +218,7 @@ pub fn song(dir: &Path) -> Result<Song> {
             file,
             speed,
             offset: n(d, "_noteJumpStartBeatOffset|noteJumpStartBeatOffset"),
-            tags: list(get(custom, "_requirements|requirements"))
+            tags: required
                 .iter()
                 .chain(list(get(custom, "_suggestions|suggestions")))
                 .filter_map(J::as_str)
@@ -317,10 +314,8 @@ impl Tempo {
                     .filter(|e| n(e, "_type") == 100.),
             ) {
                 let bpm = n(e, "m|_BPM|_bpm|_floatValue");
-                let spb = 60. / bpm;
-                let beat = n(e, "b|_time");
-                if bpm > 0. && spb.is_finite() && beat.is_finite() {
-                    changes.push((beat, bpm));
+                if bpm > 0. && (60. / bpm).is_finite() {
+                    changes.push((n(e, "b|_time"), bpm));
                 }
             }
             changes.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -349,10 +344,6 @@ fn beat_seconds(t: f32, b: f32, start: f32, bpm: f32) -> f32 {
     // Round once at the song clock. A rounded seconds-per-beat reciprocal
     // moves a fast note enough to cross a center-score boundary.
     (t as f64 + (b as f64 - start as f64) / bpm as f64 * 60.) as f32
-}
-#[cfg(test)]
-fn half_jump(speed: f32, offset: f32, bpm: f32) -> f32 {
-    base_jump(speed, offset, bpm) as f32
 }
 pub(crate) fn base_jump(speed: f32, offset: f32, bpm: f32) -> f64 {
     let step = 60. / bpm;
@@ -621,13 +612,10 @@ pub struct Wall {
     bottom: f32,
     rise: f32,
     limits: [bool; 2],
-    spawn_ahead: f32,
+    pub(crate) spawn_ahead: f32,
 }
 
 impl Wall {
-    pub(crate) fn spawn_ahead(&self) -> f32 {
-        self.spawn_ahead
-    }
     // Obstacles keep the jump offset of their spawn frame. The bottom cannot
     // drop below 0.1 m and the top is cut off at 3.1 m. Noodle walls skip
     // the lower limit, and a custom height also skips the upper one.
@@ -827,7 +815,7 @@ pub struct NoteArc {
     pub live: bool,
     // Height each end rises from and settles at, before the player height.
     rise: [(f32, f32); 2],
-    lift: f32,
+    pub lift: f32,
     // Speed and half jump that a map gives this arc.
     jump: Option<(f32, f32)>,
     anim: Option<Box<Animation>>,
@@ -972,9 +960,6 @@ impl Chart {
     }
     /// The speed at a time when only the changes up to `known` were read.
     pub(crate) fn speed_known(&self, time: f32, known: f32) -> f32 {
-        if self.changes.is_empty() {
-            return self.speed;
-        }
         let end = self.changes.partition_point(|e| e.time <= known);
         if end == 0 {
             return self.speed;
@@ -1066,9 +1051,6 @@ impl Chart {
             jump,
             plane,
         ))
-    }
-    pub fn arc_lift(&self, arc: &NoteArc) -> f32 {
-        arc.lift
     }
     /// How far each end is moved by a note that skips its rise, and how high
     /// it still has to rise once its jump begins. A map moves an arc on its
@@ -1216,7 +1198,7 @@ pub(crate) fn spawn_height(heights: &[(f32, f32)], time: f32) -> Option<f32> {
 // overhead obstacles must not pull the next notes toward the floor.
 pub struct HeightTracker {
     height: f32,
-    weight: f32,
+    pub weight: f32,
     spawns: Vec<(f32, usize)>,
     next: usize,
     wall_spawns: Vec<(f32, usize)>,
@@ -1237,21 +1219,8 @@ impl HeightTracker {
         }
     }
 
-    pub fn momentum(&self) -> f32 {
-        self.weight
-    }
     pub fn current_height(&self) -> f32 {
         self.height
-    }
-    // The first saber callback can follow one detector update at song time
-    // zero. From rest, change = 4 * gain * (eye_error * dt)^2 with the
-    // sign of eye_error. Recover just the initial momentum before any cuts.
-    pub fn restore_startup(&mut self, first_height: f32) {
-        let change = first_height - self.height;
-        self.weight = Self::DECAY
-            * change.signum()
-            * (change.abs() * Self::gain(change) / Self::RESPONSE).sqrt();
-        self.height = first_height;
     }
     pub fn new(c: &Chart, height: f32) -> Self {
         let mut spawns: Vec<_> = c
@@ -1311,8 +1280,7 @@ impl HeightTracker {
             return;
         }
         let delta = eye_y + 0.1 - self.height;
-        let dt = dt.clamp(0., 0.3);
-        let dt = dt as f64;
+        let dt = dt.clamp(0., 0.3) as f64;
         self.weight = (self.weight as f64 + delta as f64 * dt * Self::gain(delta) as f64) as f32;
         let blend = (dt * self.weight.abs() as f64 * Self::RESPONSE as f64
             / (1. + 0.1f32 as f64 * t as f64)) as f32;
@@ -1494,7 +1462,6 @@ fn unplayable(m: &J, diff: &Diff) -> &'static str {
 pub fn load(song: &Song, index: usize) -> Result<Chart> {
     load_for(song, index, lanes::Rules::of(song.version(index, false)))
 }
-/// Loads a chart with the rules the player chose.
 pub(crate) fn load_for(song: &Song, index: usize, rules: lanes::Rules) -> Result<Chart> {
     load_timed(song, index, 1., rules)
 }
@@ -1527,6 +1494,7 @@ pub(crate) fn load_timed(
             point.2 = (point.2 as f64 / scale) as f32;
         }
     }
+    let song_bpm = (song.bpm as f64 / scale) as f32;
     let changes = speed_events(&m, &tempo);
     let slowest = minimum_speed(&changes, diff.speed);
     let stored_walls = m["obstaclesData"].is_array();
@@ -1550,7 +1518,7 @@ pub(crate) fn load_timed(
         let custom_jump = !get(c,"noteJumpMovementSpeed|_noteJumpMovementSpeed|noteJumpStartBeatOffset|_noteJumpStartBeatOffset").is_null();
         let variable_jump = !changes.is_empty() && !custom_jump;
         let bpm = if variable_jump {
-            (song.bpm as f64 / scale) as f32
+            song_bpm
         } else {
             tempo.bpm_at(beat)
         };
@@ -1607,7 +1575,7 @@ pub(crate) fn load_timed(
         (cd, "fakeBombNotes", true, true),
     ] {
         // Some editors leave a full legacy copy alongside the modern arrays.
-        if key == "_notes" && (m["colorNotes"].is_array() || m["bombNotes"].is_array()) {
+        if key == "_notes" && !old {
             continue;
         }
         for o in list(&src[key]) {
@@ -1998,7 +1966,16 @@ pub(crate) fn load_timed(
         } else if end > start {
             // An arc can start or end in empty space. Each end supplies
             // its fixed swing component independently.
-            let v4 = m["arcsData"].is_array();
+            let [cut, head_length, tail_length, anchor] = if m["arcsData"].is_array() {
+                ["d", "m", "tm", "a"]
+            } else {
+                [
+                    "tc|_tailCutDirection",
+                    "mu|_headControlPointLengthMultiplier",
+                    "tmu|_tailControlPointLengthMultiplier",
+                    "m|_sliderMidAnchorMode|_midAnchorMode",
+                ]
+            };
             let meta = data(&m, o, "arcsData", "ai");
             let dir = |value: &J, index: Option<usize>| {
                 value
@@ -2007,40 +1984,10 @@ pub(crate) fn load_timed(
                     .unwrap_or_else(|| index.map_or(8, |i| notes[i].direction))
             };
             let hd = dir(get(head, "d|_headCutDirection"), first);
-            let td = dir(
-                get(tail, if v4 { "d" } else { "tc|_tailCutDirection" }),
-                last,
-            );
-            let mu = num(
-                get(
-                    meta,
-                    if v4 {
-                        "m"
-                    } else {
-                        "mu|_headControlPointLengthMultiplier"
-                    },
-                ),
-                1.,
-            );
-            let tm = num(
-                get(
-                    meta,
-                    if v4 {
-                        "tm"
-                    } else {
-                        "tmu|_tailControlPointLengthMultiplier"
-                    },
-                ),
-                1.,
-            );
-            let bend = n(
-                meta,
-                if v4 {
-                    "a"
-                } else {
-                    "m|_sliderMidAnchorMode|_midAnchorMode"
-                },
-            ) as i32;
+            let td = dir(get(tail, cut), last);
+            let mu = num(get(meta, head_length), 1.);
+            let tm = num(get(meta, tail_length), 1.);
+            let bend = n(meta, anchor) as i32;
             // The end of a chain holds an arc like a note does.
             let held = first.is_some()
                 || sliders.iter().any(|s| {
@@ -2111,13 +2058,7 @@ pub(crate) fn load_timed(
     let mut max_score = 0;
     for (_, most) in points {
         count += 1;
-        max_score += most as u64
-            * match count {
-                1 => 1,
-                2..=5 => 2,
-                6..=13 => 4,
-                _ => 8,
-            };
+        max_score += u64::from(most) * crate::game::best_multiplier(count);
     }
     if notes.is_empty() && walls.is_empty() {
         anyhow::bail!(unplayable(&m, diff));
@@ -2175,11 +2116,9 @@ pub(crate) fn load_timed(
         bounds: (first <= last).then_some((first, last)),
         density,
         graph,
-        wall_half: base_jump(diff.speed, diff.offset, (song.bpm as f64 / scale) as f32),
-        offset_halves: [-0.5, -0.25, 0., 0.25, 0.5].map(|extra| {
-            let bpm = (song.bpm as f64 / scale) as f32;
-            base_jump(diff.speed, diff.offset + extra, bpm)
-        }),
+        wall_half: base_jump(diff.speed, diff.offset, song_bpm),
+        offset_halves: [-0.5, -0.25, 0., 0.25, 0.5]
+            .map(|extra| base_jump(diff.speed, diff.offset + extra, song_bpm)),
         fixed_half: None,
         tempo,
         fake_tail: notes
@@ -2215,35 +2154,23 @@ pub(crate) fn load_timed(
 mod tests {
     use super::mirror::flip;
     use super::*;
-    use std::{
-        sync::atomic::{AtomicU64, Ordering},
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use crate::online::Temporary;
 
-    fn fixture(files: &[(&str, &str)]) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "beat-saber-map-{}-{id}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
+    fn fixture(files: &[(&str, &str)]) -> Temporary {
+        let dir = Temporary::new();
         for (name, contents) in files {
             fs::write(dir.join(name), contents).unwrap();
         }
         dir
     }
-    fn remove_fixture(dir: &Path) {
-        let _ = fs::remove_dir_all(dir);
-    }
     fn v2_info(file: &str) -> String {
         format!(
             r#"{{"_beatsPerMinute":120,"_songName":"Fixture","_songFilename":"song.ogg","_difficultyBeatmapSets":[{{"_beatmapCharacteristicName":"Standard","_difficultyBeatmaps":[{{"_difficulty":"Expert","_beatmapFilename":"{file}","_noteJumpMovementSpeed":1,"_noteJumpStartBeatOffset":0}}]}}]}}"#
         )
+    }
+    fn chart(body: &str) -> Chart {
+        let dir = fixture(&[("Info.dat", &v2_info("Expert.dat")), ("Expert.dat", body)]);
+        load(&song(&dir).unwrap(), 0).unwrap()
     }
 
     #[test]
@@ -2304,8 +2231,7 @@ mod tests {
         ]);
         let song = song(&dir).unwrap();
         let right = load(&song, 0).unwrap();
-        let left = load_for(&song, 0, lanes::Rules::default().handed(true)).unwrap();
-        remove_fixture(&dir);
+        let left = load_for(&song, 0, lanes::Rules::of(lanes::BASE).handed(true)).unwrap();
         assert_eq!((right.idle_hand(), left.idle_hand()), (Some(0), Some(1)));
         assert_eq!((left.count, left.max_score), (right.count, right.max_score));
         let near = |a: V, b: V| assert!((a - b).len() < 0.0001, "{a:?} {b:?}");
@@ -2368,7 +2294,7 @@ mod tests {
         ]);
         let song = song(&dir).unwrap();
         for left in [false, true] {
-            let chart = load_for(&song, 0, lanes::Rules::default().handed(left)).unwrap();
+            let chart = load_for(&song, 0, lanes::Rules::of(lanes::BASE).handed(left)).unwrap();
             // The last pair keeps the mirrored tilt, as it does in the game.
             for (at, want) in [(0, 45.), (1, if left { -45. } else { 45. })] {
                 let dot = chart.notes.iter().filter(|n| n.any).nth(at).unwrap();
@@ -2382,7 +2308,6 @@ mod tests {
                 );
             }
         }
-        remove_fixture(&dir);
     }
     #[test]
     fn left_handed_mod_charts_match_the_mods() {
@@ -2407,8 +2332,7 @@ mod tests {
         ]);
         let song = song(&dir).unwrap();
         let right = load(&song, 0).unwrap();
-        let left = load_for(&song, 0, lanes::Rules::default().handed(true)).unwrap();
-        remove_fixture(&dir);
+        let left = load_for(&song, 0, lanes::Rules::of(lanes::BASE).handed(true)).unwrap();
         // The right-hand note of a crossed pair in one row goes over the other.
         for chart in [&right, &left] {
             assert_eq!(
@@ -2435,15 +2359,9 @@ mod tests {
 
     #[test]
     fn practice_tempo_and_skip_windows_follow_objects() {
-        let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
-            (
-                "Expert.dat",
-                r#"{"bpmEvents":[{"b":16,"m":60}],"colorNotes":[{"b":20,"x":0,"y":1,"c":0},{"b":21,"x":1,"y":1,"c":1}],"bombNotes":[{"b":23,"x":2,"y":1}]}"#,
-            ),
-        ]);
-        let c = load(&song(&dir).unwrap(), 0).unwrap();
-        remove_fixture(&dir);
+        let c = chart(
+            r#"{"bpmEvents":[{"b":16,"m":60}],"colorNotes":[{"b":20,"x":0,"y":1,"c":0},{"b":21,"x":1,"y":1,"c":1}],"bombNotes":[{"b":23,"x":2,"y":1}]}"#,
+        );
         assert_eq!(c.beat_info(20), (12., 60.));
         assert_eq!(c.beat_limit(12.5), 20);
         let both = [true, true];
@@ -2497,7 +2415,6 @@ mod tests {
         )
         .unwrap();
         let modern = song(&dir).unwrap();
-        remove_fixture(&dir);
         assert_eq!(modern.subtitle, "Live");
         assert_eq!(modern.level_authors, "A, B & L");
         assert_eq!(modern.all_mappers, "A,B");
@@ -2546,7 +2463,6 @@ mod tests {
             ),
         ]);
         let mut chart = load(&song(&dir).unwrap(), 0).unwrap();
-        remove_fixture(&dir);
         assert_eq!((chart.arcs[0].head, chart.arcs[0].tail), (Some(0), Some(1)));
         chart.place(Some(0.6), |_| 1.7);
         for (n, expected) in chart.notes.iter().zip([0.808333, 1.333333, 1.595833]) {
@@ -2589,7 +2505,6 @@ mod tests {
             "named curve should offset the note halfway at hit time: {}",
             sample.p.0
         );
-        remove_fixture(&dir);
     }
 
     #[test]
@@ -2601,7 +2516,6 @@ mod tests {
                 ("Lights.dat", lights),
             ]);
             let error = load(&song(&dir).unwrap(), 0).err().unwrap().to_string();
-            remove_fixture(&dir);
             assert!(error.starts_with(expected), "{map} gave {error}");
         };
         let v2 = v2_info("Expert.dat");
@@ -2638,63 +2552,42 @@ mod tests {
 
     #[test]
     fn legacy_editor_grid_does_not_retime_gameplay() {
-        let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
-            (
-                "Expert.dat",
-                r#"{
+        let chart = chart(
+            r#"{
                 "_version":"2.2.0",
                 "_customData":{"_BPMChanges":[{"_time":4,"_BPM":60}]},
                 "_notes":[{"_time":12,"_lineIndex":1,"_lineLayer":0,"_type":0,"_cutDirection":1}],
                 "_obstacles":[{"_time":8,"_duration":2,"_lineIndex":0,"_width":1,"_type":0}]
             }"#,
-            ),
-        ]);
-        let chart = load(&song(&dir).unwrap(), 0).unwrap();
-        remove_fixture(&dir);
+        );
         assert_eq!(chart.notes[0].t, 6.);
         assert_eq!((chart.walls[0].t, chart.walls[0].end), (4., 5.));
     }
 
     #[test]
     fn v3_bpm_events_drive_note_seconds_and_local_jump_duration() {
-        let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
-            (
-                "Expert.dat",
-                r#"{
+        let chart = chart(
+            r#"{
               "version":"3.3.0","bpmEvents":[{"b":4,"m":60}],
               "colorNotes":[{"b":0,"x":0,"y":0,"c":0,"d":1},{"b":4,"x":1,"y":0,"c":0,"d":1},{"b":8,"x":2,"y":0,"c":0,"d":1}],
               "bombNotes":[],"obstacles":[],"sliders":[],"burstSliders":[]
             }"#,
-            ),
-        ]);
-        let song = song(&dir).unwrap();
-        let chart = load(&song, 0).unwrap();
+        );
         assert!((chart.notes[0].t - 0.).abs() < 0.001);
         assert!((chart.notes[1].t - 2.).abs() < 0.001);
         assert!((chart.notes[2].t - 6.).abs() < 0.001);
         assert!((chart.notes[0].half - 2.).abs() < 0.001);
         assert!((chart.notes[1].half - 4.).abs() < 0.001);
         assert!((chart.peak_nps(10.) - 0.3).abs() < 0.001);
-        remove_fixture(&dir);
     }
 
     #[test]
     fn jump_duration_cap_and_spawn_geometry_cover_exact_boundaries() {
-        assert!((half_jump(8.999, 0., 120.) - 2.).abs() < 1e-6);
-        assert!((half_jump(9., 0., 120.) - 1.).abs() < 1e-6);
-        assert!((half_jump(1., -3.75, 120.) - 0.125).abs() < 1e-6);
+        assert!((base_jump(8.999, 0., 120.) - 2.).abs() < 1e-6);
+        assert!((base_jump(9., 0., 120.) - 1.).abs() < 1e-6);
+        assert!((base_jump(1., -3.75, 120.) - 0.125).abs() < 1e-6);
 
-        let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
-            (
-                "Expert.dat",
-                r#"{"colorNotes":[{"b":4,"x":2,"y":0,"c":0,"d":1}]}"#,
-            ),
-        ]);
-        let chart = load(&song(&dir).unwrap(), 0).unwrap();
-        remove_fixture(&dir);
+        let chart = chart(r#"{"colorNotes":[{"b":4,"x":2,"y":0,"c":0,"d":1}]}"#);
         let mut note = chart.notes[0].clone();
         note.start.0 -= 0.4;
         let head = V(0.2, 1.6, 0.35);
@@ -2731,7 +2624,6 @@ mod tests {
         let c = load(&song, 0).unwrap();
         assert_eq!(c.count, 1);
         assert_eq!(c.notes[0].t, 2.);
-        remove_fixture(&dir);
     }
 
     #[test]
@@ -2752,42 +2644,30 @@ mod tests {
 
     #[test]
     fn arc_components_do_not_require_both_endpoints() {
-        let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
-            (
-                "Expert.dat",
-                r#"{
+        let c = chart(
+            r#"{
               "colorNotes":[{"b":2,"x":1,"y":0,"c":0},{"b":3,"x":0,"y":1,"c":0}],
               "sliders":[
                 {"b":1,"c":0,"x":2,"y":0,"tb":2,"tx":1,"ty":0},
                 {"b":3,"c":0,"x":0,"y":1,"tb":4,"tx":1,"ty":2}
               ]}"#,
-            ),
-        ]);
-        let c = load(&song(&dir).unwrap(), 0).unwrap();
+        );
         assert_eq!(c.notes[0].kind, Kind::Tail);
         assert_eq!(c.notes[1].kind, Kind::Head);
         assert_eq!(c.arcs.len(), 2);
         assert_eq!((c.arcs[0].head, c.arcs[0].tail), (None, Some(0)));
         assert_eq!((c.arcs[1].head, c.arcs[1].tail), (Some(1), None));
         assert_eq!(c.count, 2);
-        remove_fixture(&dir);
     }
 
     #[test]
     fn arc_endpoints_follow_settling_notes_and_ignore_distant_approach() {
-        let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
-            (
-                "Expert.dat",
-                r#"{
+        let mut chart = chart(
+            r#"{
                 "colorNotes":[{"b":4,"x":0,"y":2,"c":0,"d":1},{"b":4.5,"x":2,"y":2,"c":0,"d":0}],
                 "sliders":[{"b":4,"x":0,"y":2,"c":0,"d":1,"tb":4.5,"tx":2,"ty":2,"tc":0}]
             }"#,
-            ),
-        ]);
-        let mut chart = load(&song(&dir).unwrap(), 0).unwrap();
-        remove_fixture(&dir);
+        );
         chart.place(Some(0.6), |_| 1.7);
         let arc = &chart.arcs[0];
         let eye = V(0.1, 1.6, 0.47);
@@ -2815,18 +2695,12 @@ mod tests {
 
     #[test]
     fn active_arc_spawn_and_end_boundaries_are_inclusive() {
-        let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
-            (
-                "Expert.dat",
-                r#"{
+        let chart = chart(
+            r#"{
               "colorNotes":[{"b":4,"x":1,"y":0,"c":0},{"b":6,"x":2,"y":1,"c":0}],
               "sliders":[{"b":4,"x":1,"y":0,"c":0,"tb":6,"tx":2,"ty":1}]
             }"#,
-            ),
-        ]);
-        let chart = load(&song(&dir).unwrap(), 0).unwrap();
-        remove_fixture(&dir);
+        );
         assert_eq!(chart.arcs.len(), 1);
         let spawn = chart.notes[0].t - chart.lead;
         let end = chart.notes[1].t;
@@ -2838,16 +2712,11 @@ mod tests {
 
     #[test]
     fn paired_angles_use_lane_grid_and_repeated_placement_does_not_drift() {
-        let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
-            (
-                "Expert.dat",
-                r#"{"colorNotes":[
+        let mut c = chart(
+            r#"{"colorNotes":[
                 {"b":6,"c":0,"x":0,"y":0,"d":1},{"b":6,"c":0,"x":1,"y":2,"d":1}
             ]}"#,
-            ),
-        ]);
-        let mut c = load(&song(&dir).unwrap(), 0).unwrap();
+        );
         c.place(Some(0.6), |_| 1.6);
         c.place(Some(0.6), |_| 1.6);
         assert!((c.notes[0].p.1 - 0.75).abs() < 1e-5);
@@ -2857,19 +2726,13 @@ mod tests {
             let head = V(0., 1.6, 0.35);
             assert!((n.at_head(n.t, head).p.2 + 0.55).abs() < 1e-5);
         }
-        remove_fixture(&dir);
     }
 
     #[test]
     fn a_shared_cut_window_replaces_written_angles() {
         let angles = |notes: &str| {
-            let dir = fixture(&[
-                ("Info.dat", &v2_info("Expert.dat")),
-                ("Expert.dat", &format!(r#"{{"colorNotes":[{notes}]}}"#)),
-            ]);
-            let c = load(&song(&dir).unwrap(), 0).unwrap();
-            remove_fixture(&dir);
-            c.notes
+            chart(&format!(r#"{{"colorNotes":[{notes}]}}"#))
+                .notes
                 .iter()
                 .map(|n| n.angle.to_degrees())
                 .collect::<Vec<_>>()
@@ -2891,16 +2754,11 @@ mod tests {
 
     #[test]
     fn slower_map_sections_extend_beat_jumps_but_not_fixed_duration() {
-        let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
-            (
-                "Expert.dat",
-                r#"{"colorNotes":[{"b":12,"x":2,"c":0}],
+        let mut chart = chart(
+            r#"{"colorNotes":[{"b":12,"x":2,"c":0}],
               "njsEvents":[{"b":2,"i":0},{"b":4,"i":1}],
               "njsEventData":[{"d":-0.5,"e":-1},{"d":2,"e":-1}]}"#,
-            ),
-        ]);
-        let mut chart = load(&song(&dir).unwrap(), 0).unwrap();
+        );
         let n = &chart.notes[0];
         assert_eq!(chart.lead, 4.5);
         assert_eq!(chart.half_at(n, 1.), 4.);
@@ -2919,7 +2777,6 @@ mod tests {
             chart.place_recorded(Some(fixed), |_| 1.7);
             assert_eq!(chart.half_at(&chart.notes[0], 1.), fixed);
         }
-        remove_fixture(&dir);
     }
 
     #[test]
@@ -2934,31 +2791,21 @@ mod tests {
 
     #[test]
     fn variable_speed_uses_easing_step_and_previous_value() {
-        let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
-            (
-                "Expert.dat",
-                r#"{"colorNotes":[{"b":5,"x":2,"c":0}],
+        let c = chart(
+            r#"{"colorNotes":[{"b":5,"x":2,"c":0}],
             "njsEvents":[{"b":4,"i":1},{"b":2,"i":0},{"b":6,"i":2}],
             "njsEventData":[{"d":4,"e":1},{"d":6,"e":-1},{"d":2,"p":1}]}"#,
-            ),
-        ]);
-        let c = load(&song(&dir).unwrap(), 0).unwrap();
+        );
         for (time, delta) in [(0., 0.), (0.5, 1.), (1.5, 4.), (2., 6.), (3., 6.)] {
             assert_eq!(c.speed_at(time), c.speed + delta);
         }
         // The change at 2 seconds is still unread when the last frame was earlier.
         assert_eq!(c.speed_known(2.5, 1.9), c.speed + 4.);
-        remove_fixture(&dir);
     }
 
     #[test]
     fn height_detector_accepts_a_zero_startup_eye_and_updates_at_frozen_song_time() {
-        let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
-            ("Expert.dat", r#"{"colorNotes":[{"b":8,"x":1,"c":0}]}"#),
-        ]);
-        let mut c = load(&song(&dir).unwrap(), 0).unwrap();
+        let mut c = chart(r#"{"colorNotes":[{"b":8,"x":1,"c":0}]}"#);
         let mut h = HeightTracker::new(&c, 1.7);
         h.update(&mut c, 0., 0.01, 0., true);
         assert!((h.height - (1.7 - 8. * 0.016f32.powi(2))).abs() < 1e-6);
@@ -2967,50 +2814,23 @@ mod tests {
             h.update(&mut c, 1., 0.01, 1.42, true);
         }
         assert!(h.height < eye);
-        remove_fixture(&dir);
     }
     #[test]
-    fn height_tracker_recovers_one_startup_update() {
-        let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
-            ("Expert.dat", r#"{"colorNotes":[{"b":8,"x":1,"c":0}]}"#),
-        ]);
-        let mut c = load(&song(&dir).unwrap(), 0).unwrap();
-        for eye_y in [1.55, 1.60, 1.65] {
-            let mut live = HeightTracker::new(&c, 1.7);
-            let mut restored = HeightTracker::new(&c, 1.7);
-            live.update(&mut c, 0., 1.2, eye_y, false);
-            let expected = if eye_y < 1.6 {
-                1.6982
-            } else if eye_y > 1.6 {
-                1.7144
-            } else {
-                1.7
-            };
-            assert!((live.height - expected).abs() < 1e-6);
-            restored.restore_startup(live.height);
-            assert!((live.weight - restored.weight).abs() < 2e-6);
-            for i in 0..120 {
-                let t = i as f32 / 120.;
-                live.update(&mut c, t, 1. / 120., 1.58, false);
-                restored.update(&mut c, t, 1. / 120., 1.58, false);
-                assert!((live.height - restored.height).abs() < 1e-6);
-            }
+    fn height_rises_faster_than_it_falls() {
+        let mut c = chart(r#"{"colorNotes":[{"b":8,"x":1,"c":0}]}"#);
+        for (eye, expected) in [(1.55, 1.6982), (1.6, 1.7), (1.65, 1.7144)] {
+            let mut h = HeightTracker::new(&c, 1.7);
+            h.update(&mut c, 0., 1.2, eye, false);
+            assert!((h.height - expected).abs() < 1e-6);
         }
-        remove_fixture(&dir);
     }
 
     #[test]
     fn automatic_height_freezes_during_ducks_and_after_spawn() {
-        let dir = fixture(&[
-            ("Info.dat", &v2_info("Expert.dat")),
-            (
-                "Expert.dat",
-                r#"{"colorNotes":[{"b":4,"x":1,"c":0},{"b":12,"x":1,"c":0}],
+        let mut c = chart(
+            r#"{"colorNotes":[{"b":4,"x":1,"c":0},{"b":12,"x":1,"c":0}],
             "obstacles":[{"b":2,"y":2,"x":0,"d":2,"h":3,"w":4}]}"#,
-            ),
-        ]);
-        let mut c = load(&song(&dir).unwrap(), 0).unwrap();
+        );
         c.place(Some(0.5), |_| 1.8);
         let mut h = HeightTracker::new(&c, 1.8);
         h.update(&mut c, 0.6, 0.1, 0.7, true);
@@ -3021,17 +2841,10 @@ mod tests {
         h.update(&mut c, 5., 0.1, 1.9, true);
         assert_eq!(c.notes[0].p.1, 0.85);
         assert!(c.notes[1].p.1 > 0.85);
-        remove_fixture(&dir);
     }
 
     #[test]
     fn chains_follow_beat_saber_rules() {
-        let chart = |body: &str| {
-            let dir = fixture(&[("Info.dat", &v2_info("Expert.dat")), ("Expert.dat", body)]);
-            let chart = load(&song(&dir).unwrap(), 0).unwrap();
-            remove_fixture(&dir);
-            chart
-        };
         // The other color in the head's place still becomes the head. The last
         // link takes the tail's place and links rise from the head's height.
         let c = chart(
@@ -3093,7 +2906,6 @@ mod tests {
         let walls = |body: &str, version: &str| {
             let dir = fixture(&[("Info.dat", &v2_info("Expert.dat")), ("Expert.dat", body)]);
             let chart = load_for(&song(&dir).unwrap(), 0, lanes::Rules::of(version)).unwrap();
-            remove_fixture(&dir);
             let layers: Vec<_> = chart.walls.iter().map(|w| w.replay_grid[1]).collect();
             (layers, chart.recent)
         };
@@ -3187,7 +2999,7 @@ mod tests {
         for n in &chart.notes[1..] {
             assert_eq!(chart.sample(n, n.t, V(0.4, 1.7, 0.)).axes[2], V(0., 0., 1.));
         }
-        assert!(load_timed(&song, 0, 0.99999, lanes::Rules::default()).is_err());
+        assert!(load_timed(&song, 0, 0.99999, lanes::Rules::of(lanes::BASE)).is_err());
         assert!((chart.notes[1].half - 4.).abs() < 0.001);
         assert!((chart.notes[2].t - (2. + 4. / 3.)).abs() < 0.001);
         assert!(
@@ -3198,6 +3010,5 @@ mod tests {
         assert_eq!(chart.max_score, 465);
         assert!((chart.peak_nps(10.) - 0.5).abs() < 0.001);
         assert_eq!(chart.peak_nps(0.), 0.);
-        remove_fixture(&dir);
     }
 }

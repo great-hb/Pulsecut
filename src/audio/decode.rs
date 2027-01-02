@@ -267,11 +267,7 @@ pub(super) fn pcm(
             (buffer, gains(spec.channels))
         });
         buffer.copy_interleaved_ref(audio);
-        let early = if clip.is_some() {
-            skip.saturating_sub(packet.ts()).min(count as u64) as usize
-        } else {
-            0
-        };
+        let early = skip.saturating_sub(packet.ts()).min(count as u64) as usize;
         frames.clear();
         for frame in buffer.samples().chunks_exact(gains.len()).skip(early) {
             let mut mixed = [0.; 2];

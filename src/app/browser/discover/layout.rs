@@ -176,7 +176,7 @@ pub(super) fn sidebar(d: &mut Draw, b: &mut Button<'_>, a: &Discover) {
     } else if a.mode == "pick" {
         for (j, i) in (filters::PICKS..filters::MAX.len()).enumerate() {
             // Only BeatLeader rates tech and pass, which Style compares.
-            if j == 3 && a.filters[3] != 0 {
+            if j == 3 && a.filters[0] != 0 {
                 break;
             }
             let y = 94. + 132. * j as f32;
@@ -195,7 +195,7 @@ pub(super) fn sidebar(d: &mut Draw, b: &mut Button<'_>, a: &Discover) {
         );
     } else {
         let (icon, desc) = match a.mode {
-            "updates" => (Icon::Restart, "Previous versions stay in your library."),
+            "updates" => (Icon::Reset, "Previous versions stay in your library."),
             "maps" => {
                 let about = field(&a.source, "note");
                 let players = field(&a.source, "sub");
@@ -212,9 +212,6 @@ pub(super) fn sidebar(d: &mut Draw, b: &mut Button<'_>, a: &Discover) {
     }
 }
 
-pub(super) fn rank(x: &Value) -> Option<u64> {
-    x["rank"].as_u64()
-}
 /// The headings of the two values at the right of each row.
 pub(super) fn columns(mode: Op) -> Option<[&'static str; 2]> {
     match mode {
@@ -243,7 +240,7 @@ pub(super) fn detail(
         [0.062, 0.184, 0.259, 1.],
         library::BG,
     );
-    let rank = rank(x);
+    let rank = x["rank"].as_u64();
     if let Some(s) = slot {
         d.image(s, [1002., -8., 220., 220.], corner(220.));
     } else {
@@ -417,7 +414,6 @@ pub(super) fn detail(
         }
     } else if x["h"].is_string() {
         let has = x["path"].is_string();
-        let pick = a.mode == "pick";
         b(
             d,
             1002.,
@@ -428,8 +424,6 @@ pub(super) fn detail(
             true,
             act(if has { "open" } else { "download" }, 0),
         );
-
-        if !pick {}
     }
     if a.pack.is_some() || !a.status.is_empty() {
         mid(

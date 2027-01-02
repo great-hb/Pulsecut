@@ -1,10 +1,11 @@
 //! Small HTTPS client on the Windows HTTP stack.
+use crate::library::wide;
 use anyhow::{anyhow, bail, ensure, Result};
 use serde_json::Value;
 use std::{
     collections::HashMap,
     ptr::null_mut,
-    sync::{Mutex, OnceLock},
+    sync::{LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use winapi::{shared::minwindef::DWORD, um::winhttp::*};
@@ -56,12 +57,9 @@ impl Fail {
     }
 }
 
-/// Response to a request. Cookies hold the raw Set-Cookie headers.
 pub struct Reply {
     pub status: u32,
     pub location: Option<String>,
-    #[allow(dead_code)]
-    pub cookies: Vec<String>,
     pub body: Vec<u8>,
 }
 
@@ -88,10 +86,6 @@ impl Default for Request<'_> {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-
 /// One session for the whole program, so connections are reused.
 fn session() -> Result<&'static Handle, Fail> {
     static SESSION: OnceLock<Result<Handle, Fail>> = OnceLock::new();
@@ -108,7 +102,7 @@ fn session() -> Result<&'static Handle, Fail> {
         .map_err(|e| *e)
 }
 
-unsafe fn header(request: &Handle, name: DWORD, index: &mut DWORD) -> Option<String> {
+unsafe fn header(request: &Handle, name: DWORD) -> Option<String> {
     let mut text = vec![0u16; 8 << 10];
     let mut bytes = (text.len() * 2) as DWORD;
     if WinHttpQueryHeaders(
@@ -117,7 +111,7 @@ unsafe fn header(request: &Handle, name: DWORD, index: &mut DWORD) -> Option<Str
         null_mut(),
         text.as_mut_ptr() as _,
         &mut bytes,
-        index,
+        null_mut(),
     ) == 0
     {
         return None;
@@ -187,12 +181,7 @@ pub fn send(host: &str, path: &str, what: &Request) -> Result<Reply, Fail> {
         {
             return Err(Fail::last());
         }
-        let location = header(&request, WINHTTP_QUERY_LOCATION, &mut 0);
-        let mut cookies = Vec::new();
-        let mut index = 0;
-        while let Some(text) = header(&request, WINHTTP_QUERY_SET_COOKIE, &mut index) {
-            cookies.push(text);
-        }
+        let location = header(&request, WINHTTP_QUERY_LOCATION);
         let mut body = Vec::new();
         let mut chunk = vec![0u8; 32 << 10];
         loop {
@@ -210,7 +199,6 @@ pub fn send(host: &str, path: &str, what: &Request) -> Result<Reply, Fail> {
                 return Ok(Reply {
                     status,
                     location,
-                    cookies,
                     body,
                 });
             }
@@ -236,21 +224,15 @@ pub fn check<'a>(url: &'a str, hosts: &[&str]) -> Result<(String, &'a str)> {
     Ok((host, path))
 }
 
-/// The message for a status other than success.
-pub fn problem(status: u32) -> String {
-    match status {
-        404 => "No public result was found for this chart or replay.".into(),
-        429 => "The service is rate limiting requests. Please try again later.".into(),
-        _ => format!("The service returned HTTP {status}."),
-    }
-}
-
-/// The error for a status other than success.
 #[derive(Debug)]
 pub struct Status(pub u32);
 impl std::fmt::Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(&problem(self.0))
+        match self.0 {
+            404 => f.write_str("No public result was found for this chart or replay."),
+            429 => f.write_str("The service is rate limiting requests. Please try again later."),
+            status => write!(f, "The service returned HTTP {status}."),
+        }
     }
 }
 impl std::error::Error for Status {}
@@ -296,10 +278,15 @@ pub fn fetch(url: &str, hosts: &[&str], headers: &str, limit: usize) -> Result<V
 /// JSON from an API. Answers are kept for an hour, including that the server
 /// does not know the item, so replaying a map sends no requests.
 pub fn json(host: &str, path: &str) -> Option<Value> {
-    static CACHE: Mutex<Option<HashMap<String, (Instant, Option<Value>)>>> = Mutex::new(None);
+    static CACHE: LazyLock<Mutex<HashMap<String, (Instant, Option<Value>)>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
     let key = format!("{host}{path}");
-    let lock = || CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, value)) = lock().get_or_insert_with(HashMap::new).get(&key) {
+    let lock = || {
+        CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some((at, value)) = lock().get(&key) {
         if at.elapsed() < KEEP {
             return value.clone();
         }
@@ -311,7 +298,6 @@ pub fn json(host: &str, path: &str) -> Option<Value> {
         _ => return None,
     };
     let mut cache = lock();
-    let cache = cache.get_or_insert_with(HashMap::new);
     cache.retain(|_, (at, _)| at.elapsed() < KEEP);
     cache.insert(key, (Instant::now(), value.clone()));
     value
@@ -363,9 +349,9 @@ mod tests {
 
     #[test]
     fn failures_have_distinct_messages() {
-        assert!(problem(429).contains("rate limiting"));
-        assert!(problem(404).contains("No public result"));
-        assert!(problem(503).contains("HTTP 503"));
+        assert!(Status(429).to_string().contains("rate limiting"));
+        assert!(Status(404).to_string().contains("No public result"));
+        assert!(Status(503).to_string().contains("HTTP 503"));
     }
 
     #[test]

@@ -102,12 +102,9 @@ pub(super) fn read(
             .and_then(|s| s.get(..40))
             .filter(|s| s.is_ascii())
         {
-            let mut hash = [0u8; 20];
-            for (i, b) in hash.iter_mut().enumerate() {
-                *b = u8::from_str_radix(&digits[i * 2..i * 2 + 2], 16)
-                    .ok()
-                    .unwrap_or(0);
-            }
+            let hash: [u8; 20] = std::array::from_fn(|i| {
+                u8::from_str_radix(&digits[i * 2..i * 2 + 2], 16).unwrap_or(0)
+            });
             wanted.insert(hash, folder);
         }
     }
