@@ -316,11 +316,7 @@ impl Preferences {
         let route = self::outputs(&sound)
             .find(|o| Some(o.1) == name)
             .map(|o| o.0);
-        sound.route = route.unwrap_or(if vr {
-            OutputRoute::Headset
-        } else {
-            OutputRoute::Default
-        });
+        sound.route = route.unwrap_or(fallback_output(vr));
         sound.volume = v["music"].as_f64().unwrap_or(1.).clamp(0., 1.) as f32;
         sound.hit_volume = v["hits"].as_f64().unwrap_or(0.8).clamp(0., 1.) as f32;
         if let Some(&hit) = HitSound::ALL.iter().find(|x| v["sound"] == x.name()) {
@@ -953,7 +949,7 @@ impl App {
                     if matches!(before, OutputRoute::Device(_)) {
                         // Devices change their number when another one comes or goes.
                         let same = outputs(s).find(|o| o.1 == name).map(|o| o.0);
-                        s.route = same.unwrap_or(OutputRoute::Headset);
+                        s.route = same.unwrap_or(fallback_output(self.vr));
                     }
                     outputs(s).position(|o| o.0 == s.route)
                 } else {
@@ -1137,6 +1133,15 @@ const COLUMNS: [f32; 2] = [36., 608.];
 const GROUP: f32 = 556.;
 /// The width of the controls inside a group.
 const INNER: f32 = GROUP - 48.;
+
+/// The output to use when the chosen device is gone.
+fn fallback_output(vr: bool) -> OutputRoute {
+    if vr {
+        OutputRoute::Headset
+    } else {
+        OutputRoute::Default
+    }
+}
 
 /// Every output in the order of its list, with the name it shows.
 fn outputs(s: &audio::Settings) -> impl Iterator<Item = (OutputRoute, &str)> + '_ {
