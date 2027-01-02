@@ -193,7 +193,7 @@ impl App {
             "Run failed"
         } else if g.m.auto {
             "Autoplay complete"
-        } else if self.start != 0 {
+        } else if self.training {
             "Practice complete"
         } else {
             "Level clear"

@@ -1935,7 +1935,7 @@ pub(crate) fn load_timed(
             // Links rise from the height their head starts at. A chain keeps
             // its links when it has no head note.
             let floor = first.map_or(0.25 + y as f32 * 0.6, |h| notes[h].start.1);
-            let base = plain(o, custom, n(o, "b|_headTime"), from);
+            let base = plain(o, custom, n(o, "b|hb|_headTime"), from);
             let order = links.len();
             for j in 1..count {
                 let u = j as f32 / (count - 1) as f32;
@@ -3000,7 +3000,8 @@ mod tests {
             assert_eq!(chart.sample(n, n.t, V(0.4, 1.7, 0.)).axes[2], V(0., 0., 1.));
         }
         assert!(load_timed(&song, 0, 0.99999, lanes::Rules::of(lanes::BASE)).is_err());
-        assert!((chart.notes[1].half - 4.).abs() < 0.001);
+        // The links follow the tempo at their head.
+        assert!(chart.notes[1..].iter().all(|n| (n.half - 4.).abs() < 0.001));
         assert!((chart.notes[2].t - (2. + 4. / 3.)).abs() < 0.001);
         assert!(
             (chart.notes[2].p.0 - (-0.8666667)).abs() < 0.002,

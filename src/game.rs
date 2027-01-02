@@ -499,14 +499,15 @@ impl Game {
 
     fn feedback(
         &mut self,
+        c: &Chart,
         note_index: usize,
         t: f32,
         pos: V,
-        kind: Kind,
         fault: u8,
-        timing: f32,
         components: (u32, u32, u32),
     ) -> usize {
+        let n = &c.notes[note_index];
+        let timing = t - n.t;
         let (before, after, accuracy) = if fault == 0 { components } else { (0, 0, 0) };
         let index = self.feedback.len();
         self.event += 1;
@@ -523,12 +524,12 @@ impl Game {
             note_index,
             t,
             pos,
-            kind,
+            kind: n.kind,
             before,
             after,
             accuracy,
             total: if fault == 0 {
-                points(kind, components)
+                points(n.kind, components)
             } else {
                 0
             },
@@ -540,7 +541,7 @@ impl Game {
             timing,
             event: self.event - 1,
             cut_offset: V::ZERO,
-            turn: 0,
+            turn: n.turn,
         });
         index
     }
@@ -618,9 +619,8 @@ impl Game {
                 self.score.fault(n.kind, fault != 4);
             }
             let p = self.sample(c, idx, time).p;
-            let i = self.feedback(idx, time, p, n.kind, fault, time - n.t, parts);
+            let i = self.feedback(c, idx, time, p, fault, parts);
             self.feedback[i].hand = n.hand;
-            self.feedback[i].turn = n.turn;
             self.feedback[i].ratings = [cut.before, cut.after];
         }
     }
@@ -1151,7 +1151,7 @@ impl Game {
                 self.combo_break.get_or_insert(now);
                 self.hud_possible += possible;
                 self.score.fault(n.kind, fault != 4);
-                let index = self.feedback(idx, now, p, n.kind, fault, now - n.t, (0, 0, 0));
+                let index = self.feedback(c, idx, now, p, fault, (0, 0, 0));
                 if fault != 4 {
                     self.feedback[index].pos =
                         sweeps[hand].map_or(p, |sweep| p - in_playfield(sweep.offset(point(p))));
@@ -1188,10 +1188,9 @@ impl Game {
             // receives the integer award only when the rating is complete.
             self.score.hit(if swing.is_some() { 0 } else { value });
             self.score.last = value;
-            let feedback = self.feedback(idx, now, p, n.kind, 0, now - n.t, components);
+            let feedback = self.feedback(c, idx, now, p, 0, components);
             self.feedback[feedback].pos = p - in_playfield(cut_offset);
             self.feedback[feedback].hand = hand;
-            self.feedback[feedback].turn = n.turn;
             self.feedback[feedback].cut_offset = cut_offset;
             self.feedback[feedback].ratings = ratings;
             self.record_contact(c, idx, feedback, sweeps[hand], swing.is_some());
@@ -1345,6 +1344,19 @@ pub(crate) mod tests {
                 assert!((g.heading.angle - turn).abs() < 1.);
             }
         }
+    }
+    #[test]
+    fn marks_stay_in_the_lane_of_their_note() {
+        let mut c = note_chart();
+        c.notes[0].turn = 90;
+        let mut g = Game::new(&c, Mods::default(), 0.);
+        for i in 0..300 {
+            g.tick(&c, i as f32 * 0.01, [None; 2], V(0., 1.6, 0.));
+            if g.score.missed > 0 {
+                break;
+            }
+        }
+        assert_eq!(g.feedback[0].turn, 90);
     }
     #[test]
     fn cut_components_match_chroviewer_scoring_types_and_rounding() {

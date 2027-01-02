@@ -1332,7 +1332,7 @@ impl App {
             let idx = self.filter[self.sel];
             let diff = &self.songs[idx].diffs[self.diff];
             let acc = 100. * s.raw as f32 / self.chart.as_ref().unwrap().max_score.max(1) as f32;
-            if let Err(e) = self.board.record(
+            match self.board.record(
                 &diff.file,
                 s.adjusted(self.prefs.mods),
                 acc,
@@ -1343,14 +1343,14 @@ impl App {
                 g.combo_break.is_none(),
                 self.last_recording.as_deref(),
             ) {
-                self.error = e.to_string();
+                Ok(()) => self.sort_data.played(
+                    idx,
+                    &diff.label,
+                    self.board.rows.len(),
+                    self.board.rows.last().unwrap(),
+                ),
+                Err(e) => self.error = e.to_string(),
             }
-            self.sort_data.played(
-                idx,
-                &diff.label,
-                self.board.rows.len(),
-                self.board.rows.last().unwrap_or(&Value::Null),
-            );
             self.rows = self.board.top(&diff.file);
         }
     }
